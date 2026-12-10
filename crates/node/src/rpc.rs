@@ -403,7 +403,17 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("address must be 32 bytes"))?;
             let bal = state.store.balance_of(&addr)?;
-            Ok(json!({ "address": addr_hex, "balance": bal }))
+            let height = state.store.tip()?.map(|t| t.0).unwrap_or(0);
+            let (spendable, locked) = state.store.balance_split(&addr, height)?;
+            // `balance` stays the total for existing callers; new callers use
+            // `spendable` (spendable now) and `locked` (bonded/maturing rewards).
+            Ok(json!({
+                "address": addr_hex,
+                "balance": bal,
+                "spendable": spendable,
+                "locked": locked,
+                "height": height,
+            }))
         }
         "getmempool" => {
             // The pool can hold 32 MiB; return at most MAX_RPC_LIST_ITEMS txs.

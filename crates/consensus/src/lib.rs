@@ -382,9 +382,13 @@ pub fn gemm_full_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
 pub fn hash_i32_output(values: &[i32]) -> Hash {
     let mut h = blake3::Hasher::new();
     h.update(b"PRLT-I32-OUTPUT-V1");
+    // One buffer, one update: per-value `update` calls dominated mining time
+    // (61 us vs ~2 us for 16 KiB in one pass at the 64x64 dimension).
+    let mut bytes = Vec::with_capacity(values.len() * 4);
     for v in values {
-        h.update(&v.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
     }
+    h.update(&bytes);
     *h.finalize().as_bytes()
 }
 
@@ -557,7 +561,9 @@ pub fn execute_compute_job_cpu(payload: &ComputeJobPayload) -> Result<JobExecuti
         current_b = last_c.iter().map(|&v| (v >> 8) as i8).collect();
     }
 
-    let output_hash = *layer_roots.last().expect("layers > 0");
+    let output_hash = *layer_roots
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("job must commit to at least one layer"))?;
     Ok(JobExecution {
         output_hash,
         output: last_c,

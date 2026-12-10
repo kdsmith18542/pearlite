@@ -480,6 +480,31 @@ impl ChainStore {
         Ok(total)
     }
 
+    /// Split balance into what can be spent at `height` and what is still locked
+    /// by a `BlockReward` or `ChallengeLocked` unlock height.
+    pub fn balance_split(&self, addr: &Hash, height: u64) -> Result<(u64, u64)> {
+        let utxos = self.address_utxos(addr)?;
+        let mut spendable = 0u64;
+        let mut locked = 0u64;
+        for (_, out) in utxos {
+            match &out.lock {
+                OutputLock::PqcHash(_) | OutputLock::PubKeyHash(_) => {
+                    spendable = spendable.saturating_add(out.amount);
+                }
+                OutputLock::BlockReward { unlock_height, .. }
+                | OutputLock::ChallengeLocked { unlock_height, .. } => {
+                    if height >= *unlock_height {
+                        spendable = spendable.saturating_add(out.amount);
+                    } else {
+                        locked = locked.saturating_add(out.amount);
+                    }
+                }
+                OutputLock::JobEscrow { .. } => locked = locked.saturating_add(out.amount),
+            }
+        }
+        Ok((spendable, locked))
+    }
+
     /// Index key range covering every entry of `addr` (keys are `addr || txid || vout`).
     fn addr_range(addr: &Hash) -> (Vec<u8>, Vec<u8>) {
         let start = addr.to_vec();

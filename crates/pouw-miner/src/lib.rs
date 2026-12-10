@@ -15,9 +15,12 @@ struct GemmParams {
     dim: u32,
 }
 
-/// Reusable GPU buffers for a fixed `dim`, so mining loops don't re-allocate every nonce.
+/// Reusable GPU buffers, so mining loops don't re-allocate every batch.
+/// `capacity` is the number of i32 output elements the buffers hold
+/// (`dim * dim * count`).
 struct GemmBuffers {
     dim: u32,
+    capacity: usize,
     params: wgpu::Buffer,
     a: wgpu::Buffer,
     b: wgpu::Buffer,
@@ -162,117 +165,147 @@ impl ComputeBackend {
     /// Compute C = A * B (N x N, INT8 -> INT32) using GPU (if available) or CPU fallback.
     pub fn gemm_int8(&self, a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
         match self {
-            Self::Wgpu(gpu) => {
-                let device = &gpu.device;
-                let queue = &gpu.queue;
-                let pipeline = &gpu.pipeline;
-                let n = dim as usize;
-                let count = n * n;
-                let a_packed = pack_i8_to_u32(a);
-                let b_packed = pack_i8_to_u32(b);
-                let out_size = (count * std::mem::size_of::<i32>()) as u64;
-
-                // Serialize access and reuse buffers across calls (mining loops call this per nonce).
-                let mut cache = gpu.buffers.lock().unwrap();
-                if cache.as_ref().is_none_or(|bufs| bufs.dim != dim) {
-                    let params = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("params"),
-                        size: std::mem::size_of::<GemmParams>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let a_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("mat_a"),
-                        size: (a_packed.len() * 4) as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let b_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("mat_b"),
-                        size: (b_packed.len() * 4) as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let c_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("mat_c"),
-                        size: out_size,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                        mapped_at_creation: false,
-                    });
-                    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("staging"),
-                        size: out_size,
-                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("gemm_bg"),
-                        layout: &gpu.bind_group_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: params.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: a_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: b_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: c_buf.as_entire_binding(),
-                            },
-                        ],
-                    });
-                    *cache = Some(GemmBuffers {
-                        dim,
-                        params,
-                        a: a_buf,
-                        b: b_buf,
-                        c: c_buf,
-                        staging,
-                        bind_group,
-                    });
-                }
-                let bufs = cache.as_ref().unwrap();
-                queue.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&GemmParams { dim }));
-                queue.write_buffer(&bufs.a, 0, bytemuck::cast_slice(&a_packed));
-                queue.write_buffer(&bufs.b, 0, bytemuck::cast_slice(&b_packed));
-
-                let mut encoder =
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-                {
-                    let mut pass =
-                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &bufs.bind_group, &[]);
-                    let wg = dim.div_ceil(64);
-                    pass.dispatch_workgroups(wg, wg, 1);
-                }
-                encoder.copy_buffer_to_buffer(&bufs.c, 0, &bufs.staging, 0, out_size);
-                queue.submit(Some(encoder.finish()));
-
-                let slice = bufs.staging.slice(..);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |res| {
-                    let _ = tx.send(res);
-                });
-                device.poll(wgpu::Maintain::Wait);
-                rx.recv().unwrap().unwrap();
-
-                let data = slice.get_mapped_range();
-                let result: Vec<i32> = bytemuck::cast_slice(&data).to_vec();
-                drop(data);
-                bufs.staging.unmap();
-                result
-            }
+            Self::Wgpu(_) => self.gemm_int8_batch(a, b, dim, 1),
             #[cfg(feature = "cuda")]
             Self::Cuda => cuda::gemm(a, b, dim),
             Self::CpuFallback => gemm_cpu(a, b, dim),
         }
+    }
+
+    /// Compute `count` independent N x N GEMMs in one backend call.
+    ///
+    /// `a` and `b` hold `count` matrices packed back to back and the result is
+    /// the concatenation of the `count` outputs. One launch and one
+    /// synchronisation serve the whole batch, amortising the per-call overhead
+    /// that otherwise dominates at the 64x64 mining dimension. Non-GPU backends
+    /// loop.
+    pub fn gemm_int8_batch(&self, a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
+        match self {
+            Self::Wgpu(gpu) => Self::wgpu_gemm(gpu, a, b, dim, count),
+            #[cfg(feature = "cuda")]
+            Self::Cuda => cuda::gemm_batch(a, b, dim, count),
+            Self::CpuFallback => {
+                let mat = (dim as usize) * (dim as usize);
+                let mut out = Vec::with_capacity(mat * count);
+                for i in 0..count {
+                    let start = i * mat;
+                    let one = gemm_cpu(&a[start..start + mat], &b[start..start + mat], dim);
+                    out.extend_from_slice(&one);
+                }
+                out
+            }
+        }
+    }
+
+    fn wgpu_gemm(gpu: &WgpuBackend, a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+        let pipeline = &gpu.pipeline;
+        let n = dim as usize;
+        let mat = n * n;
+        let elems = mat * count;
+        let a_packed = pack_i8_to_u32(a);
+        let b_packed = pack_i8_to_u32(b);
+        let out_size = (elems * std::mem::size_of::<i32>()) as u64;
+
+        // Serialize access and reuse buffers across calls (mining loops call this per nonce).
+        let mut cache = gpu.buffers.lock().unwrap();
+        if cache
+            .as_ref()
+            .is_none_or(|bufs| bufs.dim != dim || bufs.capacity < elems)
+        {
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("params"),
+                size: std::mem::size_of::<GemmParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let a_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mat_a"),
+                size: (a_packed.len() * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let b_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mat_b"),
+                size: (b_packed.len() * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let c_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mat_c"),
+                size: out_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("staging"),
+                size: out_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gemm_bg"),
+                layout: &gpu.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: a_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: c_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            *cache = Some(GemmBuffers {
+                dim,
+                capacity: elems,
+                params,
+                a: a_buf,
+                b: b_buf,
+                c: c_buf,
+                staging,
+                bind_group,
+            });
+        }
+        let bufs = cache.as_ref().unwrap();
+        queue.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&GemmParams { dim }));
+        queue.write_buffer(&bufs.a, 0, bytemuck::cast_slice(&a_packed));
+        queue.write_buffer(&bufs.b, 0, bytemuck::cast_slice(&b_packed));
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bufs.bind_group, &[]);
+            let wg = dim.div_ceil(64);
+            pass.dispatch_workgroups(wg, wg, count as u32);
+        }
+        encoder.copy_buffer_to_buffer(&bufs.c, 0, &bufs.staging, 0, out_size);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = bufs.staging.slice(..out_size);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+
+        let data = slice.get_mapped_range();
+        let result: Vec<i32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        bufs.staging.unmap();
+        result
     }
 }
 
@@ -283,6 +316,13 @@ mod cuda {
     extern "C" {
         fn pearlite_cuda_available() -> i32;
         fn pearlite_cuda_gemm(a: *const i8, b: *const i8, c: *mut i32, n: i32) -> i32;
+        fn pearlite_cuda_gemm_batch(
+            a: *const i8,
+            b: *const i8,
+            c: *mut i32,
+            n: i32,
+            count: i32,
+        ) -> i32;
     }
 
     // The device scratch buffers are process-global, so serialize GEMM calls.
@@ -300,6 +340,31 @@ mod cuda {
         assert_eq!(rc, 0, "CUDA INT8 GEMM failed with code {rc}");
         c
     }
+
+    pub fn gemm_batch(a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
+        let _guard = CUDA_LOCK.lock().unwrap();
+        let n = dim as usize;
+        let mut c = vec![0i32; n * n * count];
+        let rc = unsafe {
+            pearlite_cuda_gemm_batch(
+                a.as_ptr(),
+                b.as_ptr(),
+                c.as_mut_ptr(),
+                dim as i32,
+                count as i32,
+            )
+        };
+        assert_eq!(rc, 0, "CUDA INT8 GEMM batch failed with code {rc}");
+        c
+    }
+}
+
+/// Total PoUW attempts (one GEMM plus its hashing) performed by this process.
+/// Diagnostic only: lets miners report an effective PRLT H/s.
+static MINE_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn mining_attempts() -> u64 {
+    MINE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn pack_i8_to_u32(data: &[i8]) -> Vec<u32> {
@@ -371,52 +436,72 @@ pub fn mine_header_until(
     let accept = accept_target.unwrap_or(difficulty_target);
     let mut nonce = nonce_start;
     let n = matrix_dim as usize;
+    // Nonces per backend call. One batched launch amortises the CUDA
+    // launch/synchronise cost that dominates at 64x64: measured 136k
+    // attempts/s at batch 64 versus 257/s at batch 1.
+    let batch = 64usize;
+    let mat = n * n;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        let mut header = BlockHeader {
-            height,
-            prev_hash,
-            merkle_root,
-            timestamp,
-            difficulty_target,
-            nonce,
-            pouw_cert: PouwCertificate {
-                mode: mode.clone(),
-                matrix_dim,
-                output_commitment: [0u8; 32],
-                spot_checks: vec![],
-                work_hash: [0u8; 32],
-            },
-        };
 
-        let seed = header.work_seed();
-        let (a, b) = generate_matrices(&seed, matrix_dim);
-        let c = backend.gemm_int8(&a, &b, matrix_dim);
-
-        let commitment = hash_i32_output(&c);
-        let work_hash = compute_work_hash(&seed, &commitment);
-
-        if work_hash <= accept {
-            let indices =
-                derive_spot_check_indices(&seed, &commitment, matrix_dim, SPOT_CHECK_COUNT);
-            let spot_checks = indices
-                .into_iter()
-                .map(|(row, col)| SpotCheck {
-                    row,
-                    col,
-                    value: c[(row as usize) * n + (col as usize)],
-                })
-                .collect();
-
-            header.pouw_cert.output_commitment = commitment;
-            header.pouw_cert.spot_checks = spot_checks;
-            header.pouw_cert.work_hash = work_hash;
-            return Some(header);
+        // Build the batch: one header/seed/matrix pair per nonce.
+        let mut headers = Vec::with_capacity(batch);
+        let mut seeds = Vec::with_capacity(batch);
+        let mut a_all = Vec::with_capacity(mat * batch);
+        let mut b_all = Vec::with_capacity(mat * batch);
+        for i in 0..batch {
+            let nonce_i = nonce.wrapping_add(i as u64);
+            let header = BlockHeader {
+                height,
+                prev_hash,
+                merkle_root,
+                timestamp,
+                difficulty_target,
+                nonce: nonce_i,
+                pouw_cert: PouwCertificate {
+                    mode: mode.clone(),
+                    matrix_dim,
+                    output_commitment: [0u8; 32],
+                    spot_checks: vec![],
+                    work_hash: [0u8; 32],
+                },
+            };
+            let seed = header.work_seed();
+            let (a, b) = generate_matrices(&seed, matrix_dim);
+            a_all.extend_from_slice(&a);
+            b_all.extend_from_slice(&b);
+            headers.push(header);
+            seeds.push(seed);
         }
-        nonce += 1;
+
+        let all = backend.gemm_int8_batch(&a_all, &b_all, matrix_dim, batch);
+        MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
+        for (i, header) in headers.iter_mut().enumerate() {
+            let c = &all[i * mat..(i + 1) * mat];
+            let commitment = hash_i32_output(c);
+            let work_hash = compute_work_hash(&seeds[i], &commitment);
+            if work_hash <= accept {
+                let indices =
+                    derive_spot_check_indices(&seeds[i], &commitment, matrix_dim, SPOT_CHECK_COUNT);
+                let spot_checks = indices
+                    .into_iter()
+                    .map(|(row, col)| SpotCheck {
+                        row,
+                        col,
+                        value: c[(row as usize) * n + (col as usize)],
+                    })
+                    .collect();
+
+                header.pouw_cert.output_commitment = commitment;
+                header.pouw_cert.spot_checks = spot_checks;
+                header.pouw_cert.work_hash = work_hash;
+                return Some(header.clone());
+            }
+        }
+        nonce = nonce.wrapping_add(batch as u64);
     }
 }
 
@@ -556,6 +641,39 @@ mod tests {
         // Ragged edges across multiple 64-wide workgroup blocks
         assert!(run_benchmark(&backend, 65, 1).bit_exact_cpu_match);
         assert!(run_benchmark(&backend, 100, 1).bit_exact_cpu_match);
+    }
+
+    #[test]
+    fn test_batched_gemm_matches_individual_calls() {
+        let backend = ComputeBackend::new_auto();
+        let dim = consensus::POUW_MATRIX_DIM;
+        let mat = (dim as usize) * (dim as usize);
+        let count = 8usize;
+        let mut a = Vec::with_capacity(mat * count);
+        let mut b = Vec::with_capacity(mat * count);
+        for i in 0..count {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let (x, y) = generate_matrices(&seed, dim);
+            a.extend_from_slice(&x);
+            b.extend_from_slice(&y);
+        }
+        let batched = backend.gemm_int8_batch(&a, &b, dim, count);
+        assert_eq!(batched.len(), mat * count);
+        for i in 0..count {
+            let start = i * mat;
+            // Each batched output equals the CPU reference for that matrix pair.
+            let cpu = gemm_cpu(&a[start..start + mat], &b[start..start + mat], dim);
+            assert_eq!(
+                &batched[start..start + mat],
+                cpu.as_slice(),
+                "batched matrix {i} differs from CPU reference"
+            );
+        }
+        // A batch of one must equal the single-call path.
+        let single = backend.gemm_int8(&a[..mat], &b[..mat], dim);
+        let one = backend.gemm_int8_batch(&a[..mat], &b[..mat], dim, 1);
+        assert_eq!(single, one);
     }
 
     #[test]

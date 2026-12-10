@@ -15,32 +15,37 @@ const KTILE: u32 = 32u;
 var<workgroup> tile_a: array<i32, 2048>; // [BLOCK][KTILE]
 var<workgroup> tile_b: array<i32, 2048>; // [KTILE][BLOCK]
 
-fn read_packed_a(idx: u32) -> i32 {
-    let word = mat_a[idx >> 2u];
-    let shift = (idx & 3u) * 8u;
+// `wid.z` selects one of `count` independent matrices packed back to back, so a
+// single dispatch evaluates a mining batch (one extra launch instead of one per
+// nonce).
+fn read_packed_a(base: u32, idx: u32) -> i32 {
+    let p = base + idx;
+    let word = mat_a[p >> 2u];
+    let shift = (p & 3u) * 8u;
     return extractBits(i32(word), shift, 8u);
 }
 
-fn read_packed_b(idx: u32) -> i32 {
-    let word = mat_b[idx >> 2u];
-    let shift = (idx & 3u) * 8u;
+fn read_packed_b(base: u32, idx: u32) -> i32 {
+    let p = base + idx;
+    let word = mat_b[p >> 2u];
+    let shift = (p & 3u) * 8u;
     return extractBits(i32(word), shift, 8u);
 }
 
-fn store4(row: u32, col: u32, n: u32, acc: vec4<i32>) {
+fn store4(base: u32, row: u32, col: u32, n: u32, acc: vec4<i32>) {
     // `acc` holds four consecutive rows for a single output column.
     if (col < n) {
         if (row < n) {
-            mat_c[row * n + col] = acc.x;
+            mat_c[base + row * n + col] = acc.x;
         }
         if (row + 1u < n) {
-            mat_c[(row + 1u) * n + col] = acc.y;
+            mat_c[base + (row + 1u) * n + col] = acc.y;
         }
         if (row + 2u < n) {
-            mat_c[(row + 2u) * n + col] = acc.z;
+            mat_c[base + (row + 2u) * n + col] = acc.z;
         }
         if (row + 3u < n) {
-            mat_c[(row + 3u) * n + col] = acc.w;
+            mat_c[base + (row + 3u) * n + col] = acc.w;
         }
     }
 }
@@ -51,6 +56,7 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
     let n = params.dim;
+    let base = wid.z * n * n;
     let tid = lid.y * 16u + lid.x;
     let row0 = wid.y * BLOCK;
     let col0 = wid.x * BLOCK;
@@ -74,7 +80,7 @@ fn main(
             let gr = row0 + r;
             let gk = k0 + kk;
             if (gr < n && gk < n) {
-                tile_a[idx] = read_packed_a(gr * n + gk);
+                tile_a[idx] = read_packed_a(base, gr * n + gk);
             } else {
                 tile_a[idx] = 0;
             }
@@ -85,7 +91,7 @@ fn main(
             let gk = k0 + kk;
             let gc = col0 + c;
             if (gk < n && gc < n) {
-                tile_b[idx] = read_packed_b(gk * n + gc);
+                tile_b[idx] = read_packed_b(base, gk * n + gc);
             } else {
                 tile_b[idx] = 0;
             }
@@ -115,8 +121,8 @@ fn main(
         workgroupBarrier();
     }
 
-    store4(base_r, base_c, n, acc0);
-    store4(base_r, base_c + 1u, n, acc1);
-    store4(base_r, base_c + 2u, n, acc2);
-    store4(base_r, base_c + 3u, n, acc3);
+    store4(base, base_r, base_c, n, acc0);
+    store4(base, base_r, base_c + 1u, n, acc1);
+    store4(base, base_r, base_c + 2u, n, acc2);
+    store4(base, base_r, base_c + 3u, n, acc3);
 }

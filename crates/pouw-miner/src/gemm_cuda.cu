@@ -22,6 +22,12 @@ __global__ void gemm_int8_kernel(const int8_t* __restrict__ a,
                                 const int8_t* __restrict__ b,
                                 int32_t* __restrict__ c,
                                 int n) {
+    // `blockIdx.z` selects one of `count` matrices packed back to back, so one
+    // launch computes a whole mining batch.
+    const size_t off = (size_t)blockIdx.z * (size_t)n * (size_t)n;
+    a += off;
+    b += off;
+    c += off;
     // tile_a: [k-group][BLOCK rows]; tile_b: [k-group][BLOCK cols].
     // Transposed layout lets the inner loop use aligned 128-bit shared loads.
     __align__(16) __shared__ int tile_a[KG * BLOCK];
@@ -111,9 +117,18 @@ extern "C" int pearlite_cuda_available(void) {
     return count > 0 ? 1 : 0;
 }
 
-extern "C" int pearlite_cuda_gemm(const int8_t* a, const int8_t* b, int32_t* c, int n) {
+// One launch for `count` independent GEMMs. `a`, `b` are count matrices of
+// n*n int8 packed back to back; `c` is count matrices of n*n int32. Batch
+// amortises the per-call launch/synchronise cost that otherwise dominates at
+// the 64x64 consensus dimension.
+extern "C" int pearlite_cuda_gemm_batch(const int8_t* a,
+                                        const int8_t* b,
+                                        int32_t* c,
+                                        int n,
+                                        int count) {
     const size_t mat_bytes = (size_t)n * (size_t)n;
-    if (mat_bytes > g_cap) {
+    const size_t need = mat_bytes * (size_t)count;
+    if (need > g_cap) {
         if (g_a) cudaFree(g_a);
         if (g_b) cudaFree(g_b);
         if (g_c) cudaFree(g_c);
@@ -121,20 +136,24 @@ extern "C" int pearlite_cuda_gemm(const int8_t* a, const int8_t* b, int32_t* c, 
         g_b = nullptr;
         g_c = nullptr;
         g_cap = 0;
-        if (cudaMalloc(&g_a, mat_bytes) != cudaSuccess) return -1;
-        if (cudaMalloc(&g_b, mat_bytes) != cudaSuccess) return -2;
-        if (cudaMalloc(&g_c, mat_bytes * sizeof(int32_t)) != cudaSuccess) return -3;
-        g_cap = mat_bytes;
+        if (cudaMalloc(&g_a, need) != cudaSuccess) return -1;
+        if (cudaMalloc(&g_b, need) != cudaSuccess) return -2;
+        if (cudaMalloc(&g_c, need * sizeof(int32_t)) != cudaSuccess) return -3;
+        g_cap = need;
     }
 
-    if (cudaMemcpy(g_a, a, mat_bytes, cudaMemcpyHostToDevice) != cudaSuccess) return -4;
-    if (cudaMemcpy(g_b, b, mat_bytes, cudaMemcpyHostToDevice) != cudaSuccess) return -5;
+    if (cudaMemcpy(g_a, a, need, cudaMemcpyHostToDevice) != cudaSuccess) return -4;
+    if (cudaMemcpy(g_b, b, need, cudaMemcpyHostToDevice) != cudaSuccess) return -5;
 
-    const dim3 grid((n + BLOCK - 1) / BLOCK, (n + BLOCK - 1) / BLOCK);
+    const dim3 grid((n + BLOCK - 1) / BLOCK, (n + BLOCK - 1) / BLOCK, (unsigned)count);
     const dim3 block(16, 16);
     gemm_int8_kernel<<<grid, block>>>(g_a, g_b, g_c, n);
     if (cudaDeviceSynchronize() != cudaSuccess) return -6;
-    if (cudaMemcpy(c, g_c, mat_bytes * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaMemcpy(c, g_c, need * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
         return -7;
     return 0;
+}
+
+extern "C" int pearlite_cuda_gemm(const int8_t* a, const int8_t* b, int32_t* c, int n) {
+    return pearlite_cuda_gemm_batch(a, b, c, n, 1);
 }

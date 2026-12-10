@@ -485,6 +485,8 @@ fn main() -> Result<()> {
                     let st = Arc::clone(&state);
                     tokio::task::spawn_blocking(move || loop {
                         let Ok(Some((tip_h, tip_hash, _))) = st.store.tip() else {
+                            // No tip yet or a transient store error: don't busy-spin.
+                            std::thread::sleep(std::time::Duration::from_millis(500));
                             continue;
                         };
                         let height = tip_h + 1;
@@ -499,6 +501,7 @@ fn main() -> Result<()> {
                         // Include only mempool txs that are still valid against the tip,
                         // and claim their fees in the coinbase.
                         let Ok(mut utxos) = st.store.load_utxo_set() else {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
                             continue;
                         };
                         // Respect every consensus block limit, keeping one job slot
@@ -586,7 +589,10 @@ fn main() -> Result<()> {
                         );
                         let block = Block { header, txs };
                         if let Err(e) = st.store.commit_block(&block) {
+                            // Another miner may have won this height: back off
+                            // briefly instead of spinning on the same tip.
                             eprintln!("Block #{height} commit skipped: {e}");
+                            std::thread::sleep(std::time::Duration::from_millis(250));
                         } else {
                             let h = block.header.block_hash();
                             st.on_block_committed(&block);
@@ -648,9 +654,24 @@ fn main() -> Result<()> {
             println!("Pool worker addr: {}", hex::encode(worker_addr));
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
-                pool::run_pool_miner(pool, hex::encode(worker_addr), Arc::new(backend), threads)
+                let backend = Arc::new(backend);
+                // Reconnect with backoff: a pool restart or network blip must not
+                // end the miner. Ctrl-C stops the process.
+                loop {
+                    match pool::run_pool_miner(
+                        pool.clone(),
+                        hex::encode(worker_addr),
+                        Arc::clone(&backend),
+                        threads,
+                    )
                     .await
-            })?;
+                    {
+                        Ok(()) => eprintln!("pool connection closed; reconnecting in 5s"),
+                        Err(e) => eprintln!("pool miner error: {e}; reconnecting in 5s"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            });
         }
         Commands::PoolPayout {
             rpc,
