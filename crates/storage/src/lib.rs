@@ -13,6 +13,9 @@ const HASH_TO_HEIGHT_TABLE: TableDefinition<&[u8; 32], u64> =
     TableDefinition::new("hash_to_height");
 const UTXOS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("utxos");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// Maps `model_hash || input_hash` to the BLAKE3 blob hash holding the serialized job payload.
+const JOB_INDEX_TABLE: TableDefinition<&[u8], &[u8; 32]> =
+    TableDefinition::new("job_payload_index");
 
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
@@ -36,6 +39,7 @@ impl ChainStore {
             let _ = write_txn.open_table(HASH_TO_HEIGHT_TABLE)?;
             let _ = write_txn.open_table(UTXOS_TABLE)?;
             let _ = write_txn.open_table(META_TABLE)?;
+            let _ = write_txn.open_table(JOB_INDEX_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -110,6 +114,56 @@ impl ChainStore {
             set.entries.insert(outpoint, output);
         }
         Ok(set)
+    }
+
+    fn job_key(model_hash: &Hash, input_hash: &Hash) -> [u8; 64] {
+        let mut key = [0u8; 64];
+        key[..32].copy_from_slice(model_hash);
+        key[32..].copy_from_slice(input_hash);
+        key
+    }
+
+    /// Persist the blob hash of a job payload under its `(model_hash, input_hash)` identity.
+    pub fn put_job_index(
+        &self,
+        model_hash: &Hash,
+        input_hash: &Hash,
+        blob_hash: &Hash,
+    ) -> Result<()> {
+        let key = Self::job_key(model_hash, input_hash);
+        let w = self.db.begin_write()?;
+        {
+            let mut table = w.open_table(JOB_INDEX_TABLE)?;
+            table.insert(key.as_slice(), blob_hash)?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn get_job_index(&self, model_hash: &Hash, input_hash: &Hash) -> Result<Option<Hash>> {
+        let key = Self::job_key(model_hash, input_hash);
+        let r = self.db.begin_read()?;
+        let table = r.open_table(JOB_INDEX_TABLE)?;
+        Ok(table.get(key.as_slice())?.map(|v| *v.value()))
+    }
+
+    pub fn list_job_index(&self) -> Result<Vec<((Hash, Hash), Hash)>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(JOB_INDEX_TABLE)?;
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (k, v) = entry?;
+            let k = k.value();
+            if k.len() != 64 {
+                continue;
+            }
+            let mut model_hash = [0u8; 32];
+            model_hash.copy_from_slice(&k[..32]);
+            let mut input_hash = [0u8; 32];
+            input_hash.copy_from_slice(&k[32..]);
+            out.push(((model_hash, input_hash), *v.value()));
+        }
+        Ok(out)
     }
 
     /// Validate and atomically commit a new tip block.

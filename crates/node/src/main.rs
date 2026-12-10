@@ -352,15 +352,20 @@ fn main() -> Result<()> {
                         };
                         let height = tip_h + 1;
                         let target = st.next_difficulty_target().unwrap_or([0x1f; 32]);
-                        let mut txs = vec![Transaction {
-                            kind: TxKind::Coinbase { height },
-                            inputs: vec![],
-                            outputs: vec![TxOutput {
-                                amount: block_reward(height),
-                                lock: OutputLock::PubKeyHash(miner_addr),
-                            }],
-                        }];
-                        txs.extend(st.drain_mempool());
+
+                        // Include only mempool txs that are still valid against the tip,
+                        // and claim their fees in the coinbase.
+                        let Ok(mut utxos) = st.store.load_utxo_set() else {
+                            continue;
+                        };
+                        let mut fees = 0u64;
+                        let mut included: Vec<Transaction> = Vec::new();
+                        for tx in st.mempool_snapshot() {
+                            if let Ok(fee) = utxos.apply_tx(&tx, height, 0) {
+                                fees = fees.saturating_add(fee);
+                                included.push(tx);
+                            }
+                        }
 
                         let mut mode = PouwMode::FallbackGemm;
                         if let Some((op, amount, payload)) = st.find_claimable_job() {
@@ -383,12 +388,25 @@ fn main() -> Result<()> {
                                 }],
                             };
                             claim_tx.sign_all(&node_key);
-                            mode = PouwMode::PaidJob {
-                                job_txid: op.txid,
-                                output_hash,
-                            };
-                            txs.push(claim_tx);
+                            if let Ok(claim_fee) = utxos.apply_tx(&claim_tx, height, 0) {
+                                fees = fees.saturating_add(claim_fee);
+                                mode = PouwMode::PaidJob {
+                                    job_txid: op.txid,
+                                    output_hash,
+                                };
+                                included.push(claim_tx);
+                            }
                         }
+
+                        let mut txs = vec![Transaction {
+                            kind: TxKind::Coinbase { height },
+                            inputs: vec![],
+                            outputs: vec![TxOutput {
+                                amount: block_reward(height).saturating_add(fees),
+                                lock: OutputLock::PubKeyHash(miner_addr),
+                            }],
+                        }];
+                        txs.extend(included);
 
                         let merkle_root = compute_merkle_root(&txs);
                         let header = mine_header(
@@ -408,6 +426,7 @@ fn main() -> Result<()> {
                             eprintln!("Block #{height} commit skipped: {e}");
                         } else {
                             let h = block.header.block_hash();
+                            st.on_block_committed(&block);
                             println!(
                                 "Mined Block #{height} | hash={}.. | nonce={} | mode={:?}",
                                 hex::encode(&h[..6]),

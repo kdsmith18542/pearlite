@@ -76,7 +76,6 @@ fn find_payload_for_job(
     job_txid: utxo::Hash,
 ) -> Option<pouw_miner::ComputeJobPayload> {
     let tip_h = state.store.tip().ok().flatten()?.0;
-    let payloads = state.job_payloads.lock().unwrap();
     for h in 0..=tip_h {
         let Ok(Some(blk)) = state.store.get_block(h) else {
             continue;
@@ -90,8 +89,8 @@ fn find_payload_for_job(
                         ..
                     } = out.lock
                     {
-                        if let Some(p) = payloads.get(&(model_hash, input_hash)) {
-                            return Some(p.clone());
+                        if let Some(p) = state.get_job_payload(&model_hash, &input_hash) {
+                            return Some(p);
                         }
                     }
                 }

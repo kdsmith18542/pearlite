@@ -5,7 +5,6 @@ use consensus::{
 };
 use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use storage::blobs::BlobStore;
 use storage::ChainStore;
@@ -26,7 +25,6 @@ pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
     pub mempool: Mutex<Vec<Transaction>>,
-    pub job_payloads: Mutex<HashMap<(Hash, Hash), ComputeJobPayload>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
     pub target_block_time_secs: u64,
@@ -39,7 +37,6 @@ impl NodeState {
             store,
             blobs,
             mempool: Mutex::new(Vec::new()),
-            job_payloads: Mutex::new(HashMap::new()),
             gossip_tx,
             peer_count: Mutex::new(0),
             target_block_time_secs,
@@ -94,36 +91,75 @@ impl NodeState {
         let txid = tx.txid();
         let mut utxos = self.store.load_utxo_set()?;
         let height = self.store.tip()?.map(|(h, _, _)| h + 1).unwrap_or(1);
-        utxos.apply_tx(&tx, height, 0)?;
 
         let mut pool = self.mempool.lock().unwrap();
-        if !pool.iter().any(|existing| existing.txid() == txid) {
-            pool.push(tx.clone());
-            let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
+        if pool.iter().any(|existing| existing.txid() == txid) {
+            return Ok(txid);
         }
+        // Validate against the chain plus every mempool tx, so conflicting
+        // spends of the same outpoint cannot both enter the pool.
+        for existing in pool.iter() {
+            utxos.apply_tx(existing, height, 0)?;
+        }
+        utxos.apply_tx(&tx, height, 0)?;
+
+        pool.push(tx.clone());
+        let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
         Ok(txid)
     }
 
-    pub fn drain_mempool(&self) -> Vec<Transaction> {
+    /// Drop mempool txs that were included in (or conflict with) a committed block.
+    pub fn on_block_committed(&self, block: &Block) {
+        let included: Vec<Hash> = block.txs.iter().map(|tx| tx.txid()).collect();
+        let spent: Vec<OutPoint> = block
+            .txs
+            .iter()
+            .flat_map(|tx| tx.inputs.iter().map(|input| input.prev_out))
+            .collect();
         let mut pool = self.mempool.lock().unwrap();
-        std::mem::take(&mut *pool)
+        pool.retain(|tx| {
+            !included.contains(&tx.txid())
+                && !tx
+                    .inputs
+                    .iter()
+                    .any(|input| spent.contains(&input.prev_out))
+        });
     }
 
-    pub fn register_job_payload(&self, payload: ComputeJobPayload, gossip: bool) -> (Hash, Hash) {
-        let key = (payload.model_hash(), payload.input_hash());
-        let mut map = self.job_payloads.lock().unwrap();
-        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(key) {
-            e.insert(payload.clone());
-            if gossip {
-                let _ = self.gossip_tx.send(P2pMessage::NewJobPayload(payload));
-            }
+    pub fn mempool_snapshot(&self) -> Vec<Transaction> {
+        self.mempool.lock().unwrap().clone()
+    }
+
+    /// Persist a job payload (blob store) and index it by `(model_hash, input_hash)`.
+    pub fn register_job_payload(
+        &self,
+        payload: ComputeJobPayload,
+        gossip: bool,
+    ) -> Result<(Hash, Hash)> {
+        let model_hash = payload.model_hash();
+        let input_hash = payload.input_hash();
+        let bytes = serde_json::to_vec(&payload)?;
+        let blob_hash = self.blobs.put(&bytes)?;
+        self.store
+            .put_job_index(&model_hash, &input_hash, &blob_hash)?;
+        if gossip {
+            let _ = self.gossip_tx.send(P2pMessage::NewJobPayload(payload));
         }
-        key
+        Ok((model_hash, input_hash))
+    }
+
+    pub fn get_job_payload(
+        &self,
+        model_hash: &Hash,
+        input_hash: &Hash,
+    ) -> Option<ComputeJobPayload> {
+        let blob_hash = self.store.get_job_index(model_hash, input_hash).ok()??;
+        let bytes = self.blobs.get(&blob_hash).ok()??;
+        serde_json::from_slice(&bytes).ok()
     }
 
     pub fn find_claimable_job(&self) -> Option<(OutPoint, u64, ComputeJobPayload)> {
         let utxos = self.store.load_utxo_set().ok()?;
-        let payloads = self.job_payloads.lock().unwrap();
         for (op, out) in &utxos.entries {
             if let OutputLock::JobEscrow {
                 model_hash,
@@ -131,11 +167,117 @@ impl NodeState {
                 ..
             } = out.lock
             {
-                if let Some(payload) = payloads.get(&(model_hash, input_hash)) {
-                    return Some((*op, out.amount, payload.clone()));
+                if let Some(payload) = self.get_job_payload(&model_hash, &input_hash) {
+                    return Some((*op, out.amount, payload));
                 }
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use rand::rngs::OsRng;
+    use utxo::{pubkey_hash, TxInput};
+
+    fn transfer(from: OutPoint, amount: u64, key: &SigningKey, to: Hash) -> Transaction {
+        let mut tx = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: from,
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount,
+                lock: OutputLock::PubKeyHash(to),
+            }],
+        };
+        tx.sign_all(key);
+        tx
+    }
+
+    #[test]
+    fn test_mempool_rejects_conflicts_and_prunes_committed_blocks() {
+        let dir = std::env::temp_dir().join(format!("pearlite_state_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+
+        let key = SigningKey::generate(&mut OsRng);
+        let addr = pubkey_hash(&key.verifying_key().to_bytes());
+        let other = pubkey_hash(&SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
+
+        let state = NodeState::new(store, blobs, 60);
+        state.ensure_genesis(addr).unwrap();
+
+        let utxos = state.store.load_utxo_set().unwrap();
+        let (outpoint, output) = utxos
+            .entries
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .next()
+            .unwrap();
+
+        let tx1 = transfer(outpoint, output.amount - 1, &key, other);
+        let tx2 = transfer(outpoint, output.amount - 2, &key, addr);
+
+        // First spend enters the pool; the conflicting second spend must be rejected.
+        state.add_to_mempool(tx1.clone()).unwrap();
+        assert!(state.add_to_mempool(tx2.clone()).is_err());
+        assert_eq!(state.mempool_snapshot().len(), 1);
+
+        // A block including tx1 clears it from the pool.
+        let genesis = state.store.get_block(0).unwrap().unwrap();
+        state.on_block_committed(&Block {
+            header: genesis.header.clone(),
+            txs: vec![tx1.clone()],
+        });
+        assert!(state.mempool_snapshot().is_empty());
+
+        // A block spending the same outpoint (tx2) also evicts the conflicting tx.
+        state.add_to_mempool(tx1).unwrap();
+        state.on_block_committed(&Block {
+            header: genesis.header,
+            txs: vec![tx2],
+        });
+        assert!(state.mempool_snapshot().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_job_payload_registry_persists_across_restart() {
+        let dir = std::env::temp_dir().join(format!("pearlite_jobs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let payload = ComputeJobPayload {
+            dim: 4,
+            layers: 2,
+            weights_a: (0..16).map(|v| v as i8 - 8).collect(),
+            input_b: (0..16).map(|v| 8 - v as i8).collect(),
+        };
+
+        let (model_hash, input_hash) = {
+            let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+            let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+            let state = NodeState::new(store, blobs, 60);
+            state.register_job_payload(payload.clone(), false).unwrap()
+        };
+
+        // Reopen from disk: the payload must survive a node restart.
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+        let state = NodeState::new(store, blobs, 60);
+        let loaded = state.get_job_payload(&model_hash, &input_hash).unwrap();
+        assert_eq!(loaded.dim, payload.dim);
+        assert_eq!(loaded.layers, payload.layers);
+        assert_eq!(loaded.weights_a, payload.weights_a);
+        assert_eq!(loaded.input_b, payload.input_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

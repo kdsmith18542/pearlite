@@ -184,6 +184,12 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                         "input_hash": hex::encode(input_hash),
                         "work_units": work_units,
                         "expiry_height": expiry_height,
+                        "payload_available": state
+                            .store
+                            .get_job_index(&model_hash, &input_hash)
+                            .ok()
+                            .flatten()
+                            .is_some(),
                     })),
                     _ => None,
                 })
@@ -196,7 +202,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("missing payload param"))?;
             let payload: ComputeJobPayload = serde_json::from_value(payload_val)?;
-            let (model_hash, input_hash) = state.register_job_payload(payload, true);
+            let (model_hash, input_hash) = state.register_job_payload(payload, true)?;
             Ok(json!({
                 "model_hash": hex::encode(model_hash),
                 "input_hash": hex::encode(input_hash),

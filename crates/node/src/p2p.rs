@@ -84,6 +84,7 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                 }
                                 P2pMessage::NewBlock(blk) => {
                                     if state.store.commit_block(&blk).is_ok() {
+                                        state.on_block_committed(&blk);
                                         let _ = state.gossip_tx.send(P2pMessage::NewBlock(blk));
                                     }
                                 }
@@ -91,7 +92,7 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                     let _ = state.add_to_mempool(tx);
                                 }
                                 P2pMessage::NewJobPayload(payload) => {
-                                    state.register_job_payload(payload, false);
+                                    let _ = state.register_job_payload(payload, false);
                                 }
                             }
                         }
@@ -126,6 +127,7 @@ fn apply_received_blocks(state: &NodeState, blocks: &[Block]) {
             if state.store.commit_block(blk).is_err() {
                 break;
             }
+            state.on_block_committed(blk);
         }
     }
 }
