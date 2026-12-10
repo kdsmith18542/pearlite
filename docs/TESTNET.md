@@ -108,7 +108,8 @@ per GPU launch; see [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 - [x] Two independent nodes compute the same genesis hash.
 - [x] At least 20 blocks mined, and `node verify` matches every block (checked
       on both nodes).
-- [ ] Pool restart keeps shares; a payout from unlocked rewards is mined.
+- [x] Pool restart keeps shares and gives the next block its own round.
+- [ ] A payout from unlocked rewards is mined (first rewards unlock at block 721).
 - [x] Testnet genesis hash and reset policy published (sections 1 and 2).
 - [ ] Seed endpoint published (waits on the domain).
 - [ ] Homepage and pool page live over HTTPS, with connection instructions and
