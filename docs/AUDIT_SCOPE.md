@@ -23,7 +23,10 @@ criteria and the work that cannot be closed from the repository alone.
 1. UTXO covenant transitions: `JobEscrow` → `JobClaim` → `Challenge` /
    `JobRefund`; `BlockReward` → `BlockChallenge`.
 2. ML-DSA-44 verification path, signature malleability, and the Ed25519 sunset
-   boundary.
+   boundary. The current `ml-dsa 0.1.3` crate is pure Rust but upstream warns it
+   has **never been independently audited**; include a dependency review and
+   decide whether to keep it, pin it, or switch to an audited FIPS 204
+   implementation before mainnet.
 3. Canonical encoding and domain separation (`work_seed`, `txid`,
    `signing_digest`, `block_hash`).
 4. Full vs light verification: can a light node be tricked into a permanent
