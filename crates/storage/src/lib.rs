@@ -5,7 +5,7 @@ use consensus::{
     block_reward, block_size_bytes, block_work, compute_merkle_root, execute_compute_job_cpu,
     median_time_past, retarget_difficulty_target, verify_pouw_full, Block, BlockHeader,
     ComputeJobPayload, PouwMode, MAX_BLOCK_BYTES, MAX_FUTURE_DRIFT_SECS, MAX_JOB_TXS_PER_BLOCK,
-    MEDIAN_TIME_PAST_WINDOW, TARGET_BLOCK_TIME_SECS,
+    MAX_TXS_PER_BLOCK, MEDIAN_TIME_PAST_WINDOW, TARGET_BLOCK_TIME_SECS,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::collections::HashSet;
@@ -700,6 +700,11 @@ impl ChainStore {
             "block exceeds {MAX_BLOCK_BYTES} consensus bytes"
         );
         ensure!(
+            block.txs.len() <= MAX_TXS_PER_BLOCK,
+            "block contains {} txs, max {MAX_TXS_PER_BLOCK}",
+            block.txs.len()
+        );
+        ensure!(
             matches!(
                 block.txs.first().map(|tx| &tx.kind),
                 Some(TxKind::Coinbase { .. })
@@ -926,6 +931,11 @@ impl ChainStore {
             ensure!(
                 block_size_bytes(blk) <= MAX_BLOCK_BYTES,
                 "reorg block exceeds {MAX_BLOCK_BYTES} consensus bytes"
+            );
+            ensure!(
+                blk.txs.len() <= MAX_TXS_PER_BLOCK,
+                "reorg block contains {} txs, max {MAX_TXS_PER_BLOCK}",
+                blk.txs.len()
             );
             ensure!(
                 matches!(

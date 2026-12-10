@@ -29,6 +29,8 @@ const DECAY_PER_BLOCK: u128 = 4_294_965_807;
 pub const MAX_BLOCK_BYTES: usize = 2_000_000;
 /// Maximum job-related transactions per block.
 pub const MAX_JOB_TXS_PER_BLOCK: usize = 100;
+/// Hard ceiling on all transactions in a block (size is the real limiter).
+pub const MAX_TXS_PER_BLOCK: usize = 10_000;
 /// Node policy: minimum relay fee in nacre per canonical byte.
 pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
 /// Reject timestamps more than two hours ahead of local wall clock.
