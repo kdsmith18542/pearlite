@@ -10,7 +10,7 @@ testnet.** Do not send mainnet funds or reuse mainnet keys.
 | Network | `testnet` (`--network testnet`) |
 | Genesis timestamp | `1_780_000_000` (distinct from mainnet) |
 | Genesis value | 0 nacre to burn address `0x7e…7e` |
-| Genesis hash | computed on first start; see the launch log / `getblock 0` |
+| Genesis hash | `1290318540c4bfc1fdbaffde6e06d02c5a221712780f3c0b7f002f6d86771c05` |
 | Block time / difficulty | 60 s / LWMA 60, same as mainnet |
 | Signatures | ML-DSA-44, Ed25519 sunset |
 | Challenge window | 720 blocks |
@@ -60,6 +60,20 @@ Payouts use the 720-block matured `BlockReward` outputs; there is no faucet.
 ## 5. What is already verified
 
 The testnet genesis code path is covered by
-`test_testnet_genesis_differs_from_mainnet`; a side-by-side instance on the VPS
-is started with alternate ports and a separate data directory, then checked with
-`getblock 0` / `node verify` before any public announcement.
+`test_testnet_genesis_differs_from_mainnet`.
+
+On the reference VPS, a side-by-side testnet instance was started on
+`19333/19332/19334/19340` with `/var/lib/pearlite-testnet`, mined by the GTX 1080
+through an SSH tunnel, and checked:
+
+| Check | Result |
+| :--- | :--- |
+| Genesis hash | `1290318540c4bfc1fdbaffde6e06d02c5a221712780f3c0b7f002f6d86771c05` (differs from mainnet `bb758951…`) |
+| Genesis lock | burn address `0x7e…7e` |
+| Worker | 63 fully verified shares |
+| Chain | height 18 |
+| `node verify` | **18/18 block certificates matched** |
+| Public exposure | none; testnet listeners stayed on loopback/tunnel and the process is stopped |
+
+The testnet data directory remains at `/var/lib/pearlite-testnet` for the next
+drill; no public announcement has been made.

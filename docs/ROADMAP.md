@@ -95,5 +95,5 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance. Release packaging is ready in [RELEASE.md](RELEASE.md).
-- [ ] **Public Incentivized Testnet:** testnet genesis/config prepared in [TESTNET.md](TESTNET.md); multi-vendor GPU stress test (GTX 10-series Pascal, RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc) still needs external hardware.
+- [ ] **Public Incentivized Testnet:** testnet genesis/config prepared and locally verified (18/18 blocks) in [TESTNET.md](TESTNET.md); public multi-vendor GPU stress test (GTX 10-series Pascal, RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc) still needs external hardware.
 - [ ] **Fair-Launch Mainnet Genesis:** 0% premine, 0% VC allocation, 100% mined via PoUW + real AI compute fees.
