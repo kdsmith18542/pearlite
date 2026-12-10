@@ -42,6 +42,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 
 **P0 — consensus bugs**
 - [ ] **Remove `PaidJob` 2× fork-choice weight:** chain weight = PoW only; bind all `pouw_cert` fields (incl. `mode`) into `work_seed()` so mined headers can't be relabeled; validate `PaidJob` against a matching `JobClaim` if the label stays.
+- [ ] **PQC signatures (ML-DSA-44):** add `PqcHash` lock + `sig_type`, verify with FIPS 204; wallet generates PQC keys; flag height disables Ed25519. Hashes stay BLAKE3.
 - [ ] **Proved job challenges:** consensus must re-execute (per-layer Merkle commitments + single-layer fraud proof) instead of accepting any `actual_output_hash != claimed_output_hash`; add miner claim bonds and challenger bonds; require output data availability.
 - [ ] **No floating point in consensus:** integer emission and integer LWMA (replace `f64::powf` and the `f64` retarget ratio).
 - [ ] **Canonical binary encoding** for headers/txs (replace `serde_json` hashing).

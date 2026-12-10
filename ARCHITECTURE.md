@@ -37,7 +37,7 @@ pearltypeproj/
 
 Rather than adding a full EVM/smart-contract VM, the ledger uses a **parallelizable UTXO model** with **5 native transaction types**:
 
-1. **`Transfer`**: Standard UTXO spend (inputs signed with `Ed25519`, outputs locked to `PubKeyHash`).
+1. **`Transfer`**: Standard UTXO spend (inputs signed with `Ed25519` today; PQC migration to ML-DSA-44 planned pre-mainnet — see IMPROVEMENT_PLAN P0.5, addresses stay `BLAKE3(pubkey)`).
 2. **`JobEscrow`**: Buyer locks `amount` tokens for a compute job:
    * `model_hash` (`[u8; 32]`): Content hash of the quantized model / weights.
    * `input_hash` (`[u8; 32]`): Hash of the prompt / input tensor batch.
@@ -72,7 +72,6 @@ Each block header commits to:
 ---
 
 ## 5. Tokenomics (Decided — code pending)
-
 * **Target Block Time:** `60s` (devnet configurable down to `1–5s`).
 * **Difficulty Retarget:** LWMA over `60` blocks (code still at `10`; see T4).
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
