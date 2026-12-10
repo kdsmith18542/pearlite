@@ -1,0 +1,359 @@
+use anyhow::Result;
+use consensus::{
+    compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
+    BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
+};
+use std::time::Instant;
+use utxo::Hash;
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct GemmParams {
+    dim: u32,
+}
+
+pub enum ComputeBackend {
+    Wgpu {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        pipeline: wgpu::ComputePipeline,
+        bind_group_layout: wgpu::BindGroupLayout,
+        adapter_name: String,
+        backend_name: String,
+    },
+    CpuFallback,
+}
+
+impl ComputeBackend {
+    /// Initialize cross-vendor GPU compute via wgpu (Vulkan/Metal/DX12), falling back to CPU if unavailable.
+    pub fn new_auto() -> Self {
+        match pollster::block_on(Self::try_init_wgpu()) {
+            Ok(gpu) => gpu,
+            Err(_) => Self::CpuFallback,
+        }
+    }
+
+    async fn try_init_wgpu() -> Result<Self> {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .ok_or_else(|| anyhow::anyhow!("no wgpu adapter found"))?;
+
+        let info = adapter.get_info();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default(), None)
+            .await?;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gemm_int8_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("gemm_int8.wgsl").into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gemm_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gemm_pipeline_layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gemm_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: "main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        Ok(Self::Wgpu {
+            device,
+            queue,
+            pipeline,
+            bind_group_layout,
+            adapter_name: info.name,
+            backend_name: format!("{:?}", info.backend),
+        })
+    }
+
+    pub fn description(&self) -> String {
+        match self {
+            Self::Wgpu {
+                adapter_name,
+                backend_name,
+                ..
+            } => format!("GPU: {adapter_name} ({backend_name})"),
+            Self::CpuFallback => "CPU Fallback (no Vulkan/GPU adapter)".to_string(),
+        }
+    }
+
+    /// Compute C = A * B (N x N, INT8 -> INT32) using GPU (if available) or CPU fallback.
+    pub fn gemm_int8(&self, a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
+        match self {
+            Self::Wgpu {
+                device,
+                queue,
+                pipeline,
+                bind_group_layout,
+                ..
+            } => {
+                let n = dim as usize;
+                let count = n * n;
+                let a_i32: Vec<i32> = a.iter().map(|&v| v as i32).collect();
+                let b_i32: Vec<i32> = b.iter().map(|&v| v as i32).collect();
+
+                let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("params"),
+                    contents: bytemuck::bytes_of(&GemmParams { dim }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mat_a"),
+                    contents: bytemuck::cast_slice(&a_i32),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mat_b"),
+                    contents: bytemuck::cast_slice(&b_i32),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let out_size = (count * std::mem::size_of::<i32>()) as u64;
+                let c_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mat_c"),
+                    size: out_size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("staging"),
+                    size: out_size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("gemm_bg"),
+                    layout: bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: a_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: b_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: c_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    let wg = (dim + 15) / 16;
+                    pass.dispatch_workgroups(wg, wg, 1);
+                }
+                encoder.copy_buffer_to_buffer(&c_buf, 0, &staging, 0, out_size);
+                queue.submit(Some(encoder.finish()));
+
+                let slice = staging.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                device.poll(wgpu::Maintain::Wait);
+                rx.recv().unwrap().unwrap();
+
+                let data = slice.get_mapped_range();
+                let result: Vec<i32> = bytemuck::cast_slice(&data).to_vec();
+                drop(data);
+                staging.unmap();
+                result
+            }
+            Self::CpuFallback => gemm_cpu(a, b, dim),
+        }
+    }
+}
+
+pub fn gemm_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
+    let n = dim as usize;
+    let mut c = vec![0i32; n * n];
+    for r in 0..n {
+        for col in 0..n {
+            c[r * n + col] = compute_spot_check_dot(a, b, dim, r as u32, col as u32);
+        }
+    }
+    c
+}
+
+/// Mine a valid PoUW block header by searching nonces until `work_hash <= difficulty_target`.
+pub fn mine_header(
+    backend: &ComputeBackend,
+    height: u64,
+    prev_hash: Hash,
+    merkle_root: Hash,
+    timestamp: u64,
+    difficulty_target: Hash,
+    mode: PouwMode,
+    matrix_dim: u32,
+) -> BlockHeader {
+    let mut nonce = 0u64;
+    let n = matrix_dim as usize;
+
+    loop {
+        let mut header = BlockHeader {
+            height,
+            prev_hash,
+            merkle_root,
+            timestamp,
+            difficulty_target,
+            nonce,
+            pouw_cert: PouwCertificate {
+                mode: mode.clone(),
+                matrix_dim,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        };
+
+        let seed = header.work_seed();
+        let (a, b) = generate_matrices(&seed, matrix_dim);
+        let c = backend.gemm_int8(&a, &b, matrix_dim);
+
+        let mut h = blake3::Hasher::new();
+        for v in &c {
+            h.update(&v.to_le_bytes());
+        }
+        let commitment = *h.finalize().as_bytes();
+        let work_hash = compute_work_hash(&seed, &commitment);
+
+        if work_hash <= difficulty_target {
+            let indices =
+                derive_spot_check_indices(&seed, &commitment, matrix_dim, SPOT_CHECK_COUNT);
+            let spot_checks = indices
+                .into_iter()
+                .map(|(row, col)| SpotCheck {
+                    row,
+                    col,
+                    value: c[(row as usize) * n + (col as usize)],
+                })
+                .collect();
+
+            header.pouw_cert.output_commitment = commitment;
+            header.pouw_cert.spot_checks = spot_checks;
+            header.pouw_cert.work_hash = work_hash;
+            return header;
+        }
+        nonce += 1;
+    }
+}
+
+pub struct BenchmarkReport {
+    pub backend_desc: String,
+    pub dim: u32,
+    pub iters: u32,
+    pub total_secs: f64,
+    pub gops: f64,
+    pub bit_exact_cpu_match: bool,
+}
+
+/// Benchmark INT8 GEMM on the active compute backend and verify bit-exactness against CPU.
+pub fn run_benchmark(backend: &ComputeBackend, dim: u32, iters: u32) -> BenchmarkReport {
+    let seed = [42u8; 32];
+    let (a, b) = generate_matrices(&seed, dim);
+
+    // Warmup + CPU reference check
+    let gpu_out = backend.gemm_int8(&a, &b, dim);
+    let cpu_out = gemm_cpu(&a, &b, dim);
+    let bit_exact_cpu_match = gpu_out == cpu_out;
+
+    let start = Instant::now();
+    for _ in 0..iters {
+        let _ = backend.gemm_int8(&a, &b, dim);
+    }
+    let total_secs = start.elapsed().as_secs_f64();
+    let ops_per_iter = 2.0 * (dim as f64).powi(3);
+    let gops = (ops_per_iter * (iters as f64)) / total_secs / 1e9;
+
+    BenchmarkReport {
+        backend_desc: backend.description(),
+        dim,
+        iters,
+        total_secs,
+        gops,
+        bit_exact_cpu_match,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_backend_matches_cpu_exact() {
+        let backend = ComputeBackend::new_auto();
+        let report = run_benchmark(&backend, 32, 1);
+        assert!(report.bit_exact_cpu_match);
+    }
+}

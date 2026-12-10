@@ -1,0 +1,17 @@
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Local devnet / data / logs
+*.db
+*.sqlite
+*.log
+.env
+data/

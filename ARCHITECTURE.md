@@ -1,0 +1,78 @@
+# Pearlite (`PRLT`) — Protocol & Architecture Specification (Draft)
+
+A clean-slate, Rust-native **Layer-1 Proof-of-Useful-Work (PoUW)** blockchain designed to support **cross-vendor consumer GPUs** and **real AI compute demand**, without the data-center hardware lock-in of Pearl v4 (PIP-3).
+
+---
+
+## 1. Key Improvements Over Pearl / PearlHash
+
+| Area | Pearl / PearlHash (v4 / PIP-3) | This Protocol |
+| :--- | :--- | :--- |
+| **Hardware Support** | v4 targets native FP8 tensor profiles (Hopper/Blackwell), excluding consumer RTX 20/30/40 and AMD/Intel GPUs. | **Cross-vendor baseline (`wgpu`/Vulkan)** using deterministic `INT8` matrix/tensor arithmetic—runs on NVIDIA RTX, AMD RDNA, and Intel Arc. Optional CUDA/ROCm backends for extra throughput. |
+| **Useful Work Model** | Synthetic NoisyGEMM ("AI-shaped PoW"); no native on-chain buyer marketplace. | **Hybrid PoUW:** Miners prioritize **paid AI inference/compute jobs** from the mempool (`JobEscrow` UTXOs) and fall back to deterministic `INT8` GEMM when the job queue is empty. |
+| **Verification Overhead** | Heavy local Plonky2 ZK proof generation on every block ("ZK tax"). | **Deterministic Spot-Check + Optimistic Challenge:** Fast Freivalds/row-col spot-checks for instant block acceptance, backed by a challenge window (`ChallengeTx`) for full fraud-proof slashing on paid jobs. |
+| **Game Theory** | Vulnerable to `noise_rank` jackpot manipulation (requiring emergency softforks). | **Linear Work Scaling:** Difficulty and block weight scale strictly with verified MACs/FLOPs—no tunable noise-rank multipliers. |
+| **Codebase** | 4-language monorepo (Go + Rust + C FFI + Python/CUDA). | **Unified Rust Workspace** (`Cargo`) for node, consensus, UTXO state, wallet, and GPU miner. |
+
+---
+
+## 2. Workspace Structure
+
+```text
+pearltypeproj/
+├── Cargo.toml              # Workspace root
+├── ARCHITECTURE.md         # This specification
+├── crates/
+│   ├── utxo/               # UTXO types, transactions, native JobEscrow covenants, Ed25519 signatures
+│   ├── consensus/          # Block headers, PoUW certificate validation, difficulty retargeting, emission
+│   ├── pouw-miner/         # Cross-vendor wgpu (Vulkan) INT8 GEMM engine + job runner + benchmark
+│   ├── node/               # Full node, in-memory/sled UTXO store, devnet block producer, RPC
+│   └── wallet/             # CLI wallet for keygen, transfers, and submitting JobEscrow orders
+```
+
+---
+
+## 3. Ledger: UTXO with Native Compute-Job Covenants
+
+Rather than adding a full EVM/smart-contract VM, the ledger uses a **parallelizable UTXO model** with **5 native transaction types**:
+
+1. **`Transfer`**: Standard UTXO spend (inputs signed with `Ed25519`, outputs locked to `PubKeyHash`).
+2. **`JobEscrow`**: Buyer locks `amount` tokens for a compute job:
+   * `model_hash` (`[u8; 32]`): Content hash of the quantized model / weights.
+   * `input_hash` (`[u8; 32]`): Hash of the prompt / input tensor batch.
+   * `work_units` (`u64`): Estimated deterministic MACs/ops required.
+   * `expiry_height` (`u64`): Block height after which the buyer can reclaim funds if unfulfilled.
+   * `buyer_pubkey` (`[u8; 32]`): Refund recipient.
+3. **`JobClaim`**: Miner (or block producer) references an unspent `JobEscrow` UTXO, provides `output_hash` + `spot_check_proof`, and routes the escrowed fee to `miner_pubkey` (subject to a `CHALLENGE_WINDOW` lock before spendability).
+4. **`JobRefund`**: Buyer reclaims an unfulfilled `JobEscrow` UTXO once `chain_height > expiry_height`.
+5. **`Challenge`**: Any verifier who re-runs the job and finds `actual_output_hash != claimed_output_hash` submits a fraud proof within `CHALLENGE_WINDOW` blocks, slashing the miner's locked job reward/bond and claiming a bounty.
+
+---
+
+## 4. Hybrid PoUW Consensus
+
+### 4.1 Block Header & PoUW Certificate
+Each block header commits to:
+* `prev_hash` (`[u8; 32]`)
+* `merkle_root` (`[u8; 32]`)
+* `height` (`u64`) & `timestamp` (`u64`)
+* `difficulty_target` (`[u8; 32]`)
+* `nonce` (`u64`)
+* `pouw_cert`:
+  * `mode`: `PaidJob { job_tx_id, output_hash }` or `FallbackGemm`
+  * `matrix_dim` (`u32`): Dimension $N$ of the deterministic $N \times N$ `INT8 × INT8 → INT32` GEMM workload seeded from `prev_hash || merkle_root || nonce`.
+  * `spot_check_indices` & `spot_check_values`: Deterministic row/column dot-product proofs (derived via Fiat-Shamir `BLAKE3` over the output commitment) that any full node can verify in $O(N)$ time in microseconds.
+  * `work_hash` (`[u8; 32]`): `BLAKE3(header_prefix || output_commitment)` which must satisfy `work_hash <= difficulty_target`.
+
+### 4.2 Why `INT8 × INT8 → INT32`?
+* **Bit-Exact Cross-Vendor Determinism:** Integer accumulation (`i8 * i8 -> i32`) produces identical results across NVIDIA, AMD, Intel, and CPU verifiers—avoiding floating-point rounding drift that forces hardware whitelists.
+* **AI-Aligned:** Modern quantized LLM inference (GGUF/GPTQ/AWQ `INT8`) relies heavily on `INT8` matrix multiplication.
+
+---
+
+## 5. Tokenomics (Initial Devnet Parameters)
+
+* **Target Block Time:** `60s` (devnet configurable down to `1–5s`).
+* **Difficulty Retarget:** LWMA / moving-window adjustment every `10` blocks.
+* **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees.
+* **Max Supply:** `1,000,000,000` tokens (adjustable prior to mainnet genesis).

@@ -1,0 +1,63 @@
+# Pearlite (`PRLT`)
+
+A **Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Layer-1 blockchain** built from scratch for consumer GPUs and real AI compute demand.
+
+## Why This Exists
+
+Existing PoUW networks like Pearl (PRL / PearlHash) demonstrated that GPU matrix multiplication can secure a blockchain, but ran into three major bottlenecks:
+1. **Hardware Lock-In (v4 / PIP-3):** Moving to strict native FP8 profiles restricts mining to data-center/enterprise hardware (NVIDIA Hopper/Blackwell), cutting out consumer RTX 20/30/40-series and AMD/Intel GPUs.
+2. **Unbought Demand:** Synthetic matrix multiplication is "AI-shaped PoW" unless tied to a real buyer marketplace.
+3. **ZK & Game-Theory Overhead:** Heavy local Plonky2 proof generation adds a steep "ZK tax" for miners, while tunable noise parameters created jackpot-manipulation exploits.
+
+**This project solves all three** with a unified Rust stack, deterministic `INT8 × INT8 → INT32` cross-vendor GPU compute (`wgpu` / Vulkan), native UTXO compute-job escrow covenants, and lightweight spot-check + optimistic challenge verification.
+
+---
+
+## Architecture & Docs
+
+* [ARCHITECTURE.md](ARCHITECTURE.md) — High-level system design & crate overview
+* [docs/ROADMAP.md](docs/ROADMAP.md) — Phased development roadmap (Devnet → Testnet → Mainnet)
+* [docs/POUW_PROTOCOL.md](docs/POUW_PROTOCOL.md) — Detailed PoUW math, anti-cheat guarantees, and job escrow lifecycle
+* [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md) — Cross-vendor GPU support matrix & kernel strategy
+
+---
+
+## Workspace Crates
+
+| Crate | Purpose |
+| :--- | :--- |
+| `crates/utxo` | UTXO ledger, `Ed25519` signatures, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants |
+| `crates/consensus` | Block headers, deterministic `INT8` matrix generation, $O(N)$ spot-check verification, emission schedule |
+| `crates/pouw-miner` | Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel, CPU fallback, and benchmark runner |
+| `crates/node` | Full node prototype, local devnet runner (`devnet`), and GPU benchmark (`bench`) |
+| `crates/wallet` | CLI wallet (`keygen`, address derivation) |
+
+---
+
+## Quickstart
+
+> Requires Rust toolchain (`cargo`) and a Vulkan/Metal/DX12-capable GPU (falls back to CPU automatically if none is detected).
+
+```bash
+# Run workspace unit tests
+cargo test
+
+# Benchmark cross-vendor INT8 GEMM on your GPU (and verify bit-exact CPU match)
+cargo run --release -p node -- bench --dim 256 --iters 10
+
+# Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
+cargo run --release -p node -- devnet --blocks 4 --dim 64
+
+# Generate a wallet keypair
+cargo run -p wallet -- keygen
+```
+
+---
+
+## License
+
+Dual-licensed under either of:
+* [MIT License](LICENSE-MIT)
+* [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
