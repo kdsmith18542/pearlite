@@ -101,6 +101,12 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()> {
+    // Loopback clients (the wallet, local scripts) may submit transactions;
+    // remote clients are restricted to read-only methods.
+    let is_local = stream
+        .peer_addr()
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false);
     let (method, path, body) = match read_http_request(&mut stream).await {
         Ok(req) => req,
         Err(e) => {
@@ -147,7 +153,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()>
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
         Ok(req) => {
             let id = req.id.clone().unwrap_or(Value::Null);
-            match dispatch(&state, &req.method, req.params) {
+            match dispatch(&state, &req.method, req.params, is_local) {
                 Ok(result) => RpcResponse {
                     jsonrpc: "2.0",
                     id,
@@ -180,7 +186,10 @@ async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()>
     Ok(())
 }
 
-fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
+fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> Result<Value> {
+    if is_write_method(method) && !is_local {
+        anyhow::bail!("method `{method}` is only available to loopback clients");
+    }
     match method {
         "getinfo" => {
             let tip = state.store.tip()?;
@@ -386,5 +395,25 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
             Ok(json!({ "hash": hash_hex, "data": hex::encode(data) }))
         }
         _ => Err(anyhow::anyhow!("unknown method: {method}")),
+    }
+}
+
+/// Methods that mutate node state or the mempool. Only loopback clients may call them.
+fn is_write_method(method: &str) -> bool {
+    matches!(method, "sendrawtx" | "submitjobpayload" | "putblob")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_write_methods_are_loopback_only() {
+        assert!(is_write_method("sendrawtx"));
+        assert!(is_write_method("submitjobpayload"));
+        assert!(is_write_method("putblob"));
+        assert!(!is_write_method("getinfo"));
+        assert!(!is_write_method("getchainstats"));
+        assert!(!is_write_method("getblock"));
     }
 }
