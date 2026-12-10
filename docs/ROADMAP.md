@@ -31,6 +31,38 @@
 - [x] **Stratum-PoUW Pool Protocol:** Pool node (`node pool`, full P2P + JSON-RPC + pool), worker miner (`node pool-mine`), and pro-rata payout (`node pool-payout`) in `crates/node/src/pool.rs`. Shares persist to `<data_dir>.pool.shares.json` across restarts (batched every 5 s); templates include mempool txs and claim their fees.
 - [x] **Built-in Explorer & Web UI:** `GET /` serves a self-contained explorer; new RPC surface `getchainstats`, `getblockhash`, `gettransaction`, `getaddresshistory` backed by `tx_location` / `address_history` indexes in `crates/storage`. Deployment guide in `docs/DEPLOY_VPS.md`.
 
-## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet- [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
-- [ ] **Public Incentivized Testnet:** Multi-vendor GPU stress test (RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc).
+## Phase 3.5: Consensus Hardening & Useful-Work Redesign
+Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md). Must land before the Phase 4 public testnet.
+
+**P0 — consensus bugs**
+- [ ] **Remove `PaidJob` 2× fork-choice weight:** chain weight = PoW only; bind all `pouw_cert` fields (incl. `mode`) into `work_seed()` so mined headers can't be relabeled; validate `PaidJob` against a matching `JobClaim` if the label stays.
+- [ ] **Proved job challenges:** consensus must re-execute (per-layer Merkle commitments + single-layer fraud proof) instead of accepting any `actual_output_hash != claimed_output_hash`; add miner claim bonds and challenger bonds; require output data availability.
+- [ ] **No floating point in consensus:** integer emission and integer LWMA (replace `f64::powf` and the `f64` retarget ratio).
+- [ ] **Canonical binary encoding** for headers/txs (replace `serde_json` hashing).
+- [ ] **Full 256-bit targets and chain work** (replace top-64-bit approximation).
+- [ ] **Timestamp rules:** median-time-past lower bound and future-drift limit.
+- [ ] **Longer `CHALLENGE_WINDOW`** (hours to days) for `BlockReward` bonds and job claims.
+
+**P1 — economics & pool**
+- [ ] **Pool share forgery:** fully verify shares (`verify_pouw_full`) or a random sample with bans, not spot checks only.
+- [ ] **Supply mismatch:** code emits ~144M tokens vs documented 1B cap; pick one and add a test that sums emission to the cap.
+
+**P2 — useful, GPU-bound work**
+- [ ] **INT8 Komargodski–Weinstein PoUW** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from the matmul transcript, consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
+- [ ] **Integer-only inference spec** (fixed-point nonlinearities) before accepting non-GEMM paid jobs.
+- [ ] **GTX 1080 floor card:** consensus requires only `INT8 × INT8 → INT32`; every PoW parameter change publishes GTX 1080 Vulkan + CUDA benchmarks.
+- [ ] **Two-tier VRAM rule:** mining working set ≤ 512 MB by consensus (with a test), so 4–6 GB cards stay eligible; paid jobs declare `min_vram_mb` in `JobEscrow` and miners only take jobs that fit (6 GB default policy leaves ~2 GB headroom on 8 GB cards).
+- [ ] **Hashrate unit (1 H = one INT8 MAC):** per-GPU H/s in miner console and `node bench`, `getnetworkhashps` from difficulty, pool reported vs effective hashrate, temps/power/H-per-watt where available; document the unit in HARDWARE_COMPATIBILITY.md.
+- [ ] **Pascal `dp4a` kernel optimization:** ~559 GOPS today vs ~35 TOPS theoretical on GTX 1080; also try WGSL `dot4I8Packed` if `wgpu` exposes it.
+- [ ] **Pascal driver/toolkit pinning:** document NVIDIA R580 legacy driver (last branch with Pascal) and a CUDA toolkit that still targets `sm_61`.
+- [ ] **Cross-vendor tensor path:** evaluate Vulkan cooperative matrix; ROCm/HIP and Intel backends alongside CUDA.
+
+**P3 — docs & positioning**
+- [ ] **Correct PIP-3 claims:** draft status, certificate-version wording, disputed GPU list; cite sources; source or soften "Plonky2 ZK tax" and "`noise_rank` exploit" claims.
+- [ ] **Hardware table honesty:** "Expected" until benchmarked on real cards.
+- [ ] **Wording:** "GPU PoW + verifiable INT8 compute marketplace" until the P2 redesign lands; check `PRLT` vs `PRL` name/trademark risk.
+
+## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
+- [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
+- [ ] **Public Incentivized Testnet:** Multi-vendor GPU stress test (GTX 10-series Pascal, RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc).
 - [ ] **Fair-Launch Mainnet Genesis:** 0% premine, 0% VC allocation, 100% mined via PoUW + real AI compute fees.
