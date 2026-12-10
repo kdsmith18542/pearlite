@@ -1,7 +1,7 @@
 # Genesis Parameters (candidate)
 
 Status: **candidate, not frozen**. These are the values compiled into the
-current build and exercised by the 20-block hosted chain. The public testnet and
+current build and exercised by the 19-block hosted chain. The public testnet and
 mainnet will get a fresh genesis after the audit; changing any value below is a
 chain reset.
 
