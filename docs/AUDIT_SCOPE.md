@@ -30,7 +30,9 @@ criteria and the work that cannot be closed from the repository alone.
 3. Canonical encoding and domain separation (`work_seed`, `txid`,
    `signing_digest`, `block_hash`).
 4. Full vs light verification: can a light node be tricked into a permanent
-   invalid chain? Are job claims always data-available?
+   invalid chain? Are job claims always data-available? Review whether a
+   light-mode coinbase must be required to place its subsidy in exact-window
+   `BlockReward` outputs (full nodes reject forged blocks regardless).
 5. LWMA 60 + timestamp rules under a >50% adversary; emission issuance bounds.
 6. Mempool/P2P DoS: byte caps, fee-rate eviction, per-peer throttle, oversized
    message rejection.
