@@ -76,7 +76,13 @@ cargo run -j 8 --release -p node -- pool-mine \
 ```
 
 There is no faucet. Coins come from mining, and pool payouts start once block
-rewards unlock after 720 blocks.
+rewards unlock after 720 blocks. The explorer's Pool view (`/#pool`) shows the
+connect command, the payout rules and, for a payout address, its shares in
+recent pool blocks.
+
+GPU miners run the whole attempt on the card and need a fraction of one CPU
+core. `PEARLITE_MINE_BATCH` (1 to 4096, default 1024 on a GPU) sets the nonces
+per GPU launch; see [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 
 ## 4. Checklist before announcing
 
@@ -87,5 +93,4 @@ rewards unlock after 720 blocks.
 - [ ] Testnet genesis hash, seed endpoint and reset policy published.
 - [ ] Homepage and pool page live over HTTPS, with connection instructions and
       payout rules ([ROADMAP.md](ROADMAP.md) phase 3.7).
-- [x] Testnet labelled **unaudited and non-incentivized** until the audit lands
-      (explorer badge and notice on every page).
+- [x] Explorer shows a TESTNET badge on every page.

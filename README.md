@@ -95,7 +95,7 @@ cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine
 # Optional CUDA backend (requires the CUDA toolkit; about 2x faster than the WGSL kernel)
 cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100
 
-# Until mainnet launches, add --network testnet to node commands (explorer shows a testnet notice)
+# Until mainnet launches, add --network testnet to node commands (the explorer shows a TESTNET badge)
 # Stratum-PRLT pool: run a pool node, then a worker miner against it
 cargo run -j 8 --release -p node -- pool --listen 127.0.0.1:9340
 cargo run -j 8 --release -p node -- pool-mine --pool 127.0.0.1:9340

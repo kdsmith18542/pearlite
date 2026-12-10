@@ -22,7 +22,7 @@ Pearlite (`PRLT`) is a Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Lay
 - `crates/wallet`: CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`). Fees are sized from the signed transaction.
 
 ## Networks
-- Until mainnet launches, deployed nodes run `--network testnet`. The explorer labels any non-mainnet chain as unaudited and non-incentivized.
+- Until mainnet launches, deployed nodes run `--network testnet`. The explorer shows a network badge (e.g. TESTNET) on any non-mainnet chain; that badge is the only label, so do not add warning banners or notices.
 - A node refuses a data directory whose genesis belongs to another network. Do not work around this; use a separate `--data-dir`.
 - Testnet consensus parameters must stay identical to mainnet (60 s blocks, 720-block challenge window). Do not add per-network consensus constants.
 

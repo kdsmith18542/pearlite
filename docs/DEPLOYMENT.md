@@ -91,8 +91,7 @@ sudo systemctl enable --now pearlite-pool
 ```
 
 Until the mainnet launch, run `--network testnet`. The explorer then shows a
-testnet badge and an "unaudited and non-incentivized" notice on every page. A
-node refuses to start on a data directory created for a different network.
+testnet badge on every page. A node refuses to start on a data directory created for a different network.
 
 Files the node writes next to `--data-dir`:
 
@@ -124,6 +123,12 @@ server {
 ```
 
 Add TLS with your usual tool (for example `certbot --nginx`).
+
+On a `node pool` server the explorer also has a Pool view (`/#pool`): pool
+statistics from `getpoolstats`, the connect command with the pool port, the
+payout rules, recent pool blocks with their unlock heights, and a lookup by
+payout address (`getpoolworker`). Both RPCs are read-only and expose share
+counts by payout address only, never connection details.
 
 RPC access rules:
 

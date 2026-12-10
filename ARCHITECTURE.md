@@ -52,7 +52,7 @@ staying cross-vendor `INT8` instead of Hopper/Blackwell-only FP8 (AGENTS.md #2).
 | Pearl's `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address + `PqcHash` ML-DSA-44 lock (FIPS 204) |
 | Pearl's `pearld`, Pearl's `oyster`, cert versions | `node`, `wallet`, `PouwCertificate` + `pouw_meta`-style binding |
 | FP8-only mining (PIP-3 draft) | **Not ported by design**: consensus requires only `INT8×INT8→INT32` |
-| pool protocol (generic Stratum) | **Stratum-PRLT** (`pool` / `pool-mine` / `pool-payout`; a share is a valid `PouwCertificate` under the network target) |
+| pool protocol (generic Stratum) | **Stratum-PRLT** (`pool` / `pool-mine` / `pool-payout`; a share is a fully re-executed `PouwCertificate` under the pool's share target, 4 times easier than the network target; a share that also meets the network target is submitted as a block) |
 | hashrate unit | **PRLT H/s**: 1 H = 1 INT8 MAC (`N³` per attempt); never quote in Pearl's H/s |
 
 Rule: if a Pearl term must appear (e.g. comparing designs or citing a result),
