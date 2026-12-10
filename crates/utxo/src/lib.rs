@@ -411,17 +411,28 @@ pub fn canonical_tx_bytes(tx: &Transaction) -> Vec<u8> {
     out
 }
 
-/// Canonical signing view: kind, previous outpoints, signature types and outputs.
-/// Public keys and signatures are intentionally excluded (they are attached later).
-pub fn canonical_signing_bytes(tx: &Transaction) -> Vec<u8> {
+/// Canonical signing view: kind, previous outpoints, signature types, the
+/// outputs being spent (amount and lock) and the new outputs. Public keys and
+/// signatures are excluded (they are attached later).
+///
+/// Committing to the spent outputs means a signer cannot be tricked about what
+/// it spends: if a node lies about an input's amount, the signature does not
+/// match the real output and the transaction is invalid, instead of the
+/// difference silently becoming fee. `spent[i]` is the output `inputs[i]`
+/// spends; a length mismatch makes the digest unusable for any real input.
+pub fn canonical_signing_bytes(tx: &Transaction, spent: &[TxOutput]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(b"PRLT-SIGN-V1");
+    out.extend_from_slice(b"PRLT-SIGN-V2");
     encode_kind(&mut out, &tx.kind);
     put_u32(&mut out, tx.inputs.len() as u32);
     for input in &tx.inputs {
         put_hash(&mut out, &input.prev_out.txid);
         put_u32(&mut out, input.prev_out.vout);
         encode_sig_type(&mut out, input.sig_type);
+    }
+    put_u32(&mut out, spent.len() as u32);
+    for prev in spent {
+        encode_output(&mut out, prev);
     }
     put_u32(&mut out, tx.outputs.len() as u32);
     for output in &tx.outputs {
@@ -437,9 +448,9 @@ impl Transaction {
     }
 
     /// Canonical signing message covering `kind`, `inputs[*].prev_out`,
-    /// `inputs[*].sig_type`, and `outputs`.
-    pub fn signing_digest(&self) -> Hash {
-        *blake3::hash(&canonical_signing_bytes(self)).as_bytes()
+    /// `inputs[*].sig_type`, the spent outputs, and `outputs`.
+    pub fn signing_digest(&self, spent: &[TxOutput]) -> Hash {
+        *blake3::hash(&canonical_signing_bytes(self, spent)).as_bytes()
     }
 
     /// Number of bytes in the canonical wire representation.
@@ -448,8 +459,12 @@ impl Transaction {
     }
 
     /// Sign all inputs with an ML-DSA-44 key (the Pearlite consensus signature).
-    pub fn sign_all(&mut self, key: &SigningKey) {
-        let digest = self.signing_digest();
+    /// `spent[i]` must be the output `inputs[i]` spends, exactly as on chain.
+    pub fn sign_all(&mut self, key: &SigningKey, spent: &[TxOutput]) {
+        for input in &mut self.inputs {
+            input.sig_type = SigType::MlDsa44;
+        }
+        let digest = self.signing_digest(spent);
         let sig = key.sign(&digest);
         let pk = key.public_key();
         for input in &mut self.inputs {
@@ -461,9 +476,12 @@ impl Transaction {
 
     /// Sign all inputs with the legacy Ed25519 scheme. Kept for test vectors and
     /// pre-genesis tooling only; consensus rejects these at/after the sunset height.
-    pub fn sign_all_ed25519(&mut self, key: &Ed25519SigningKey) {
+    pub fn sign_all_ed25519(&mut self, key: &Ed25519SigningKey, spent: &[TxOutput]) {
         use ed25519_dalek::Signer as _;
-        let digest = self.signing_digest();
+        for input in &mut self.inputs {
+            input.sig_type = SigType::Ed25519;
+        }
+        let digest = self.signing_digest(spent);
         let sig = key.sign(&digest).to_bytes().to_vec();
         let pk = key.verifying_key().to_bytes().to_vec();
         for input in &mut self.inputs {
@@ -480,6 +498,19 @@ pub struct UtxoSet {
 }
 
 impl UtxoSet {
+    /// The outputs `tx` spends, in input order, as signing needs them.
+    pub fn spent_outputs(&self, tx: &Transaction) -> Result<Vec<TxOutput>> {
+        tx.inputs
+            .iter()
+            .map(|input| {
+                self.entries
+                    .get(&input.prev_out)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing UTXO {:?}", input.prev_out))
+            })
+            .collect()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -646,17 +677,21 @@ impl UtxoSet {
             );
         }
 
-        let digest = tx.signing_digest();
+        let spent: Vec<TxOutput> = tx
+            .inputs
+            .iter()
+            .map(|input| {
+                self.entries
+                    .get(&input.prev_out)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing UTXO {:?}", input.prev_out))
+            })
+            .collect::<Result<_>>()?;
+        let digest = tx.signing_digest(&spent);
         let mut total_in: u64 = 0;
         let mut burned: u64 = 0;
 
-        for input in &tx.inputs {
-            let prev = self
-                .entries
-                .get(&input.prev_out)
-                .ok_or_else(|| anyhow::anyhow!("missing UTXO {:?}", input.prev_out))?
-                .clone();
-
+        for (input, prev) in tx.inputs.iter().zip(spent) {
             match (&tx.kind, &prev.lock) {
                 (TxKind::Transfer | TxKind::JobEscrow, OutputLock::PubKeyHash(expected)) => {
                     ensure!(
@@ -980,7 +1015,7 @@ mod tests {
                 },
             ],
         };
-        escrow_tx.sign_all(&buyer);
+        escrow_tx.sign_all(&buyer, &utxos.spent_outputs(&escrow_tx).unwrap());
         let fee = utxos.apply_tx(&escrow_tx, 2, 1_000_000).unwrap();
         assert_eq!(fee, 1_000);
 
@@ -1010,7 +1045,7 @@ mod tests {
                 },
             }],
         };
-        claim_tx.sign_all(&miner);
+        claim_tx.sign_all(&miner, &utxos.spent_outputs(&claim_tx).unwrap());
         let outcome = utxos
             .apply_tx_with_fraud(&claim_tx, 3, 0, false, false)
             .unwrap();
@@ -1043,6 +1078,21 @@ mod tests {
         };
         utxos.apply_tx(&escrow, 1, 10_000).unwrap();
 
+        let escrow_out = utxos
+            .spent_outputs(&Transaction {
+                kind: TxKind::Transfer,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: escrow.txid(),
+                        vout: 0,
+                    },
+                    sig_type: SigType::MlDsa44,
+                    pubkey: vec![],
+                    signature: vec![],
+                }],
+                outputs: vec![],
+            })
+            .unwrap();
         let make_claim = |amount: u64| {
             let mut tx = Transaction {
                 kind: TxKind::JobClaim {
@@ -1069,7 +1119,7 @@ mod tests {
                     },
                 }],
             };
-            tx.sign_all(&miner);
+            tx.sign_all(&miner, &escrow_out);
             tx
         };
 
@@ -1083,11 +1133,47 @@ mod tests {
                 *unlock_height = 2;
             }
         }
-        early.sign_all(&miner);
+        early.sign_all(&miner, &utxos.spent_outputs(&early).unwrap());
         let err = utxos.apply_tx(&early, 2, 0).unwrap_err().to_string();
         assert!(err.contains("CHALLENGE_WINDOW"), "unexpected error: {err}");
 
         utxos.apply_tx(&make_claim(9_500), 2, 0).unwrap();
+    }
+
+    /// A node that lies to a wallet about an input's amount cannot turn the
+    /// difference into fee: the signature covers the real spent output.
+    #[test]
+    fn test_signature_rejects_a_misreported_input_amount() {
+        let mut utxos = UtxoSet::new();
+        let key = SigningKey::generate();
+        let cb = coinbase(1, 1_000_000, key.address());
+        utxos.apply_tx(&cb, 1, 1_000_000).unwrap();
+        let mut tx = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: cb.txid(),
+                    vout: 0,
+                },
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 1_000,
+                lock: OutputLock::PqcHash([5; 32]),
+            }],
+        };
+        // The wallet was told the output holds 1,010 nacre and planned a 10 fee.
+        let lie = vec![TxOutput {
+            amount: 1_010,
+            lock: OutputLock::PqcHash(key.address()),
+        }];
+        tx.sign_all(&key, &lie);
+        assert!(utxos.clone().apply_tx(&tx, 2, 0).is_err());
+        // Signed over the real output, the same transaction is valid.
+        tx.sign_all(&key, &utxos.spent_outputs(&tx).unwrap());
+        assert_eq!(utxos.apply_tx(&tx, 2, 0).unwrap(), 999_000);
     }
 
     #[test]
@@ -1128,7 +1214,7 @@ mod tests {
                 lock: OutputLock::PqcHash(sink),
             }],
         };
-        spend.sign_all(&miner);
+        spend.sign_all(&miner, &utxos.spent_outputs(&spend).unwrap());
         assert!(
             utxos.apply_tx(&spend, 3 + CHALLENGE_WINDOW - 1, 0).is_err(),
             "bonded reward must not be spendable inside the challenge window"
@@ -1213,7 +1299,7 @@ mod tests {
                 lock: OutputLock::PqcHash(challenger_addr),
             }],
         };
-        challenge.sign_all(&challenger);
+        challenge.sign_all(&challenger, &utxos.spent_outputs(&challenge).unwrap());
 
         // Standalone UTXO sets cannot prove fraud, so the flag must be false -> reject.
         let err = utxos.apply_tx(&challenge, 3, 0).unwrap_err().to_string();
@@ -1291,7 +1377,7 @@ mod tests {
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(&verifier);
+        challenge.sign_all(&verifier, &utxos.spent_outputs(&challenge).unwrap());
 
         let err = utxos.apply_tx(&challenge, 5, 0).unwrap_err().to_string();
         assert!(err.contains("verified"), "unexpected error: {err}");
@@ -1307,7 +1393,10 @@ mod tests {
         let mut unbonded = challenge.clone();
         unbonded.inputs.pop();
         unbonded.outputs[0].amount = 500;
-        unbonded.sign_all(&verifier);
+        unbonded.sign_all(
+            &verifier,
+            &two_claim_utxos.spent_outputs(&unbonded).unwrap(),
+        );
         let err = utxos
             .apply_tx_with_fraud(&unbonded, 6, 0, false, true)
             .unwrap_err()
@@ -1320,7 +1409,10 @@ mod tests {
             txid: claim_tx.txid(),
             vout: 0,
         };
-        two_claims.sign_all(&verifier);
+        two_claims.sign_all(
+            &verifier,
+            &two_claim_utxos.spent_outputs(&two_claims).unwrap(),
+        );
         let err = two_claim_utxos
             .apply_tx_with_fraud(&two_claims, 5, 0, false, true)
             .unwrap_err()
@@ -1367,7 +1459,7 @@ mod tests {
                 lock: OutputLock::PqcHash(buyer_addr),
             }],
         };
-        refund.sign_all(&buyer);
+        refund.sign_all(&buyer, &utxos.spent_outputs(&refund).unwrap());
         // Before expiry must fail
         assert!(utxos.apply_tx(&refund, 10, 0).is_err());
 
@@ -1398,7 +1490,7 @@ mod tests {
                 },
             }],
         };
-        late_claim.sign_all(&miner);
+        late_claim.sign_all(&miner, &utxos.spent_outputs(&late_claim).unwrap());
         let err = utxos.apply_tx(&late_claim, 11, 0).unwrap_err().to_string();
         assert!(err.contains("expired"), "unexpected error: {err}");
 
@@ -1442,7 +1534,7 @@ mod tests {
                 lock: OutputLock::PqcHash(addr),
             }],
         };
-        double_spend.sign_all(&key);
+        double_spend.sign_all(&key, &utxos.spent_outputs(&double_spend).unwrap());
         let err = utxos.apply_tx(&double_spend, 2, 0).unwrap_err().to_string();
         assert!(err.contains("duplicate input"), "unexpected error: {err}");
     }
@@ -1487,7 +1579,7 @@ mod tests {
                 lock: OutputLock::PqcHash(addr),
             }],
         };
-        spend.sign_all(&key);
+        spend.sign_all(&key, &utxos.spent_outputs(&spend).unwrap());
         utxos.apply_tx(&spend, 2, 0).unwrap();
 
         // Corrupt the ML-DSA signature on a fresh UTXO.
@@ -1509,7 +1601,7 @@ mod tests {
                 lock: OutputLock::PqcHash(addr),
             }],
         };
-        bad.sign_all(&key);
+        bad.sign_all(&key, &utxos.spent_outputs(&bad).unwrap());
         if let Some(input) = bad.inputs.first_mut() {
             input.signature[0] ^= 1;
         }
@@ -1543,7 +1635,7 @@ mod tests {
                 lock: OutputLock::PqcHash(addr),
             }],
         };
-        legacy_spend.sign_all_ed25519(&legacy);
+        legacy_spend.sign_all_ed25519(&legacy, &utxos.spent_outputs(&legacy_spend).unwrap());
         let err = utxos.apply_tx(&legacy_spend, 3, 0).unwrap_err().to_string();
         assert!(err.contains("Ed25519"), "unexpected error: {err}");
     }
@@ -1568,10 +1660,21 @@ mod tests {
             }],
         };
         let before_sign = tx.txid();
-        let digest = tx.signing_digest();
-        tx.sign_all(&key);
+        let spent = vec![TxOutput {
+            amount: 50,
+            lock: OutputLock::PqcHash(key.address()),
+        }];
+        let digest = tx.signing_digest(&spent);
+        tx.sign_all(&key, &spent);
         assert_ne!(before_sign, tx.txid());
-        assert_eq!(digest, tx.signing_digest());
+        assert_eq!(digest, tx.signing_digest(&spent));
+        // The digest commits to what is spent: a different amount or lock changes it.
+        let mut more = spent.clone();
+        more[0].amount = 51;
+        assert_ne!(digest, tx.signing_digest(&more));
+        let mut other_lock = spent.clone();
+        other_lock[0].lock = OutputLock::PqcHash([0; 32]);
+        assert_ne!(digest, tx.signing_digest(&other_lock));
         assert_eq!(tx.txid(), tx.txid());
 
         // Changing the mode/enum tag must change the txid.

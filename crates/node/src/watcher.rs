@@ -94,7 +94,7 @@ pub fn detect_block_challenges(
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(verifier_key);
+        challenge.sign_all(verifier_key, std::slice::from_ref(&out));
         challenges.push(challenge);
     }
     challenges
@@ -118,7 +118,7 @@ pub fn detect_fraudulent_claims(
     // A challenge must put a bond at risk. Pick one spendable verifier UTXO.
     let bond = utxos.entries.iter().find_map(|(op, out)| {
         let owned = matches!(&out.lock, OutputLock::PubKeyHash(h) | OutputLock::PqcHash(h) if *h == verifier_addr);
-        (owned && out.amount >= MIN_CHALLENGE_BOND).then_some((*op, out.amount))
+        (owned && out.amount >= MIN_CHALLENGE_BOND).then_some((*op, out.clone()))
     });
 
     let mut challenges = Vec::new();
@@ -134,9 +134,10 @@ pub fn detect_fraudulent_claims(
         if tip_h >= *unlock_height {
             continue;
         }
-        let Some((bond_op, bond_amount)) = bond else {
+        let Some((bond_op, bond_out)) = bond.clone() else {
             continue;
         };
+        let bond_amount = bond_out.amount;
 
         // The claim carries its payload, so the watcher does not depend on the
         // local blob registry.
@@ -184,7 +185,7 @@ pub fn detect_fraudulent_claims(
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(verifier_key);
+        challenge.sign_all(verifier_key, &[out.clone(), bond_out]);
         challenges.push(challenge);
     }
     challenges
@@ -423,7 +424,15 @@ mod tests {
                 },
             ],
         };
-        escrow_a.sign_all(&buyer);
+        escrow_a.sign_all(
+            &buyer,
+            &state
+                .store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&escrow_a)
+                .unwrap(),
+        );
         mine_block(&state, &backend, vec![escrow_a.clone()], miner_addr);
 
         let change_a = funding_amount - job_amount - 1;
@@ -456,7 +465,15 @@ mod tests {
                 },
             ],
         };
-        escrow_b.sign_all(&buyer);
+        escrow_b.sign_all(
+            &buyer,
+            &state
+                .store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&escrow_b)
+                .unwrap(),
+        );
         mine_block(&state, &backend, vec![escrow_b.clone()], miner_addr);
 
         // Job A: honest claim. Job B: miner lies about the output hash.
@@ -498,7 +515,15 @@ mod tests {
                     },
                 }],
             };
-            claim.sign_all(miner);
+            claim.sign_all(
+                miner,
+                &state
+                    .store
+                    .load_utxo_set()
+                    .unwrap()
+                    .spent_outputs(&claim)
+                    .unwrap(),
+            );
             claim
         };
 
@@ -630,7 +655,15 @@ mod tests {
                 },
             ],
         };
-        escrow.sign_all(&buyer);
+        escrow.sign_all(
+            &buyer,
+            &state
+                .store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&escrow)
+                .unwrap(),
+        );
 
         // A peer's payload is refused until an escrow pays for it.
         let err = state
@@ -678,7 +711,15 @@ mod tests {
                     },
                 }],
             };
-            tx.sign_all(&miner);
+            tx.sign_all(
+                &miner,
+                &state
+                    .store
+                    .load_utxo_set()
+                    .unwrap()
+                    .spent_outputs(&tx)
+                    .unwrap(),
+            );
             tx
         };
 

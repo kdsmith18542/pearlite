@@ -37,6 +37,7 @@ enum Commands {
     Send {
         #[arg(long, default_value = "127.0.0.1:9332")]
         rpc: String,
+        /// Path to the secret key file (from `keygen`).
         #[arg(long)]
         key: String,
         #[arg(long)]
@@ -50,6 +51,7 @@ enum Commands {
     SubmitJob {
         #[arg(long, default_value = "127.0.0.1:9332")]
         rpc: String,
+        /// Path to the secret key file (from `keygen`).
         #[arg(long)]
         key: String,
         #[arg(long)]
@@ -73,14 +75,16 @@ enum Commands {
     RefundJob {
         #[arg(long, default_value = "127.0.0.1:9332")]
         rpc: String,
+        /// Path to the secret key file (from `keygen`).
         #[arg(long)]
         key: String,
         #[arg(long)]
         txid: String,
         #[arg(long, default_value_t = 0)]
         vout: u32,
+        /// Optional check: the escrow amount you expect to refund.
         #[arg(long)]
-        amount: u64,
+        amount: Option<u64>,
         #[arg(long, default_value_t = 10_000)]
         fee: u64,
     },
@@ -118,12 +122,14 @@ fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn load_key(key_or_path: &str) -> Result<SigningKey> {
-    let hex_str = if std::path::Path::new(key_or_path).exists() {
-        std::fs::read_to_string(key_or_path)?.trim().to_string()
-    } else {
-        key_or_path.trim().to_string()
-    };
+/// Read a secret key file. Hex keys are not accepted as arguments, because
+/// command lines are visible to other local users and kept in shell history.
+fn load_key(path: &str) -> Result<SigningKey> {
+    ensure!(
+        std::path::Path::new(path).is_file(),
+        "key file {path} not found. Pass the path to a key file from `wallet keygen`; secret keys are not accepted on the command line"
+    );
+    let hex_str = std::fs::read_to_string(path)?.trim().to_string();
     let bytes: [u8; 32] = hex::decode(hex_str)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("secret key must be a 32-byte ML-DSA seed"))?;
@@ -135,10 +141,11 @@ fn select_utxos(
     addr_hex: &str,
     needed: u64,
     current_height: u64,
-) -> Result<(Vec<TxInput>, u64)> {
+) -> Result<(Vec<TxInput>, Vec<TxOutput>, u64)> {
     let raw = rpc_call(rpc, "getutxos", json!([addr_hex]))?;
     let entries: Vec<UtxoEntry> = serde_json::from_value(raw)?;
     let mut inputs = Vec::new();
+    let mut spent = Vec::new();
     let mut total = 0u64;
 
     for e in entries {
@@ -158,6 +165,7 @@ fn select_utxos(
             signature: vec![],
         });
         total = total.saturating_add(e.output.amount);
+        spent.push(e.output);
         if total >= needed {
             break;
         }
@@ -166,7 +174,7 @@ fn select_utxos(
         total >= needed,
         "insufficient spendable balance: have {total}, need {needed}"
     );
-    Ok((inputs, total))
+    Ok((inputs, spent, total))
 }
 
 /// Node relay limit for one transaction (`node::state::MAX_TX_BYTES`).
@@ -195,7 +203,9 @@ fn build_funded_tx(
         let needed = pay
             .checked_add(fee)
             .ok_or_else(|| anyhow::anyhow!("amount plus fee overflows"))?;
-        let (inputs, total_in) = select_utxos(rpc, &my_hex, needed, height)?;
+        // The signature commits to these outputs, so if the node misreports an
+        // amount the transaction is invalid rather than overpaying the fee.
+        let (inputs, spent, total_in) = select_utxos(rpc, &my_hex, needed, height)?;
         let mut outs = outputs.clone();
         if total_in > needed {
             outs.push(TxOutput {
@@ -208,7 +218,7 @@ fn build_funded_tx(
             inputs,
             outputs: outs,
         };
-        tx.sign_all(sk);
+        tx.sign_all(sk, &spent);
         let size = tx.canonical_size() as u64;
         ensure!(
             size <= MAX_TX_BYTES,
@@ -339,6 +349,28 @@ fn main() -> Result<()> {
             let txid_bytes: [u8; 32] = hex::decode(txid)?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("txid must be 32 bytes hex"))?;
+            // The signature commits to the escrow output being refunded, so it is
+            // read from the escrow transaction rather than typed in.
+            let found = rpc_call(&rpc, "gettransaction", json!([hex::encode(txid_bytes)]))?;
+            let escrow_tx: Transaction = serde_json::from_value(found["tx"].clone())?;
+            let escrow = escrow_tx
+                .outputs
+                .get(vout as usize)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("escrow transaction has no output {vout}"))?;
+            ensure!(
+                matches!(escrow.lock, OutputLock::JobEscrow { buyer_pubkey_hash, .. } if buyer_pubkey_hash == my_addr),
+                "output {vout} is not a job escrow paid by this key"
+            );
+            if let Some(expected) = amount {
+                ensure!(
+                    expected == escrow.amount,
+                    "escrow holds {} nacre, not {expected}",
+                    escrow.amount
+                );
+            }
+            let amount = escrow.amount;
+            let spent = [escrow];
             let build = |fee: u64| -> Result<Transaction> {
                 ensure!(amount > fee, "amount must exceed fee {fee}");
                 let mut tx = Transaction {
@@ -357,7 +389,7 @@ fn main() -> Result<()> {
                         lock: OutputLock::PqcHash(my_addr),
                     }],
                 };
-                tx.sign_all(&sk);
+                tx.sign_all(&sk, &spent);
                 Ok(tx)
             };
             let mut tx = build(fee)?;

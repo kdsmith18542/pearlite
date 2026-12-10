@@ -103,7 +103,7 @@ Each block header commits to:
 * Paid-job payloads are bounded by `MAX_JOB_DIM = 64` and `MAX_JOB_LAYERS = 16` before any CPU re-execution.
 * `PaidJob` is a validated label: the header must contain exactly one `JobClaim` spending the named `job_txid` with the same `output_hash`, and the label is part of `work_seed` so a mined header cannot be relabelled.
 * Every production node re-executes every block commitment and every job claim. The bonded `BlockChallenge` / `Challenge` games remain as defense-in-depth and are proved by re-execution before a slash is applied.
-* Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`), not JSON hashing.
+* Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V2`), not JSON hashing. The signing view commits to every spent output (amount and lock), so a wallet misled about what it spends produces an invalid transaction instead of overpaying the fee.
 
 ### 4.3 Why `INT8 × INT8 → INT32`?
 * **Bit-Exact Cross-Vendor Determinism:** Integer accumulation (`i8 * i8 -> i32`) produces identical results across NVIDIA, AMD, Intel, and CPU verifiers, avoiding floating-point rounding drift that forces hardware whitelists.

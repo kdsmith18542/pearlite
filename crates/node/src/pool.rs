@@ -53,6 +53,51 @@ pub struct PoolAccounting {
     pub shares: HashMap<String, u64>,
     pub total_shares: u64,
     pub blocks_found: u64,
+    /// `shares` when the pool last found a block. The difference to `shares` is
+    /// the current round, recorded when the next block is found.
+    #[serde(default)]
+    pub round_start: Option<HashMap<String, u64>>,
+}
+
+/// One block found by the pool and the shares submitted for it, appended by the
+/// pool server to the rounds file. Each block's reward is paid to its own
+/// round's shares, so joining just before old rewards mature earns nothing.
+/// `hash: None` is the one-time record written when upgrading from cumulative
+/// accounting: every pool block at or below `height` is split by its shares.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoundRecord {
+    pub height: u64,
+    pub hash: Option<String>,
+    pub shares: HashMap<String, u64>,
+}
+
+/// Rounds file kept next to the shares file (one JSON record per line).
+pub fn rounds_path(shares_path: &Path) -> PathBuf {
+    shares_path.with_extension("rounds.jsonl")
+}
+
+fn append_round(shares_path: &Path, record: &RoundRecord) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(rounds_path(shares_path))?;
+    writeln!(file, "{}", serde_json::to_string(record)?)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Shares submitted since `start`, per worker.
+fn round_shares(
+    shares: &HashMap<String, u64>,
+    start: &HashMap<String, u64>,
+) -> HashMap<String, u64> {
+    shares
+        .iter()
+        .filter_map(|(w, n)| {
+            let d = n.saturating_sub(*start.get(w).unwrap_or(&0));
+            (d > 0).then(|| (w.clone(), d))
+        })
+        .collect()
 }
 
 impl PoolAccounting {
@@ -85,6 +130,9 @@ const SHARE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_POOL_LINE: usize = 256 * 1024;
 /// Maximum concurrent pool worker connections.
 const MAX_POOL_CONNECTIONS: usize = 128;
+/// A worker that sends nothing for this long gives its connection slot back.
+/// Workers submit shares far more often than this at the pool's share target.
+const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// Returns true the first time a work hash is seen; false for replays.
 pub fn is_new_share(seen: &mut HashSet<Hash>, work_hash: Hash) -> bool {
@@ -110,27 +158,27 @@ pub fn is_new_global_share(seen: &SeenShares, height: u64, work_hash: Hash) -> b
     is_new_share(&mut seen.1, work_hash)
 }
 
-/// Pro-rata payout split: `distributable` is shared by weight, dropping dust below `min_payout`.
-pub fn split_payouts(
-    shares: &HashMap<String, u64>,
-    total_shares: u64,
-    distributable: u64,
-    min_payout: u64,
-) -> Vec<(String, u64)> {
-    if total_shares == 0 {
+/// Split `amount` by share weight. Amounts are rounded down and the remainder
+/// goes to the largest weight, so the parts always sum to `amount`.
+pub fn split_by_shares(shares: &HashMap<String, u64>, amount: u64) -> Vec<(String, u64)> {
+    let total: u128 = shares.values().map(|n| *n as u128).sum();
+    if total == 0 {
         return vec![];
     }
-    let mut out: Vec<(String, u64)> = shares
+    let mut parts: Vec<(String, u64)> = shares
         .iter()
-        .map(|(addr, weight)| {
-            let amount =
-                ((distributable as u128) * (*weight as u128) / (total_shares as u128)) as u64;
-            (addr.clone(), amount)
-        })
-        .filter(|(_, amount)| *amount >= min_payout.max(1))
+        .filter(|(_, n)| **n > 0)
+        .map(|(w, n)| (w.clone(), ((amount as u128) * (*n as u128) / total) as u64))
         .collect();
-    out.sort();
-    out
+    parts.sort();
+    let given: u64 = parts.iter().map(|(_, a)| a).sum();
+    if let Some(top) = parts
+        .iter_mut()
+        .max_by(|a, b| shares[&a.0].cmp(&shares[&b.0]).then(b.0.cmp(&a.0)))
+    {
+        top.1 += amount - given;
+    }
+    parts
 }
 
 /// Fully verify a submitted share: spot checks plus the complete GEMM
@@ -175,7 +223,25 @@ pub async fn start_pool_server(
     shares_path: PathBuf,
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
-    let accounting = Arc::new(Mutex::new(PoolAccounting::load(&shares_path)));
+    let mut loaded = PoolAccounting::load(&shares_path);
+    if loaded.round_start.is_none() {
+        // Upgrade from cumulative accounting: blocks found so far are split by
+        // the shares submitted so far, then each new block gets its own round.
+        if !loaded.shares.is_empty() {
+            let tip = state.store.tip()?.map(|t| t.0).unwrap_or(0);
+            append_round(
+                &shares_path,
+                &RoundRecord {
+                    height: tip,
+                    hash: None,
+                    shares: loaded.shares.clone(),
+                },
+            )?;
+        }
+        loaded.round_start = Some(loaded.shares.clone());
+        loaded.save(&shares_path)?;
+    }
+    let accounting = Arc::new(Mutex::new(loaded));
     let seen_shares: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
     let connections = Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS));
     println!(
@@ -320,7 +386,9 @@ async fn handle_worker(
     let mut cached_txs: Vec<Transaction> = Vec::new();
     let mut cached_target = [0x1fu8; 32];
 
-    while let Ok(Some(line)) = read_line_max(&mut reader, MAX_POOL_LINE).await {
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(POOL_IDLE_TIMEOUT, read_line_max(&mut reader, MAX_POOL_LINE)).await
+    {
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
             continue;
         };
@@ -411,6 +479,20 @@ async fn handle_worker(
                                         state.on_block_committed(&block);
                                         let mut acc = accounting.lock().unwrap();
                                         acc.blocks_found += 1;
+                                        let start = acc.round_start.clone().unwrap_or_default();
+                                        let record = RoundRecord {
+                                            height: block.header.height,
+                                            hash: Some(hex::encode(block.header.block_hash())),
+                                            shares: round_shares(&acc.shares, &start),
+                                        };
+                                        match append_round(&shares_path, &record) {
+                                            Ok(()) => acc.round_start = Some(acc.shares.clone()),
+                                            // The shares stay in the open round and are
+                                            // paid with the next block.
+                                            Err(e) => {
+                                                eprintln!("Pool: failed to record round: {e}")
+                                            }
+                                        }
                                         let _ = acc.save(&shares_path);
                                         last_flush = Instant::now();
                                         drop(acc);
@@ -529,52 +611,72 @@ pub async fn run_pool_miner(
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct PoolSharesFile {
-    shares: HashMap<String, u64>,
+/// Settled payout state, kept in the ledger next to the shares file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LedgerState {
+    /// Records of the rounds file already settled (paid, credited or orphaned).
+    #[serde(default)]
+    pub settled_rounds: usize,
+    /// Credited amounts not yet paid (below `--min-payout`), held in `change`.
+    #[serde(default)]
+    pub owed: HashMap<String, u64>,
+    /// Shares of rounds whose block left the chain; they join the next round paid.
+    #[serde(default)]
+    pub orphan_shares: HashMap<String, u64>,
+    /// Pool outputs that hold `owed` (change of the last payout).
+    #[serde(default)]
+    pub change: Vec<(utxo::OutPoint, TxOutput)>,
 }
 
-/// Payout ledger kept next to the shares file. The pool server only ever adds
-/// to cumulative share counts, so each payout pays the shares earned since the
-/// last one: `current - paid_through`.
+/// Payout ledger. A payout's effects are recorded in `pending` before it is
+/// sent and only become `state` once every transaction is mined, so a run that
+/// stops halfway can never pay the same round twice.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PayoutLedger {
-    /// Cumulative share count already paid for, per worker (mined payouts only).
-    pub paid_through: HashMap<String, u64>,
-    /// A sent payout not yet seen in a block. Its counts are only applied to
-    /// `paid_through` once mined, so a dropped payout loses nobody's shares.
+    #[serde(flatten)]
+    pub state: LedgerState,
     pub pending: Option<PendingPayout>,
+    /// Share counts paid under the old cumulative accounting. Rounds cannot be
+    /// reconciled with it, so a ledger that has it must be migrated by hand.
+    #[serde(default, skip_serializing)]
+    pub paid_through: HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PendingPayout {
-    pub txid: String,
-    pub paid_through: HashMap<String, u64>,
-    /// The signed payout, re-sent until it is mined. Never guessing that it was
-    /// dropped is what prevents paying the same shares twice.
-    #[serde(default)]
-    pub tx: Option<Transaction>,
+    /// Signed payouts in spending order (each spends the previous one's change).
+    /// Re-sent unchanged until mined; never assumed dropped.
+    pub txs: Vec<Transaction>,
+    /// Ledger state once every transaction is mined.
+    pub after: LedgerState,
 }
 
-/// Inputs per payout or consolidation transaction. Each ML-DSA-44 input carries
-/// a 1,312-byte public key and a 2,420-byte signature (about 3.8 KB), so 20
-/// inputs stay well under the relay size limit with room for worker outputs.
+/// Inputs per payout transaction. Each ML-DSA-44 input carries a 1,312-byte
+/// public key and a 2,420-byte signature (about 3.8 KB), so 20 inputs plus
+/// `MAX_PAYOUT_OUTPUTS` outputs stay under the relay size limit.
 pub const MAX_PAYOUT_INPUTS: usize = 20;
+/// Worker outputs per payout transaction; anyone left over is paid next time.
+pub const MAX_PAYOUT_OUTPUTS: usize = 200;
+/// Matured rounds settled per run. The rest wait for the next run.
+pub const MAX_ROUNDS_PER_RUN: usize = 10 * (MAX_PAYOUT_INPUTS - 1);
 
-/// Transactions one payout run sends.
-#[derive(Debug, Default)]
-pub struct PayoutPlan {
-    /// Pays workers from the largest spendable outputs; `None` when every share
-    /// would be dust.
-    pub payout: Option<Transaction>,
-    /// Workers that received an output in `payout`.
-    pub paid_workers: Vec<String>,
-    /// Folds the remaining small outputs into one pool output each, so later
-    /// payouts need few inputs.
-    pub consolidations: Vec<Transaction>,
+/// A matured pool block reward and the shares that earned it.
+#[derive(Debug, Clone)]
+pub struct MaturedRound {
+    pub reward: (utxo::OutPoint, TxOutput),
+    pub shares: HashMap<String, u64>,
 }
 
-fn unsigned_inputs(outpoints: &[(utxo::OutPoint, u64)]) -> Vec<TxInput> {
+/// Payout settings from the command line.
+#[derive(Debug, Clone)]
+pub struct PayoutParams {
+    pub min_fee: u64,
+    pub min_payout: u64,
+    pub pool_fee_bps: u64,
+    pub fee_address: Option<Hash>,
+}
+
+fn unsigned_inputs(outpoints: &[(utxo::OutPoint, TxOutput)]) -> Vec<TxInput> {
     outpoints
         .iter()
         .map(|(op, _)| TxInput {
@@ -590,17 +692,18 @@ fn unsigned_inputs(outpoints: &[(utxo::OutPoint, u64)]) -> Vec<TxInput> {
 /// signed size. `build(fee)` returns the unsigned transaction plus extra data.
 fn sign_with_relay_fee<T>(
     key: &SigningKey,
+    spent: &[TxOutput],
     min_fee: u64,
     build: impl Fn(u64) -> Result<(Transaction, T)>,
 ) -> Result<(Transaction, T)> {
     let mut fee = min_fee;
     for _ in 0..4 {
         let (mut tx, extra) = build(fee)?;
-        tx.sign_all(key);
+        tx.sign_all(key, spent);
         let size = tx.canonical_size() as u64;
         ensure!(
             size <= crate::state::MAX_TX_BYTES as u64,
-            "transaction is {size} bytes, over the {}-byte relay limit (raise --min-payout to pay fewer workers)",
+            "transaction is {size} bytes, over the {}-byte relay limit",
             crate::state::MAX_TX_BYTES
         );
         let needed = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
@@ -612,113 +715,143 @@ fn sign_with_relay_fee<T>(
     Err(anyhow!("could not settle the transaction fee"))
 }
 
-/// Plan one payout run. `spendable` are the pool's spendable outputs; the
-/// largest `MAX_PAYOUT_INPUTS` fund the payout, the rest are consolidated.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_payout(
-    pool_key: &SigningKey,
-    mut spendable: Vec<(utxo::OutPoint, u64)>,
-    unpaid: &HashMap<String, u64>,
-    unpaid_total: u64,
-    base_fee: u64,
-    min_payout: u64,
-    pool_fee_bps: u64,
-    fee_address: Option<Hash>,
-) -> Result<PayoutPlan> {
-    let pool_addr = pool_key.address();
-    spendable.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.txid.cmp(&b.0.txid)));
-    let rest = spendable.split_off(spendable.len().min(MAX_PAYOUT_INPUTS));
-    let funding = spendable;
-    let mut plan = PayoutPlan::default();
+fn parse_addr(hex_addr: &str) -> Option<Hash> {
+    hex::decode(hex_addr)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+}
 
-    let balance = funding
+/// Credit `rounds` (after `fee`) to `owed`: the pool fee to the fee address,
+/// the rest to each round's shares.
+fn credit_rounds(
+    owed: &mut HashMap<String, u64>,
+    rounds: &[MaturedRound],
+    fee: u64,
+    params: &PayoutParams,
+) -> Result<()> {
+    let total: u64 = rounds
         .iter()
-        .try_fold(0u64, |acc, (_, a)| acc.checked_add(*a))
-        .ok_or_else(|| anyhow!("pool balance overflow"))?;
-    if unpaid_total > 0 && balance > base_fee {
-        let built = sign_with_relay_fee(pool_key, base_fee, |fee| {
-            ensure!(
-                balance > fee,
-                "pool balance {balance} does not cover fee {fee}"
-            );
-            let gross = balance - fee;
-            let pool_fee = gross.saturating_mul(pool_fee_bps) / 10_000;
-            let distributable = gross - pool_fee;
-            let payouts = split_payouts(unpaid, unpaid_total, distributable, min_payout);
-            ensure!(!payouts.is_empty(), "nothing to pay out");
+        .try_fold(0u64, |acc, r| acc.checked_add(r.reward.1.amount))
+        .ok_or_else(|| anyhow!("reward total overflows"))?;
+    ensure!(total > fee, "rewards {total} do not cover fee {fee}");
+    let mut fee_left = fee;
+    for (i, round) in rounds.iter().enumerate() {
+        // Each round bears the transaction fee in proportion to its reward.
+        let round_fee = if i + 1 == rounds.len() {
+            fee_left
+        } else {
+            ((fee as u128) * (round.reward.1.amount as u128) / (total as u128)) as u64
+        };
+        fee_left -= round_fee;
+        let net = round.reward.1.amount - round_fee;
+        let pool_fee = match params.fee_address {
+            Some(addr) => {
+                let cut = net.saturating_mul(params.pool_fee_bps) / 10_000;
+                *owed.entry(hex::encode(addr)).or_insert(0) += cut;
+                cut
+            }
+            None => 0,
+        };
+        let parts = split_by_shares(&round.shares, net - pool_fee);
+        if parts.is_empty() {
+            // No shares recorded for this block: the operator keeps it.
+            if let Some(addr) = params.fee_address {
+                *owed.entry(hex::encode(addr)).or_insert(0) += net - pool_fee;
+            }
+            continue;
+        }
+        for (worker, amount) in parts {
+            *owed.entry(worker).or_insert(0) += amount;
+        }
+    }
+    Ok(())
+}
+
+/// Plan the payout transactions for `rounds`. Each transaction spends up to
+/// `MAX_PAYOUT_INPUTS - 1` round rewards plus the previous change, pays every
+/// address whose credit reached `min_payout`, and keeps the rest as change.
+/// Returns the signed transactions and the ledger state once they are mined.
+pub fn plan_round_payouts(
+    pool_key: &SigningKey,
+    state: &LedgerState,
+    rounds: &[MaturedRound],
+    params: &PayoutParams,
+) -> Result<(Vec<Transaction>, LedgerState)> {
+    let pool_addr = pool_key.address();
+    let mut after = state.clone();
+    let mut txs = Vec::new();
+    let mut rest = rounds;
+    while !rest.is_empty() {
+        let carried = after.change.clone();
+        let take = MAX_PAYOUT_INPUTS.saturating_sub(carried.len()).max(1);
+        let (batch, later) = rest.split_at(take.min(rest.len()));
+        rest = later;
+
+        let mut inputs = carried.clone();
+        inputs.extend(batch.iter().map(|r| r.reward.clone()));
+        let spent: Vec<TxOutput> = inputs.iter().map(|(_, o)| o.clone()).collect();
+        let total_in: u64 = spent
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
+            .ok_or_else(|| anyhow!("input total overflows"))?;
+        let owed_before = after.owed.clone();
+
+        let (tx, owed_after) = sign_with_relay_fee(pool_key, &spent, params.min_fee, |fee| {
+            let mut owed = owed_before.clone();
+            credit_rounds(&mut owed, batch, fee, params)?;
+            let mut payable: Vec<(String, u64, Hash)> = owed
+                .iter()
+                .filter(|(_, a)| **a >= params.min_payout.max(1))
+                .filter_map(|(w, a)| parse_addr(w).map(|addr| (w.clone(), *a, addr)))
+                .collect();
+            payable.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            payable.truncate(MAX_PAYOUT_OUTPUTS);
             let mut outputs = Vec::new();
             let mut paid = 0u64;
-            let mut workers = Vec::new();
-            for (addr_hex, amount) in payouts {
-                let Some(addr) = hex::decode(&addr_hex)
-                    .ok()
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                else {
-                    eprintln!("Pool payout: skipping invalid worker address {addr_hex}");
-                    continue;
-                };
+            for (worker, amount, addr) in payable {
                 outputs.push(TxOutput {
                     amount,
                     lock: OutputLock::PqcHash(addr),
                 });
-                paid = paid.saturating_add(amount);
-                workers.push(addr_hex);
+                paid += amount;
+                owed.remove(&worker);
             }
-            if let (true, Some(addr)) = (pool_fee > 0, fee_address) {
-                outputs.push(TxOutput {
-                    amount: pool_fee,
-                    lock: OutputLock::PqcHash(addr),
-                });
-            }
-            let change = balance - paid - fee - pool_fee;
+            let change = total_in
+                .checked_sub(fee)
+                .and_then(|v| v.checked_sub(paid))
+                .ok_or_else(|| anyhow!("payout exceeds its inputs"))?;
             if change > 0 {
                 outputs.push(TxOutput {
                     amount: change,
                     lock: OutputLock::PqcHash(pool_addr),
                 });
             }
+            ensure!(!outputs.is_empty(), "payout has no outputs");
             Ok((
                 Transaction {
                     kind: TxKind::Transfer,
-                    inputs: unsigned_inputs(&funding),
+                    inputs: unsigned_inputs(&inputs),
                     outputs,
                 },
-                workers,
+                owed,
             ))
-        });
-        match built {
-            Ok((tx, workers)) => {
-                plan.payout = Some(tx);
-                plan.paid_workers = workers;
-            }
-            Err(e) if e.to_string().contains("nothing to pay out") => {}
-            Err(e) => return Err(e),
-        }
-    }
+        })?;
 
-    for chunk in rest.chunks(MAX_PAYOUT_INPUTS) {
-        let sum = chunk
-            .iter()
-            .fold(0u64, |acc, (_, a)| acc.saturating_add(*a));
-        let built = sign_with_relay_fee(pool_key, base_fee, |fee| {
-            ensure!(sum > fee, "outputs too small to consolidate");
-            Ok((
-                Transaction {
-                    kind: TxKind::Transfer,
-                    inputs: unsigned_inputs(chunk),
-                    outputs: vec![TxOutput {
-                        amount: sum - fee,
-                        lock: OutputLock::PqcHash(pool_addr),
-                    }],
+        let txid = tx.txid();
+        after.change = match tx.outputs.last() {
+            Some(out) if out.lock == OutputLock::PqcHash(pool_addr) => vec![(
+                utxo::OutPoint {
+                    txid,
+                    vout: (tx.outputs.len() - 1) as u32,
                 },
-                (),
-            ))
-        });
-        if let Ok((tx, ())) = built {
-            plan.consolidations.push(tx);
-        }
+                out.clone(),
+            )],
+            _ => Vec::new(),
+        };
+        after.owed = owed_after;
+        txs.push(tx);
     }
-    Ok(plan)
+    Ok((txs, after))
 }
 
 impl PayoutLedger {
@@ -741,31 +874,6 @@ impl PayoutLedger {
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
-}
-
-/// Shares earned since the last payout, per worker, and their total.
-pub fn unpaid_shares(
-    current: &HashMap<String, u64>,
-    paid_through: &HashMap<String, u64>,
-) -> (HashMap<String, u64>, u64) {
-    let unpaid: HashMap<String, u64> = current
-        .iter()
-        .map(|(w, n)| {
-            (
-                w.clone(),
-                n.saturating_sub(*paid_through.get(w).unwrap_or(&0)),
-            )
-        })
-        .filter(|(_, n)| *n > 0)
-        .collect();
-    let total = unpaid.values().fold(0u64, |acc, n| acc.saturating_add(*n));
-    (unpaid, total)
-}
-
-#[derive(Deserialize)]
-struct PoolUtxo {
-    outpoint: utxo::OutPoint,
-    output: TxOutput,
 }
 
 fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
@@ -794,7 +902,63 @@ fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
-/// Pay pool workers pro-rata from the pool address's spendable UTXOs.
+/// The canonical block at `height`: its hash and transactions.
+fn fetch_block(rpc: &str, height: u64) -> Result<(String, Vec<Transaction>)> {
+    let v = rpc_call(rpc, "getblock", json!([height]))?;
+    let hash = v["hash"]
+        .as_str()
+        .ok_or_else(|| anyhow!("getblock {height}: missing hash"))?
+        .to_string();
+    let txs: Vec<Transaction> = serde_json::from_value(v["txs"].clone())?;
+    Ok((hash, txs))
+}
+
+/// The pool's block reward outputs in a block's coinbase.
+fn pool_rewards(txs: &[Transaction], pool_addr: Hash) -> Vec<(utxo::OutPoint, TxOutput)> {
+    let Some(cb) = txs
+        .first()
+        .filter(|t| matches!(t.kind, TxKind::Coinbase { .. }))
+    else {
+        return Vec::new();
+    };
+    let txid = cb.txid();
+    cb.outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            matches!(o.lock, OutputLock::BlockReward { miner_pubkey_hash, .. } if miner_pubkey_hash == pool_addr)
+        })
+        .map(|(vout, o)| {
+            (
+                utxo::OutPoint {
+                    txid,
+                    vout: vout as u32,
+                },
+                o.clone(),
+            )
+        })
+        .collect()
+}
+
+fn read_rounds(shares_path: &Path) -> Result<Vec<RoundRecord>> {
+    let text = match std::fs::read_to_string(rounds_path(shares_path)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    // A torn last line (crash mid-append) is left for the next run.
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str(line) {
+            Ok(r) => out.push(r),
+            Err(_) => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Settle every round of the rounds file whose reward has unlocked and pay
+/// each block's reward to the shares submitted for that block.
 pub fn run_pool_payout(
     rpc: &str,
     pool_key: &SigningKey,
@@ -806,217 +970,149 @@ pub fn run_pool_payout(
 ) -> Result<()> {
     ensure!(pool_fee_bps <= 10_000, "pool fee must be at most 100%");
     let pool_addr = pool_key.address();
-    // The fee must leave the pool address: anything paid back to it is spendable
-    // pool balance and would be split among workers on the next payout.
+    // The fee must leave the pool address, or it would be pool balance again.
     let fee_address = if pool_fee_bps > 0 {
         let addr = fee_address
             .ok_or_else(|| anyhow!("--fee-address is required when --pool-fee-bps is above 0"))?;
         ensure!(
             addr != pool_addr,
-            "--fee-address must differ from the pool address, or the fee is paid out again"
+            "--fee-address must differ from the pool address"
         );
         Some(addr)
     } else {
         None
     };
-    let shares: PoolSharesFile = serde_json::from_slice(&std::fs::read(shares_path)?)?;
-    let mut ledger = PayoutLedger::load(shares_path)?;
-    if let Some(pending) = ledger.pending.clone() {
-        let mined = rpc_call(rpc, "gettransaction", json!([pending.txid]))
-            .map(|v| v.get("height").is_some_and(|h| !h.is_null()))
-            .unwrap_or(false);
-        ensure_pending_mined(rpc, &pending, mined, shares_path)?;
-        ledger.paid_through = pending.paid_through;
-        ledger.pending = None;
-        ledger.save(shares_path)?;
-    }
-    let (unpaid, unpaid_total) = unpaid_shares(&shares.shares, &ledger.paid_through);
-
-    let raw = rpc_call(rpc, "getutxos", json!([hex::encode(pool_addr)]))?;
-    let entries: Vec<PoolUtxo> = serde_json::from_value(raw)?;
-    let info = rpc_call(rpc, "getinfo", json!([]))?;
-    let current_height = info["height"].as_u64().unwrap_or(0) + 1;
-    let spendable: Vec<(utxo::OutPoint, u64)> = entries
-        .into_iter()
-        .filter(|e| match e.output.lock {
-            OutputLock::PqcHash(_) => true,
-            OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
-            _ => false,
-        })
-        .map(|e| (e.outpoint, e.output.amount))
-        .collect();
-    let balance = spendable
-        .iter()
-        .fold(0u64, |acc, (_, a)| acc.saturating_add(*a));
-    ensure!(
-        balance > fee,
-        "pool balance {balance} does not cover fee {fee}"
-    );
-
-    let plan = plan_payout(
-        pool_key,
-        spendable,
-        &unpaid,
-        unpaid_total,
-        fee,
+    let params = PayoutParams {
+        min_fee: fee,
         min_payout,
         pool_fee_bps,
         fee_address,
-    )?;
+    };
 
-    if let Some(tx) = plan.payout {
-        let res = rpc_call(rpc, "sendrawtx", json!([tx]))?;
-        // Only workers who received an output become paid up; dust-only workers
-        // keep their shares for the next payout (their amount stayed as change).
-        // Applied to `paid_through` by the next run once this tx is mined.
-        let mut after = ledger.paid_through.clone();
-        for worker in &plan.paid_workers {
-            let through = *shares.shares.get(worker).unwrap_or(&0);
-            after.insert(worker.clone(), through);
-        }
-        ledger.pending = Some(PendingPayout {
-            txid: hex::encode(tx.txid()),
-            paid_through: after,
-            tx: Some(tx),
-        });
+    let mut ledger = PayoutLedger::load(shares_path)?;
+    ensure!(
+        ledger.paid_through.is_empty(),
+        "{} was written by the old cumulative payout; migrate it before paying by rounds",
+        PayoutLedger::path(shares_path).display()
+    );
+    if let Some(pending) = ledger.pending.clone() {
+        ensure_pending_mined(rpc, &pending, shares_path)?;
+        ledger.state = pending.after;
+        ledger.pending = None;
         ledger.save(shares_path)?;
-        println!("{}", serde_json::to_string_pretty(&res)?);
-    } else if unpaid_total == 0 {
-        println!("Pool payout: no new shares since the last payout");
-    } else {
-        println!("Pool payout: every worker's share is below --min-payout; nothing paid");
     }
-    for tx in &plan.consolidations {
-        match rpc_call(rpc, "sendrawtx", json!([tx])) {
-            Ok(_) => println!(
-                "Pool payout: consolidated {} outputs into {}",
-                tx.inputs.len(),
-                hex::encode(tx.txid())
-            ),
-            Err(e) => eprintln!("Pool payout: consolidation not sent: {e}"),
+
+    let records = read_rounds(shares_path)?;
+    let info = rpc_call(rpc, "getinfo", json!([]))?;
+    let next_height = info["height"].as_u64().unwrap_or(0) + 1;
+    let mut after = ledger.state.clone();
+    let mut matured = Vec::new();
+    for record in records.iter().skip(after.settled_rounds) {
+        if record.height.saturating_add(CHALLENGE_WINDOW) > next_height
+            || matured.len() >= MAX_ROUNDS_PER_RUN
+        {
+            break;
         }
+        let mut found = Vec::new();
+        match &record.hash {
+            None => {
+                for h in 1..=record.height {
+                    let (_, txs) = fetch_block(rpc, h)?;
+                    found.extend(pool_rewards(&txs, pool_addr));
+                }
+            }
+            Some(hash) => {
+                let (canonical, txs) = fetch_block(rpc, record.height)?;
+                if canonical == *hash {
+                    found = pool_rewards(&txs, pool_addr);
+                }
+            }
+        }
+        after.settled_rounds += 1;
+        if found.is_empty() {
+            // The block left the chain: its shares count toward the next block.
+            for (w, n) in &record.shares {
+                *after.orphan_shares.entry(w.clone()).or_insert(0) += n;
+            }
+            continue;
+        }
+        let mut shares = record.shares.clone();
+        for (w, n) in std::mem::take(&mut after.orphan_shares) {
+            *shares.entry(w).or_insert(0) += n;
+        }
+        matured.extend(found.into_iter().map(|reward| MaturedRound {
+            reward,
+            shares: shares.clone(),
+        }));
+    }
+
+    if matured.is_empty() {
+        if after != ledger.state {
+            ledger.state = after;
+            ledger.save(shares_path)?;
+        }
+        println!("Pool payout: no block rewards have unlocked since the last payout");
+        return Ok(());
+    }
+    let (txs, after) = plan_round_payouts(pool_key, &after, &matured, &params)?;
+    // Record the payout before sending it: if this run stops halfway, the next
+    // run re-sends the same transactions instead of paying again.
+    ledger.pending = Some(PendingPayout {
+        txs: txs.clone(),
+        after,
+    });
+    ledger.save(shares_path)?;
+    for tx in &txs {
+        rpc_call(rpc, "sendrawtx", json!([tx]))?;
+        let paid = tx
+            .outputs
+            .iter()
+            .filter(|o| o.lock != OutputLock::PqcHash(pool_addr))
+            .count();
+        println!(
+            "Pool payout: sent {} ({} rounds, {paid} payments)",
+            hex::encode(tx.txid()),
+            tx.inputs.len()
+        );
     }
     Ok(())
 }
 
-/// Stop unless the previous payout is mined. It is never assumed dropped: an
-/// unmined payout is re-sent unchanged (the node ignores a copy it already
-/// holds), so its shares cannot be paid twice by a second payout.
-fn ensure_pending_mined(
-    rpc: &str,
-    pending: &PendingPayout,
-    mined: bool,
-    shares_path: &Path,
-) -> Result<()> {
-    if mined {
+/// Stop unless every transaction of the previous payout is mined. Unmined
+/// ones are re-sent unchanged; a payout is never assumed dropped.
+fn ensure_pending_mined(rpc: &str, pending: &PendingPayout, shares_path: &Path) -> Result<()> {
+    let mut unmined = Vec::new();
+    for tx in &pending.txs {
+        let txid = hex::encode(tx.txid());
+        let mined = rpc_call(rpc, "gettransaction", json!([txid]))
+            .map(|v| v.get("height").is_some_and(|h| !h.is_null()))
+            .unwrap_or(false);
+        if !mined {
+            unmined.push(tx);
+        }
+    }
+    if unmined.is_empty() {
         return Ok(());
     }
-    let Some(tx) = &pending.tx else {
-        anyhow::bail!(
-            "previous payout {} is not mined yet; run again once it is",
-            pending.txid
-        );
-    };
-    match rpc_call(rpc, "sendrawtx", json!([tx])) {
-        Ok(_) => anyhow::bail!(
-            "previous payout {} is not mined yet (re-sent to the node); run again once it is mined",
-            pending.txid
-        ),
-        Err(e) => anyhow::bail!(
-            "previous payout {} is not mined and could not be re-sent ({e}). Check whether the pool's outputs were spent on chain before editing {}",
-            pending.txid,
-            PayoutLedger::path(shares_path).display()
-        ),
+    for tx in &unmined {
+        if let Err(e) = rpc_call(rpc, "sendrawtx", json!([tx])) {
+            anyhow::bail!(
+                "previous payout {} is not mined and could not be re-sent ({e}). Check whether the pool's outputs were spent on chain before editing {}",
+                hex::encode(tx.txid()),
+                PayoutLedger::path(shares_path).display()
+            );
+        }
     }
+    anyhow::bail!(
+        "previous payout is not fully mined yet ({} of {} transactions re-sent); run again once it is",
+        unmined.len(),
+        pending.txs.len()
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Sixty unlocked block rewards (one hour of blocks) used to make a payout
-    /// larger than the relay size limit with a fee below the relay floor. The
-    /// plan must stay within both and every transaction must validate.
-    #[test]
-    fn test_payout_plan_fits_relay_limits_and_validates() {
-        let pool_key = SigningKey::generate();
-        let pool_addr = pool_key.address();
-        let height = 1_000u64;
-        let mut utxos = utxo::UtxoSet::new();
-        let mut spendable = Vec::new();
-        for i in 0..60u32 {
-            let op = utxo::OutPoint {
-                txid: [i as u8 + 1; 32],
-                vout: 0,
-            };
-            let amount = 11_500 + u64::from(i) * 1_000;
-            utxos.entries.insert(
-                op,
-                TxOutput {
-                    amount,
-                    lock: OutputLock::BlockReward {
-                        miner_pubkey_hash: pool_addr,
-                        unlock_height: height - 1,
-                        block_height: height - 1 - CHALLENGE_WINDOW,
-                    },
-                },
-            );
-            spendable.push((op, amount));
-        }
-        let total_in: u64 = spendable.iter().map(|(_, a)| a).sum();
-        let unpaid: HashMap<String, u64> = [
-            (hex::encode([0x11u8; 32]), 30u64),
-            (hex::encode([0x22u8; 32]), 10u64),
-        ]
-        .into_iter()
-        .collect();
-        let fee_addr = [0x33u8; 32];
-
-        let plan = plan_payout(
-            &pool_key,
-            spendable,
-            &unpaid,
-            40,
-            10_000,
-            1_000,
-            100,
-            Some(fee_addr),
-        )
-        .unwrap();
-        let payout = plan.payout.as_ref().expect("payout planned");
-        assert_eq!(payout.inputs.len(), MAX_PAYOUT_INPUTS);
-        assert_eq!(
-            plan.consolidations.len(),
-            2,
-            "40 leftover outputs in two batches"
-        );
-        assert_eq!(plan.paid_workers.len(), 2);
-
-        let mut fees = 0u64;
-        for tx in std::iter::once(payout).chain(plan.consolidations.iter()) {
-            let size = tx.canonical_size() as u64;
-            assert!(
-                size <= crate::state::MAX_TX_BYTES as u64,
-                "tx is {size} bytes"
-            );
-            let fee = utxos
-                .apply_tx(tx, height, 0)
-                .expect("planned tx must validate");
-            assert!(
-                fee >= size * consensus::MIN_RELAY_FEE_PER_BYTE,
-                "fee {fee} below floor"
-            );
-            fees += fee;
-        }
-        // Nothing is created or lost: every input ends up as an output or a fee.
-        let total_out: u64 = utxos.entries.values().map(|o| o.amount).sum();
-        assert_eq!(total_out + fees, total_in);
-        // Workers are paid 3:1, and the fee goes to the fee address.
-        let paid = |addr: [u8; 32]| utxos.balance_of(&addr);
-        let (a, b) = (paid([0x11; 32]), paid([0x22; 32]));
-        assert!(a > 0 && b > 0 && a / b == 3, "split {a}:{b}");
-        assert!(paid(fee_addr) > 0);
-    }
 
     #[test]
     fn test_template_timestamp_is_strictly_above_mtp() {
@@ -1120,43 +1216,241 @@ mod tests {
     }
 
     #[test]
-    fn test_payouts_cover_only_shares_since_the_last_payout() {
-        let mut current = HashMap::new();
-        current.insert("aa".to_string(), 10);
-        current.insert("bb".to_string(), 30);
-        let mut paid = HashMap::new();
-        paid.insert("aa".to_string(), 10);
-        paid.insert("bb".to_string(), 20);
-        let (unpaid, total) = unpaid_shares(&current, &paid);
-        assert_eq!(total, 10);
-        assert_eq!(unpaid.get("bb"), Some(&10));
+    fn test_split_by_shares_is_exact_and_pro_rata() {
+        let shares: HashMap<String, u64> = [("aa".to_string(), 1), ("bb".to_string(), 3)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            split_by_shares(&shares, 1000),
+            vec![("aa".to_string(), 250), ("bb".to_string(), 750)]
+        );
+        // The remainder goes to the largest share, so nothing is lost.
+        let parts = split_by_shares(&shares, 1001);
+        assert_eq!(parts.iter().map(|(_, a)| a).sum::<u64>(), 1001);
+        assert_eq!(parts[1], ("bb".to_string(), 751));
+        assert!(split_by_shares(&HashMap::new(), 1000).is_empty());
+    }
+
+    fn reward(pool_addr: Hash, n: u32, amount: u64, height: u64) -> (utxo::OutPoint, TxOutput) {
+        (
+            utxo::OutPoint {
+                txid: [(n % 250) as u8 + 1; 32],
+                vout: n / 250,
+            },
+            TxOutput {
+                amount,
+                lock: OutputLock::BlockReward {
+                    miner_pubkey_hash: pool_addr,
+                    unlock_height: height - 1,
+                    block_height: height - 1 - CHALLENGE_WINDOW,
+                },
+            },
+        )
+    }
+
+    /// Each block's reward goes to the shares submitted for that block: a worker
+    /// who only mined the last round is paid for that round alone. Dust is held
+    /// as change and paid once it reaches `min_payout`. Every planned
+    /// transaction validates, fits the relay limits, and nothing is lost.
+    #[test]
+    fn test_round_payouts_pay_each_block_to_its_own_shares() {
+        let pool_key = SigningKey::generate();
+        let pool_addr = pool_key.address();
+        let height = 2_000u64;
+        let (early, late, tiny, fee_addr) =
+            ([0x11u8; 32], [0x22u8; 32], [0x44u8; 32], [0x33u8; 32]);
+        let w = |a: [u8; 32]| hex::encode(a);
+        let mut utxos = utxo::UtxoSet::new();
+        let mut rounds = Vec::new();
+        // 30 rounds mined by `early` (plus a sliver from `tiny`), then 1 by `late`.
+        for n in 0..31u32 {
+            let r = reward(pool_addr, n, 50_000, height);
+            utxos.entries.insert(r.0, r.1.clone());
+            let shares: HashMap<String, u64> = if n < 30 {
+                [(w(early), 999), (w(tiny), 1)].into_iter().collect()
+            } else {
+                [(w(late), 10)].into_iter().collect()
+            };
+            rounds.push(MaturedRound { reward: r, shares });
+        }
+        let params = PayoutParams {
+            min_fee: 10_000,
+            min_payout: 2_000,
+            pool_fee_bps: 100,
+            fee_address: Some(fee_addr),
+        };
+        let (txs, after) =
+            plan_round_payouts(&pool_key, &LedgerState::default(), &rounds, &params).unwrap();
+        assert_eq!(
+            txs.len(),
+            2,
+            "31 rounds need two transactions of at most 20 inputs"
+        );
+
+        let mut fees = 0u64;
+        for tx in &txs {
+            let size = tx.canonical_size() as u64;
+            assert!(
+                size <= crate::state::MAX_TX_BYTES as u64,
+                "tx is {size} bytes"
+            );
+            assert!(tx.inputs.len() <= MAX_PAYOUT_INPUTS);
+            let fee = utxos
+                .apply_tx(tx, height, 0)
+                .expect("planned tx must validate");
+            assert!(
+                fee >= size * consensus::MIN_RELAY_FEE_PER_BYTE,
+                "fee {fee} below floor"
+            );
+            fees += fee;
+        }
+        let paid = |u: &utxo::UtxoSet, a: [u8; 32]| u.balance_of(&a);
+        // `late` gets one round (about 50,000 less fees), not a 1/31 cut of everything.
+        let late_paid = paid(&utxos, late);
         assert!(
-            !unpaid.contains_key("aa"),
-            "fully paid worker earns nothing more"
+            (45_000..50_000).contains(&late_paid),
+            "late paid {late_paid}"
+        );
+        assert!(paid(&utxos, early) > 29 * 45_000);
+        assert!(paid(&utxos, fee_addr) > 0);
+        // `tiny` earned under min_payout: held as owed in the pool's change.
+        assert_eq!(paid(&utxos, tiny), 0);
+        let owed: u64 = after.owed.values().sum();
+        assert!(after
+            .owed
+            .get(&w(tiny))
+            .is_some_and(|a| *a > 0 && *a < 2_000));
+        assert_eq!(after.change.len(), 1);
+        assert_eq!(
+            after.change[0].1.amount, owed,
+            "change holds exactly what is owed"
         );
         assert_eq!(
-            split_payouts(&unpaid, total, 1_000, 1),
-            vec![("bb".to_string(), 1_000)]
+            utxos.entries.get(&after.change[0].0),
+            Some(&after.change[0].1)
         );
+        // Nothing created or lost.
+        assert_eq!(
+            paid(&utxos, early) + paid(&utxos, late) + paid(&utxos, fee_addr) + owed + fees,
+            31 * 50_000
+        );
+
+        // Next run: one more round for `tiny` pushes its credit past min_payout,
+        // paid from the carried change plus the new reward.
+        let r = reward(pool_addr, 40, 50_000, height);
+        utxos.entries.insert(r.0, r.1.clone());
+        let next = vec![MaturedRound {
+            reward: r,
+            shares: [(w(tiny), 1)].into_iter().collect(),
+        }];
+        let (txs, after2) = plan_round_payouts(&pool_key, &after, &next, &params).unwrap();
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].inputs.len(), 2, "carried change plus the new reward");
+        utxos
+            .apply_tx(&txs[0], height, 0)
+            .expect("second payout validates");
+        assert!(
+            paid(&utxos, tiny) > 40_000,
+            "tiny paid its round plus carried credit"
+        );
+        assert!(!after2.owed.contains_key(&w(tiny)));
     }
 
     #[test]
-    fn test_split_payouts_pro_rata_with_dust_drop() {
-        let mut shares = HashMap::new();
-        shares.insert("aa".to_string(), 1);
-        shares.insert("bb".to_string(), 3);
+    fn test_pending_payout_ledger_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("pearlite_ledger_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shares = dir.join("chain.pool.shares.json");
+        let mut ledger = PayoutLedger::default();
+        ledger.state.settled_rounds = 3;
+        ledger.state.owed.insert("aa".into(), 5);
+        ledger.pending = Some(PendingPayout {
+            txs: vec![],
+            after: LedgerState {
+                settled_rounds: 7,
+                ..Default::default()
+            },
+        });
+        ledger.save(&shares).unwrap();
+        assert_eq!(PayoutLedger::load(&shares).unwrap(), ledger);
+        // A ledger from the old cumulative payout is detected, not silently reused.
+        std::fs::write(
+            PayoutLedger::path(&shares),
+            br#"{"paid_through":{"aa":4},"pending":null}"#,
+        )
+        .unwrap();
+        assert!(!PayoutLedger::load(&shares).unwrap().paid_through.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-        // 1000 split 1:3.
-        let payouts = split_payouts(&shares, 4, 1000, 1);
+    #[test]
+    fn test_rounds_file_append_read_and_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("pearlite_rounds_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shares = dir.join("chain.pool.shares.json");
+        assert!(read_rounds(&shares).unwrap().is_empty());
+        let rec = |h: u64| RoundRecord {
+            height: h,
+            hash: Some(hex::encode([h as u8; 32])),
+            shares: [("aa".to_string(), h)].into_iter().collect(),
+        };
+        append_round(&shares, &rec(1)).unwrap();
+        append_round(&shares, &rec(2)).unwrap();
+        // A crash mid-append leaves a partial line: it is ignored until complete.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(rounds_path(&shares))
+            .unwrap();
+        f.write_all(b"{\"height\":3,\"ha").unwrap();
+        assert_eq!(read_rounds(&shares).unwrap(), vec![rec(1), rec(2)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pool_rewards_finds_only_the_pools_coinbase_outputs() {
+        let pool = [7u8; 32];
+        let lock = |who: Hash| OutputLock::BlockReward {
+            miner_pubkey_hash: who,
+            unlock_height: 800,
+            block_height: 80,
+        };
+        let cb = Transaction {
+            kind: TxKind::Coinbase { height: 80 },
+            inputs: vec![],
+            outputs: vec![
+                TxOutput {
+                    amount: 5,
+                    lock: lock([9; 32]),
+                },
+                TxOutput {
+                    amount: 7,
+                    lock: lock(pool),
+                },
+            ],
+        };
+        let found = pool_rewards(std::slice::from_ref(&cb), pool);
+        assert_eq!(found.len(), 1);
         assert_eq!(
-            payouts,
-            vec![("aa".to_string(), 250), ("bb".to_string(), 750)]
+            found[0].0,
+            utxo::OutPoint {
+                txid: cb.txid(),
+                vout: 1
+            }
         );
+        assert!(pool_rewards(&[], pool).is_empty());
+    }
 
-        // Worker "aa" is below the dust threshold and is dropped.
-        let payouts = split_payouts(&shares, 4, 1000, 300);
-        assert_eq!(payouts, vec![("bb".to_string(), 750)]);
-
-        assert!(split_payouts(&shares, 0, 1000, 1).is_empty());
+    #[test]
+    fn test_round_shares_are_the_difference_since_the_last_block() {
+        let start: HashMap<String, u64> = [("aa".to_string(), 5)].into_iter().collect();
+        let now: HashMap<String, u64> = [("aa".to_string(), 8), ("bb".to_string(), 2)]
+            .into_iter()
+            .collect();
+        let round = round_shares(&now, &start);
+        assert_eq!(round.get("aa"), Some(&3));
+        assert_eq!(round.get("bb"), Some(&2));
+        assert_eq!(round_shares(&now, &now).len(), 0);
     }
 }

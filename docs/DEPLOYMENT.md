@@ -96,6 +96,7 @@ Files the node writes next to `--data-dir`:
 | `chain.redb` | Chain, UTXO set and explorer indexes |
 | `chain.redb.pool.key` | Pool signing key (ML-DSA-44 seed). Keep it mode `600` and back it up offline |
 | `chain.pool.shares.json` | Share counts per worker, flushed at most every 5 s |
+| `chain.pool.shares.rounds.jsonl` | One line per block the pool found, with the shares that earned it |
 | `chain.pool.shares.paid.json` | Payout ledger (see section 7) |
 | `chain.blobs/` | Content-addressed job payload blobs |
 
@@ -159,16 +160,24 @@ to the server.
   paid to `--fee-address`, which is required when the fee is above 0 and must
   differ from the pool address. Generate it with `wallet keygen` on a separate
   machine; the server only needs the address.
-* Each payout covers only shares earned since the previous mined payout. The
-  ledger in `chain.pool.shares.paid.json` records what was paid and keeps the
-  signed payout until it is mined; do not delete it, or old shares are paid
-  again. While the previous payout is unmined, a run re-sends that same
-  transaction and stops, so the same shares are never paid twice.
-* Every input costs about 3.8 KB (ML-DSA-44 public key and signature), so a
-  payout spends at most 20 outputs, largest first. Remaining outputs are folded
-  into the pool address in batches of 20 by consolidation transactions, so
-  later payouts need few inputs. `--fee` is a minimum: each transaction's fee is
-  raised to cover 1 nacre per byte of its signed size.
+* Payouts are per block. When the pool finds a block, the server appends the
+  shares submitted since the previous block to `chain.pool.shares.rounds.jsonl`.
+  Once that block's reward unlocks, the payout splits it among those shares. A
+  worker who joins just before old rewards unlock earns nothing from them, and a
+  worker who leaves is still paid for the blocks they helped find. If a block
+  leaves the chain, its shares are added to the next block that stays.
+* Credits below `--min-payout` are held in a pool change output and paid once
+  they reach it. The transaction fee is taken from the rewards being paid.
+* The ledger in `chain.pool.shares.paid.json` records which rounds are settled,
+  what is still owed, and the signed payout until it is mined. Do not delete or
+  edit it, or rounds are paid again. While a payout is unmined, a run re-sends
+  the same transactions and stops.
+* Every input costs about 3.8 KB (ML-DSA-44 public key and signature), so one
+  transaction spends at most 20 outputs. A run settles up to 190 blocks in
+  chained transactions; the rest wait for the next run. `--fee` is a minimum:
+  each transaction's fee is raised to cover 1 nacre per byte of its signed size.
+* A pool upgraded from a version without rounds records one combined round for
+  every block found before the upgrade, split by the shares counted so far.
 
 Run it hourly from cron, with a lock so runs cannot overlap:
 
@@ -176,8 +185,8 @@ Run it hourly from cron, with a lock so runs cannot overlap:
 17 * * * * cd /opt/pearlite && flock -n /tmp/pearlite-payout.lock ./target/release/node pool-payout --data-dir /var/lib/pearlite/chain.redb --min-payout 1000 --pool-fee-bps 100 --fee-address <OPERATOR_ADDRESS_HEX> >> /var/log/pearlite-payout.log 2>&1
 ```
 
-Until rewards unlock, each run logs `pool balance 0 does not cover fee`. That is
-expected.
+Until rewards unlock, each run logs `no block rewards have unlocked since the
+last payout`. That is expected.
 
 ## 8. Upgrades
 

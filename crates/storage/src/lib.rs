@@ -1478,7 +1478,14 @@ mod tests {
                 lock: OutputLock::PqcHash(addr_b),
             }],
         };
-        transfer.sign_all(&key);
+        transfer.sign_all(
+            &key,
+            &store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&transfer)
+                .unwrap(),
+        );
         let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let b2 = build_block_with_txs(
             2,
@@ -1558,7 +1565,14 @@ mod tests {
                 lock: OutputLock::PqcHash(addr_b),
             }],
         };
-        transfer.sign_all(&key);
+        transfer.sign_all(
+            &key,
+            &store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&transfer)
+                .unwrap(),
+        );
         let transfer_txid = transfer.txid();
 
         let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
@@ -1792,7 +1806,10 @@ mod tests {
                 lock: OutputLock::PqcHash(addr_b),
             }],
         };
-        tx1.sign_all(&key_a);
+        tx1.sign_all(
+            &key_a,
+            &store.load_utxo_set().unwrap().spent_outputs(&tx1).unwrap(),
+        );
         let out1 = OutPoint {
             txid: tx1.txid(),
             vout: 0,
@@ -1811,7 +1828,8 @@ mod tests {
                 lock: OutputLock::PqcHash(addr_c),
             }],
         };
-        tx2.sign_all(&key_b);
+        // out1 is created by tx1 in the same block.
+        tx2.sign_all(&key_b, &[tx1.outputs[out1.vout as usize].clone()]);
 
         let target = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let block = build_block_with_txs(
@@ -2116,7 +2134,14 @@ mod tests {
                 },
             ],
         };
-        escrow.sign_all(&buyer);
+        escrow.sign_all(
+            &buyer,
+            &store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&escrow)
+                .unwrap(),
+        );
         let t2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let escrow_block = build_block_with_txs(
             2,
@@ -2153,7 +2178,14 @@ mod tests {
                 },
             }],
         };
-        claim.sign_all(&miner);
+        claim.sign_all(
+            &miner,
+            &store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&claim)
+                .unwrap(),
+        );
 
         // Deliberately do NOT call `put_job_payload`: the claim carries the data.
         let t3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
@@ -2410,7 +2442,14 @@ mod tests {
                 lock: OutputLock::PqcHash(challenger_addr),
             }],
         };
-        bogus.sign_all(&challenger);
+        bogus.sign_all(
+            &challenger,
+            &store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&bogus)
+                .unwrap(),
+        );
         let target3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let bogus_block = build_block_with_txs(
             3,
@@ -2442,7 +2481,14 @@ mod tests {
                 lock: OutputLock::PqcHash(challenger_addr),
             }],
         };
-        slash.sign_all(&challenger);
+        slash.sign_all(
+            &challenger,
+            &store
+                .load_utxo_set()
+                .unwrap()
+                .spent_outputs(&slash)
+                .unwrap(),
+        );
         let target3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let slash_block = build_block_with_txs(
             3,

@@ -8,6 +8,21 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Maximum concurrent peers (devnet-scale DoS guard).
 pub const MAX_PEERS: usize = 64;
+/// Inbound peers allowed, so the node can always dial out to its own peers.
+pub const MAX_INBOUND_PEERS: usize = 48;
+/// Inbound peers allowed from one IP address (loopback is exempt for devnets).
+pub const MAX_INBOUND_PER_IP: usize = 4;
+/// Time a new peer has to send its `Hello`.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer that sends nothing for this long is disconnected. Peers send a
+/// `Hello` every `PEER_PING_INTERVAL`, so live peers never reach it.
+pub const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Keepalive interval; the `Hello` also tells the peer our current tip.
+pub const PEER_PING_INTERVAL: Duration = Duration::from_secs(60);
+/// A peer that does not accept a message for this long is disconnected.
+pub const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Delay before re-dialing a configured peer whose connection ended.
+pub const PEER_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// Maximum accepted P2P line length; longer lines terminate the connection.
 pub const MAX_P2P_LINE: usize = 16 * 1024 * 1024;
 /// Per-peer message budget per second (burst included).
@@ -224,6 +239,67 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     read_line_max(reader, MAX_P2P_LINE).await
 }
 
+/// One connection's claim on a peer slot, released when dropped.
+pub(crate) struct PeerSlot {
+    state: Arc<NodeState>,
+    inbound_ip: Option<std::net::IpAddr>,
+}
+
+impl PeerSlot {
+    /// `inbound_ip` is the remote address of an inbound connection, or `None`
+    /// for a connection we dialed.
+    pub(crate) fn acquire(
+        state: &Arc<NodeState>,
+        inbound_ip: Option<std::net::IpAddr>,
+    ) -> Option<Self> {
+        let mut total = state.peer_count.lock().unwrap();
+        if *total >= MAX_PEERS {
+            return None;
+        }
+        if let Some(ip) = inbound_ip {
+            let mut inbound = state.inbound_peers.lock().unwrap();
+            if inbound.values().sum::<usize>() >= MAX_INBOUND_PEERS {
+                return None;
+            }
+            let from_ip = inbound.entry(ip).or_insert(0);
+            if *from_ip >= MAX_INBOUND_PER_IP && !ip.is_loopback() {
+                return None;
+            }
+            *from_ip += 1;
+        }
+        *total += 1;
+        Some(Self {
+            state: Arc::clone(state),
+            inbound_ip,
+        })
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut total = self.state.peer_count.lock().unwrap();
+        *total = total.saturating_sub(1);
+        if let Some(ip) = self.inbound_ip {
+            let mut inbound = self.state.inbound_peers.lock().unwrap();
+            if let Some(n) = inbound.get_mut(&ip) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    inbound.remove(&ip);
+                }
+            }
+        }
+    }
+}
+
+/// Write one message line, giving up on a peer that stops reading.
+async fn send_line<W: AsyncWriteExt + Unpin>(writer: &mut W, line: &str) -> bool {
+    let framed = format!("{line}\n");
+    matches!(
+        tokio::time::timeout(PEER_WRITE_TIMEOUT, writer.write_all(framed.as_bytes())).await,
+        Ok(Ok(()))
+    )
+}
+
 pub async fn start_p2p(
     listen_addr: String,
     seed_peers: Vec<String>,
@@ -232,11 +308,18 @@ pub async fn start_p2p(
     let listener = TcpListener::bind(&listen_addr).await?;
     println!("P2P listening on {listen_addr}");
 
+    // Configured peers are re-dialed whenever their connection ends, so one
+    // restart on either side does not leave the node isolated for good.
     for peer in seed_peers {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Ok(stream) = TcpStream::connect(&peer).await {
-                handle_peer(stream, st).await;
+            loop {
+                if let Ok(Ok(stream)) =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(&peer)).await
+                {
+                    handle_peer(stream, Arc::clone(&st), false).await;
+                }
+                tokio::time::sleep(PEER_RECONNECT_DELAY).await;
             }
         });
     }
@@ -245,7 +328,7 @@ pub async fn start_p2p(
         while let Ok((stream, _)) = listener.accept().await {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
-                handle_peer(stream, st).await;
+                handle_peer(stream, st, true).await;
             });
         }
     });
@@ -253,17 +336,67 @@ pub async fn start_p2p(
     Ok(())
 }
 
-async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
-    {
-        let mut cnt = state.peer_count.lock().unwrap();
-        if *cnt >= MAX_PEERS {
+/// Read lines from a peer into `lines`. The first must be a `Hello` within
+/// `HANDSHAKE_TIMEOUT`; after that the peer must send something at least every
+/// `PEER_IDLE_TIMEOUT`. Reading in its own task keeps partly read lines intact:
+/// a read cancelled by `select!` would drop the bytes it had buffered.
+async fn read_peer_lines(
+    reader: tokio::net::tcp::OwnedReadHalf,
+    lines: tokio::sync::mpsc::Sender<String>,
+) {
+    let mut reader = BufReader::new(reader);
+    let mut greeted = false;
+    loop {
+        let wait = if greeted {
+            PEER_IDLE_TIMEOUT
+        } else {
+            HANDSHAKE_TIMEOUT
+        };
+        let Ok(Ok(Some(line))) = tokio::time::timeout(wait, read_bounded_line(&mut reader)).await
+        else {
+            return;
+        };
+        if !greeted {
+            if !matches!(
+                serde_json::from_str::<P2pMessage>(&line),
+                Ok(P2pMessage::Hello { .. })
+            ) {
+                return;
+            }
+            greeted = true;
+        }
+        if lines.send(line).await.is_err() {
             return;
         }
-        *cnt += 1;
     }
+}
+
+fn hello_line(state: &NodeState) -> Option<String> {
+    let (height, tip_hash, _) = state.store.tip().ok().flatten()?;
+    serde_json::to_string(&P2pMessage::Hello { height, tip_hash }).ok()
+}
+
+async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
+    let inbound_ip = if inbound {
+        match stream.peer_addr() {
+            Ok(addr) => Some(addr.ip()),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
+    let Some(_slot) = PeerSlot::acquire(&state, inbound_ip) else {
+        return;
+    };
 
     let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    // Capacity 1: at most one parsed-but-unhandled line per peer in memory.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let reader_task = tokio::spawn(read_peer_lines(reader, line_tx));
+    let mut ping = tokio::time::interval_at(
+        tokio::time::Instant::now() + PEER_PING_INTERVAL,
+        PEER_PING_INTERVAL,
+    );
     let mut rx = state.gossip_tx.subscribe();
     let mut last_sync_request = Instant::now() - Duration::from_secs(60);
     let mut last_getblocks_served = Instant::now() - Duration::from_secs(60);
@@ -271,18 +404,20 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
     let mut rate_window = Instant::now();
     let mut rate_count = 0u32;
 
-    if let Ok(Some((height, tip_hash, _))) = state.store.tip() {
-        let hello = P2pMessage::Hello { height, tip_hash };
-        if let Ok(line) = serde_json::to_string(&hello) {
-            let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
-        }
+    let greeted = match hello_line(&state) {
+        Some(line) => send_line(&mut writer, &line).await,
+        None => false,
+    };
+    if !greeted {
+        reader_task.abort();
+        return;
     }
 
     loop {
         tokio::select! {
-            line_res = read_bounded_line(&mut reader) => {
+            line_res = line_rx.recv() => {
                 match line_res {
-                    Ok(Some(line)) => {
+                    Some(line) => {
                         // Reject oversized NewTx before JSON deserialization.
                         if line.contains("NewTx") && line.len() > MAX_TX_BYTES + 256 {
                             continue;
@@ -303,7 +438,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                     let local_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
                                     if height > local_h {
                                         if let Some(s) = locator_request(&state) {
-                                            let _ = writer.write_all(format!("{s}\n").as_bytes()).await;
+                                            if !send_line(&mut writer, &s).await {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -314,7 +451,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                     last_getblocks_served = Instant::now();
                                     let blocks = blocks_from(&state, from_height);
                                     if let Ok(s) = serde_json::to_string(&P2pMessage::Blocks(blocks)) {
-                                        let _ = writer.write_all(format!("{s}\n").as_bytes()).await;
+                                        if !send_line(&mut writer, &s).await {
+                                            break;
+                                        }
                                     }
                                 }
                                 P2pMessage::GetBlocksLocator { locator } => {
@@ -331,14 +470,18 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                         .unwrap_or(0);
                                     let blocks = blocks_from(&state, from_height);
                                     if let Ok(s) = serde_json::to_string(&P2pMessage::Blocks(blocks)) {
-                                        let _ = writer.write_all(format!("{s}\n").as_bytes()).await;
+                                        if !send_line(&mut writer, &s).await {
+                                            break;
+                                        }
                                     }
                                 }
                                 P2pMessage::Blocks(blocks) => {
                                     if let Some(from_height) = handle_blocks_chunk(&state, &mut sync, blocks) {
                                         let req = P2pMessage::GetBlocks { from_height };
                                         if let Ok(s) = serde_json::to_string(&req) {
-                                            let _ = writer.write_all(format!("{s}\n").as_bytes()).await;
+                                            if !send_line(&mut writer, &s).await {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -352,8 +495,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                         // can decide.
                                         last_sync_request = Instant::now();
                                         if let Some(s) = locator_request(&state) {
-                                            let _ =
-                                                writer.write_all(format!("{s}\n").as_bytes()).await;
+                                            if !send_line(&mut writer, &s).await {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -366,23 +510,32 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                             }
                         }
                     }
-                    _ => break,
+                    None => break,
                 }
             }
             gossip_res = rx.recv() => {
-                if let Ok(msg) = gossip_res {
-                    if let Ok(s) = serde_json::to_string(&msg) {
-                        if writer.write_all(format!("{s}\n").as_bytes()).await.is_err() {
-                            break;
+                match gossip_res {
+                    Ok(msg) => {
+                        if let Ok(s) = serde_json::to_string(&msg) {
+                            if !send_line(&mut writer, &s).await {
+                                break;
+                            }
                         }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = ping.tick() => {
+                if let Some(line) = hello_line(&state) {
+                    if !send_line(&mut writer, &line).await {
+                        break;
                     }
                 }
             }
         }
     }
-
-    let mut cnt = state.peer_count.lock().unwrap();
-    *cnt = cnt.saturating_sub(1);
+    reader_task.abort();
 }
 
 #[cfg(test)]
@@ -559,5 +712,111 @@ mod tests {
         // A single block larger than the cap is still sent, so sync can progress.
         assert_eq!(blocks_from_capped(&a, 1, 1).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn read_msg(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Option<P2pMessage> {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), read_bounded_line(r))
+                .await
+                .ok()?
+                .ok()??;
+            if let Ok(msg) = serde_json::from_str::<P2pMessage>(&line) {
+                return Some(msg);
+            }
+        }
+    }
+
+    async fn connect(state: &Arc<NodeState>) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_peer(stream, st, true).await;
+        });
+        TcpStream::connect(addr).await.unwrap()
+    }
+
+    /// A request that arrives in pieces must survive gossip being sent while it
+    /// is half read. Reading inside `select!` into a local buffer dropped the
+    /// first piece whenever the gossip branch won, losing the message.
+    #[tokio::test]
+    async fn test_message_split_across_reads_survives_gossip() {
+        let (_dir, a) = node("split");
+        let backend = ComputeBackend::new_auto();
+        mine(&a, &backend, [1; 32]);
+        let (r, mut w) = connect(&a).await.into_split();
+        let mut r = BufReader::new(r);
+        assert!(matches!(
+            read_msg(&mut r).await,
+            Some(P2pMessage::Hello { .. })
+        ));
+        let hello = serde_json::to_string(&P2pMessage::Hello {
+            height: 0,
+            tip_hash: [0; 32],
+        })
+        .unwrap();
+        w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+
+        let req = serde_json::to_string(&P2pMessage::GetBlocks { from_height: 1 }).unwrap();
+        let (first, rest) = req.split_at(req.len() / 2);
+        w.write_all(first.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let tip = a.store.get_block(1).unwrap().unwrap();
+        a.gossip_tx
+            .send(P2pMessage::NewBlock(Box::new(tip)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        w.write_all(format!("{rest}\n").as_bytes()).await.unwrap();
+
+        let mut got_blocks = false;
+        while let Some(msg) = read_msg(&mut r).await {
+            if let P2pMessage::Blocks(blocks) = msg {
+                got_blocks = blocks.len() == 1;
+                break;
+            }
+        }
+        assert!(got_blocks, "the split GetBlocks request was lost");
+    }
+
+    /// A connection that never says Hello is closed instead of holding a slot.
+    #[tokio::test]
+    async fn test_peer_without_hello_is_dropped() {
+        let (_dir, a) = node("nohello");
+        let (r, mut w) = connect(&a).await.into_split();
+        let mut r = BufReader::new(r);
+        assert!(matches!(
+            read_msg(&mut r).await,
+            Some(P2pMessage::Hello { .. })
+        ));
+        let req = serde_json::to_string(&P2pMessage::GetBlocks { from_height: 0 }).unwrap();
+        w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        assert!(read_msg(&mut r).await.is_none(), "connection must close");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*a.peer_count.lock().unwrap(), 0);
+    }
+
+    /// Inbound peers cannot take every slot, and one address cannot take many.
+    #[test]
+    fn test_peer_slots_reserve_outbound_and_limit_each_address() {
+        let (_dir, a) = node("slots");
+        let ip = |n: u8| Some(std::net::IpAddr::from([10, 0, 0, n]));
+        let one: Vec<_> = (0..MAX_INBOUND_PER_IP)
+            .map(|_| PeerSlot::acquire(&a, ip(1)).unwrap())
+            .collect();
+        assert!(PeerSlot::acquire(&a, ip(1)).is_none(), "per-address limit");
+        let mut held = one;
+        let mut n = 2u8;
+        while let Some(slot) = PeerSlot::acquire(&a, ip(n)) {
+            held.push(slot);
+            n += 1;
+        }
+        assert_eq!(held.len(), MAX_INBOUND_PEERS);
+        // Outbound connections still have room.
+        let out = PeerSlot::acquire(&a, None).expect("outbound slot");
+        drop(out);
+        drop(held);
+        assert_eq!(*a.peer_count.lock().unwrap(), 0);
+        assert!(PeerSlot::acquire(&a, ip(1)).is_some());
     }
 }

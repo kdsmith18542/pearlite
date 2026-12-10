@@ -114,6 +114,8 @@ pub struct NodeState {
     open_escrows: Mutex<Option<(Hash, EscrowList)>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
+    /// Inbound peer connections per remote address (see `p2p::PeerSlot`).
+    pub inbound_peers: Mutex<HashMap<std::net::IpAddr, usize>>,
     pub target_block_time_secs: u64,
     /// Worker VRAM budget in MB; jobs declaring more are not claimed.
     pub miner_vram_mb: AtomicU64,
@@ -133,6 +135,7 @@ impl NodeState {
             open_escrows: Mutex::new(None),
             gossip_tx,
             peer_count: Mutex::new(0),
+            inbound_peers: Mutex::new(HashMap::new()),
             target_block_time_secs,
             miner_vram_mb: AtomicU64::new(utxo::DEFAULT_MIN_VRAM_MB),
         })
@@ -712,7 +715,13 @@ mod tests {
     use super::*;
     use utxo::{SigType, SigningKey, TxInput};
 
-    fn transfer(from: OutPoint, amount: u64, key: &SigningKey, to: Hash) -> Transaction {
+    fn transfer(
+        from: (OutPoint, &TxOutput),
+        amount: u64,
+        key: &SigningKey,
+        to: Hash,
+    ) -> Transaction {
+        let (from, spent) = from;
         let mut tx = Transaction {
             kind: TxKind::Transfer,
             inputs: vec![TxInput {
@@ -726,7 +735,7 @@ mod tests {
                 lock: OutputLock::PqcHash(to),
             }],
         };
-        tx.sign_all(key);
+        tx.sign_all(key, std::slice::from_ref(spent));
         tx
     }
 
@@ -790,18 +799,21 @@ mod tests {
             .next()
             .unwrap();
 
-        let tx1 = transfer(outpoint, output.amount / 2, &key, other);
-        let tx2 = transfer(outpoint, output.amount / 2 + 1, &key, addr);
+        let tx1 = transfer((outpoint, &output), output.amount / 2, &key, other);
+        let tx2 = transfer((outpoint, &output), output.amount / 2 + 1, &key, addr);
 
         // First spend enters the pool; the conflicting second spend must be rejected.
         state.add_to_mempool(tx1.clone()).unwrap();
         // A child of the mempool parent must also become an orphan if the parent
         // is mined alone.
         let child = transfer(
-            OutPoint {
-                txid: tx1.txid(),
-                vout: 0,
-            },
+            (
+                OutPoint {
+                    txid: tx1.txid(),
+                    vout: 0,
+                },
+                &tx1.outputs[0],
+            ),
             output.amount / 8,
             &other_key,
             addr,

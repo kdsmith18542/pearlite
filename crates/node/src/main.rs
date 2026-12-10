@@ -71,6 +71,7 @@ enum Commands {
         /// which consensus fixes. Kept so existing command lines still parse.
         #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS, hide = true)]
         block_time: u64,
+        /// Path to the miner's secret key file (default: next to the chain data).
         #[arg(long)]
         miner_key: Option<String>,
         /// Worker VRAM budget in MB; paid jobs declaring more are skipped.
@@ -99,6 +100,7 @@ enum Commands {
         /// which consensus fixes. Kept so existing command lines still parse.
         #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS, hide = true)]
         block_time: u64,
+        /// Path to the pool's secret key file (default: next to the chain data).
         #[arg(long)]
         pool_key: Option<String>,
         /// Chain identity. Testnet/devnet get a distinct genesis hash.
@@ -118,6 +120,7 @@ enum Commands {
         rpc: String,
         #[arg(long, default_value = "./data/chain.redb")]
         data_dir: PathBuf,
+        /// Path to the pool's secret key file (default: next to the chain data).
         #[arg(long)]
         pool_key: Option<String>,
         #[arg(long, default_value_t = 10_000)]
@@ -134,14 +137,20 @@ enum Commands {
     },
 }
 
-fn load_or_create_key_at(
-    key_path: &std::path::Path,
-    hex_override: Option<&str>,
-) -> Result<SigningKey> {
-    if let Some(h) = hex_override {
-        let bytes: [u8; 32] = hex::decode(h)?
+/// Load a key from `key_file` if given (it must exist), else from `key_path`,
+/// creating that file on first use. Keys are never taken as hex arguments:
+/// command lines are visible to other local users and kept in shell history.
+fn load_or_create_key_at(key_path: &std::path::Path, key_file: Option<&str>) -> Result<SigningKey> {
+    if let Some(file) = key_file {
+        let path = std::path::Path::new(file);
+        anyhow::ensure!(
+            path.is_file(),
+            "key file {file} not found. Secret keys are read from files only, never from the command line"
+        );
+        let content = std::fs::read_to_string(path)?;
+        let bytes: [u8; 32] = hex::decode(content.trim())?
             .try_into()
-            .map_err(|_| anyhow::anyhow!("key must be a 32-byte ML-DSA seed in hex"))?;
+            .map_err(|_| anyhow::anyhow!("{file}: expected a 32-byte ML-DSA seed in hex"))?;
         return Ok(SigningKey::from_seed(&bytes));
     }
     if key_path.exists() {
@@ -316,7 +325,8 @@ fn main() -> Result<()> {
                                 },
                             ],
                         };
-                        escrow_tx.sign_all(&buyer_key);
+                        let spent = utxos.spent_outputs(&escrow_tx).unwrap_or_default();
+                        escrow_tx.sign_all(&buyer_key, &spent);
                         escrow_utxo = Some((
                             OutPoint {
                                 txid: escrow_tx.txid(),
@@ -367,7 +377,8 @@ fn main() -> Result<()> {
                                 },
                             }],
                         };
-                        claim_tx.sign_all(&miner_key);
+                        let spent = utxos.spent_outputs(&claim_tx).unwrap_or_default();
+                        claim_tx.sign_all(&miner_key, &spent);
                         mode = PouwMode::PaidJob {
                             job_txid,
                             output_hash: out_hash,
@@ -516,7 +527,8 @@ fn main() -> Result<()> {
                                     },
                                 }],
                             };
-                            claim_tx.sign_all(&node_key);
+                            let spent = utxos.spent_outputs(&claim_tx).unwrap_or_default();
+                            claim_tx.sign_all(&node_key, &spent);
                             if let Ok(claim_fee) = utxos.apply_tx(&claim_tx, height, 0) {
                                 fees = fees.saturating_add(claim_fee);
                                 mode = PouwMode::PaidJob {
