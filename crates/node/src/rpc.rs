@@ -27,14 +27,36 @@ struct RpcResponse {
 }
 
 pub async fn start_rpc(listen_addr: String, state: Arc<NodeState>) -> Result<()> {
+    start_rpc_with_mode(listen_addr, state, true).await
+}
+
+/// Read-only listener for the public explorer (typically behind nginx): every
+/// request is treated as remote regardless of source address, so state-changing
+/// methods are refused even when a local reverse proxy connects.
+pub async fn start_public_rpc(listen_addr: String, state: Arc<NodeState>) -> Result<()> {
+    start_rpc_with_mode(listen_addr, state, false).await
+}
+
+async fn start_rpc_with_mode(
+    listen_addr: String,
+    state: Arc<NodeState>,
+    allow_writes: bool,
+) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
-    println!("JSON-RPC listening on http://{listen_addr}");
+    println!(
+        "JSON-RPC listening on http://{listen_addr} ({})",
+        if allow_writes {
+            "writes allowed from loopback"
+        } else {
+            "read-only"
+        }
+    );
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
-                let _ = handle_http(stream, st).await;
+                let _ = handle_http(stream, st, allow_writes).await;
             });
         }
     });
@@ -100,13 +122,19 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()> {
+async fn handle_http(
+    mut stream: TcpStream,
+    state: Arc<NodeState>,
+    allow_writes: bool,
+) -> Result<()> {
     // Loopback clients (the wallet, local scripts) may submit transactions;
-    // remote clients are restricted to read-only methods.
-    let is_local = stream
-        .peer_addr()
-        .map(|addr| addr.ip().is_loopback())
-        .unwrap_or(false);
+    // remote clients are restricted to read-only methods. Public listeners force
+    // this off so a local reverse proxy cannot launder write requests.
+    let is_local = allow_writes
+        && stream
+            .peer_addr()
+            .map(|addr| addr.ip().is_loopback())
+            .unwrap_or(false);
     let (method, path, body) = match read_http_request(&mut stream).await {
         Ok(req) => req,
         Err(e) => {

@@ -61,6 +61,9 @@ enum Commands {
         p2p: String,
         #[arg(long, default_value = "127.0.0.1:9332")]
         rpc: String,
+        /// Read-only listener for the public explorer (usually proxied by nginx).
+        #[arg(long, default_value = "127.0.0.1:9334")]
+        public_rpc: Option<String>,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
         #[arg(long, default_value_t = false)]
@@ -82,6 +85,9 @@ enum Commands {
         p2p: String,
         #[arg(long, default_value = "127.0.0.1:9332")]
         rpc: String,
+        /// Read-only listener for the public explorer (usually proxied by nginx).
+        #[arg(long, default_value = "127.0.0.1:9334")]
+        public_rpc: Option<String>,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:9340")]
@@ -372,6 +378,7 @@ fn main() -> Result<()> {
             data_dir,
             p2p,
             rpc,
+            public_rpc,
             peers,
             mine,
             block_time,
@@ -396,6 +403,9 @@ fn main() -> Result<()> {
             rt.block_on(async {
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
+                if let Some(addr) = public_rpc {
+                    rpc::start_public_rpc(addr, Arc::clone(&state)).await?;
+                }
 
                 let backend = Arc::new(backend);
                 watcher::start_challenge_watcher(
@@ -518,6 +528,7 @@ fn main() -> Result<()> {
             data_dir,
             p2p,
             rpc,
+            public_rpc,
             peers,
             listen,
             block_time,
@@ -536,6 +547,9 @@ fn main() -> Result<()> {
             rt.block_on(async {
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
+                if let Some(addr) = public_rpc {
+                    rpc::start_public_rpc(addr, Arc::clone(&state)).await?;
+                }
                 pool::start_pool_server(listen, Arc::clone(&state), pool_addr, shares_path).await?;
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), anyhow::Error>(())
