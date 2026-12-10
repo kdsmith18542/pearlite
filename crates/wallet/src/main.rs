@@ -157,7 +157,7 @@ fn select_utxos(
             pubkey: Vec::new(),
             signature: vec![],
         });
-        total += e.output.amount;
+        total = total.saturating_add(e.output.amount);
         if total >= needed {
             break;
         }
@@ -167,6 +167,60 @@ fn select_utxos(
         "insufficient spendable balance: have {total}, need {needed}"
     );
     Ok((inputs, total))
+}
+
+/// Node relay limit for one transaction (`node::state::MAX_TX_BYTES`).
+const MAX_TX_BYTES: u64 = 100_000;
+
+/// Fund `outputs` from the key's spendable outputs, add change, and sign. The
+/// fee starts at `min_fee` and is raised until it covers the node's relay floor
+/// for the signed size: each ML-DSA-44 input adds about 3.8 KB, so a fixed fee
+/// is rejected as soon as a few inputs are needed.
+fn build_funded_tx(
+    rpc: &str,
+    sk: &SigningKey,
+    kind: TxKind,
+    outputs: Vec<TxOutput>,
+    min_fee: u64,
+    height: u64,
+) -> Result<Transaction> {
+    let my_addr = sk.address();
+    let my_hex = hex::encode(my_addr);
+    let pay = outputs
+        .iter()
+        .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
+        .ok_or_else(|| anyhow::anyhow!("output amounts overflow"))?;
+    let mut fee = min_fee;
+    for _ in 0..4 {
+        let needed = pay
+            .checked_add(fee)
+            .ok_or_else(|| anyhow::anyhow!("amount plus fee overflows"))?;
+        let (inputs, total_in) = select_utxos(rpc, &my_hex, needed, height)?;
+        let mut outs = outputs.clone();
+        if total_in > needed {
+            outs.push(TxOutput {
+                amount: total_in - needed,
+                lock: OutputLock::PqcHash(my_addr),
+            });
+        }
+        let mut tx = Transaction {
+            kind: kind.clone(),
+            inputs,
+            outputs: outs,
+        };
+        tx.sign_all(sk);
+        let size = tx.canonical_size() as u64;
+        ensure!(
+            size <= MAX_TX_BYTES,
+            "transaction would be {size} bytes (over {MAX_TX_BYTES}); send a smaller amount or consolidate first"
+        );
+        let floor = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+        if fee >= floor {
+            return Ok(tx);
+        }
+        fee = floor;
+    }
+    anyhow::bail!("could not settle the transaction fee")
 }
 
 /// Write a secret key file readable only by its owner (0600 on Unix).
@@ -212,33 +266,17 @@ fn main() -> Result<()> {
             fee,
         } => {
             let sk = load_key(&key)?;
-            let my_addr = sk.address();
-            let my_hex = hex::encode(my_addr);
             let to_bytes: [u8; 32] = hex::decode(to)?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("recipient address must be 32 bytes hex"))?;
             let info = rpc_call(&rpc, "getinfo", json!([]))?;
             let height = info["height"].as_u64().unwrap_or(0) + 1;
 
-            let needed = amount + fee;
-            let (inputs, total_in) = select_utxos(&rpc, &my_hex, needed, height)?;
-            let mut outputs = vec![TxOutput {
+            let outputs = vec![TxOutput {
                 amount,
                 lock: OutputLock::PqcHash(to_bytes),
             }];
-            if total_in > needed {
-                outputs.push(TxOutput {
-                    amount: total_in - needed,
-                    lock: OutputLock::PqcHash(my_addr),
-                });
-            }
-
-            let mut tx = Transaction {
-                kind: TxKind::Transfer,
-                inputs,
-                outputs,
-            };
-            tx.sign_all(&sk);
+            let tx = build_funded_tx(&rpc, &sk, TxKind::Transfer, outputs, fee, height)?;
             let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
@@ -253,7 +291,6 @@ fn main() -> Result<()> {
         } => {
             let sk = load_key(&key)?;
             let my_addr = sk.address();
-            let my_hex = hex::encode(my_addr);
             let info = rpc_call(&rpc, "getinfo", json!([]))?;
             let height = info["height"].as_u64().unwrap_or(0) + 1;
 
@@ -268,9 +305,7 @@ fn main() -> Result<()> {
             let model_hash = payload.model_hash();
             let input_hash = payload.input_hash();
 
-            let needed = amount + fee;
-            let (inputs, total_in) = select_utxos(&rpc, &my_hex, needed, height)?;
-            let mut outputs = vec![TxOutput {
+            let outputs = vec![TxOutput {
                 amount,
                 lock: OutputLock::JobEscrow {
                     model_hash,
@@ -281,19 +316,7 @@ fn main() -> Result<()> {
                     min_vram_mb,
                 },
             }];
-            if total_in > needed {
-                outputs.push(TxOutput {
-                    amount: total_in - needed,
-                    lock: OutputLock::PqcHash(my_addr),
-                });
-            }
-
-            let mut tx = Transaction {
-                kind: TxKind::JobEscrow,
-                inputs,
-                outputs,
-            };
-            tx.sign_all(&sk);
+            let tx = build_funded_tx(&rpc, &sk, TxKind::JobEscrow, outputs, fee, height)?;
             // Escrow first: nodes only relay a payload once an escrow pays for it.
             let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
             let _ = rpc_call(&rpc, "submitjobpayload", json!([payload]))?;
@@ -316,24 +339,33 @@ fn main() -> Result<()> {
             let txid_bytes: [u8; 32] = hex::decode(txid)?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("txid must be 32 bytes hex"))?;
-            ensure!(amount > fee, "amount must exceed fee");
-            let mut tx = Transaction {
-                kind: TxKind::JobRefund,
-                inputs: vec![TxInput {
-                    prev_out: OutPoint {
-                        txid: txid_bytes,
-                        vout,
-                    },
-                    sig_type: SigType::MlDsa44,
-                    pubkey: Vec::new(),
-                    signature: vec![],
-                }],
-                outputs: vec![TxOutput {
-                    amount: amount - fee,
-                    lock: OutputLock::PqcHash(my_addr),
-                }],
+            let build = |fee: u64| -> Result<Transaction> {
+                ensure!(amount > fee, "amount must exceed fee {fee}");
+                let mut tx = Transaction {
+                    kind: TxKind::JobRefund,
+                    inputs: vec![TxInput {
+                        prev_out: OutPoint {
+                            txid: txid_bytes,
+                            vout,
+                        },
+                        sig_type: SigType::MlDsa44,
+                        pubkey: Vec::new(),
+                        signature: vec![],
+                    }],
+                    outputs: vec![TxOutput {
+                        amount: amount - fee,
+                        lock: OutputLock::PqcHash(my_addr),
+                    }],
+                };
+                tx.sign_all(&sk);
+                Ok(tx)
             };
-            tx.sign_all(&sk);
+            let mut tx = build(fee)?;
+            let floor =
+                (tx.canonical_size() as u64).saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+            if fee < floor {
+                tx = build(floor)?;
+            }
             let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }

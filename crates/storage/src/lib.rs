@@ -459,31 +459,50 @@ impl ChainStore {
         key
     }
 
-    /// Spendable balance for an address (indexed, no full UTXO scan).
+    /// Balance for an address, summed from the amounts stored in the address
+    /// index, so a public call never deserializes every output it owns.
     pub fn balance_of(&self, addr: &Hash) -> Result<u64> {
-        Ok(self
-            .address_utxos(addr)?
-            .iter()
-            .map(|(_, o)| o.amount)
-            .sum())
+        let r = self.db.begin_read()?;
+        let table = r.open_table(UTXO_BY_ADDRESS_TABLE)?;
+        let (start, end) = Self::addr_range(addr);
+        let mut total = 0u64;
+        for entry in table.range::<&[u8]>(start.as_slice()..=end.as_slice())? {
+            let (k, v) = entry?;
+            if k.value().len() == 68 {
+                total = total.saturating_add(u64::from_le_bytes(*v.value()));
+            }
+        }
+        Ok(total)
+    }
+
+    /// Index key range covering every entry of `addr` (keys are `addr || txid || vout`).
+    fn addr_range(addr: &Hash) -> (Vec<u8>, Vec<u8>) {
+        let start = addr.to_vec();
+        let mut end = addr.to_vec();
+        end.extend_from_slice(&[0xff; 37]);
+        (start, end)
     }
 
     /// Unspent outputs owned by an address (indexed, no full UTXO scan).
     pub fn address_utxos(&self, addr: &Hash) -> Result<Vec<(OutPoint, TxOutput)>> {
+        self.address_utxos_limited(addr, usize::MAX)
+    }
+
+    /// At most `limit` unspent outputs owned by an address.
+    pub fn address_utxos_limited(
+        &self,
+        addr: &Hash,
+        limit: usize,
+    ) -> Result<Vec<(OutPoint, TxOutput)>> {
         let r = self.db.begin_read()?;
         let table = r.open_table(UTXO_BY_ADDRESS_TABLE)?;
-        let mut start = [0u8; 32];
-        start.copy_from_slice(addr);
-        let mut end = [0u8; 32];
-        end.copy_from_slice(addr);
-        for b in end.iter_mut().rev() {
-            if *b != 0xff {
-                *b += 1;
+        let utxos = r.open_table(UTXOS_TABLE)?;
+        let (start, end) = Self::addr_range(addr);
+        let mut out = Vec::new();
+        for entry in table.range::<&[u8]>(start.as_slice()..=end.as_slice())? {
+            if out.len() >= limit {
                 break;
             }
-        }
-        let mut out = Vec::new();
-        for entry in table.range::<&[u8]>(start.as_slice()..end.as_slice())? {
             let (k, _) = entry?;
             let key = k.value();
             if key.len() != 68 {
@@ -497,7 +516,6 @@ impl ChainStore {
                 txid,
                 vout: u32::from_le_bytes(vout),
             };
-            let utxos = r.open_table(UTXOS_TABLE)?;
             let k = serde_json::to_vec(&op)?;
             if let Some(v) = utxos.get(k.as_slice())? {
                 out.push((op, serde_json::from_slice(v.value())?));

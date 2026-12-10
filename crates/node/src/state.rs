@@ -98,7 +98,9 @@ impl MempoolMeta {
 pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
-    pub mempool: Mutex<Vec<Transaction>>,
+    /// Pooled transactions with their txids. Keeping the id avoids re-encoding
+    /// and re-hashing every pooled tx (up to 32 MiB) on each eviction or block.
+    pub mempool: Mutex<Vec<(Hash, Transaction)>>,
     mempool_meta: Mutex<HashMap<Hash, MempoolMeta>>,
     mempool_bytes: AtomicU64,
     mempool_revision: AtomicU64,
@@ -266,7 +268,7 @@ impl NodeState {
         let view_is_current = matches!(&*view_guard, Some((hash, _)) if *hash == tip_hash);
         if !view_is_current {
             let mut view = self.store.load_utxo_set()?;
-            for existing in pool.iter() {
+            for (_, existing) in pool.iter() {
                 let existing_block = matches!(existing.kind, TxKind::BlockChallenge { .. });
                 let existing_job = matches!(existing.kind, TxKind::Challenge { .. });
                 // A stale entry is dropped later by `revalidate_mempool`.
@@ -307,18 +309,14 @@ impl NodeState {
             let worst = pool
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, existing)| {
-                    meta.get(&existing.txid())
-                        .copied()
-                        .map(|m| (idx, m.fee_rate()))
-                })
+                .filter_map(|(idx, (id, _))| meta.get(id).map(|m| (idx, m.fee_rate())))
                 .min_by_key(|(_, rate)| *rate);
             let Some((idx, _)) = worst.filter(|(_, r)| new_meta.fee_rate() > *r) else {
                 undo_view_apply(view, &tx, txid, restored);
                 anyhow::bail!("mempool full: new fee rate is not better than the eviction floor");
             };
-            let removed = pool.remove(idx);
-            if let Some(old) = meta.remove(&removed.txid()) {
+            let (removed_id, _) = pool.remove(idx);
+            if let Some(old) = meta.remove(&removed_id) {
                 bytes = bytes.saturating_sub(old.size);
             }
             // The evicted tx (and any child of it) is still applied in the view;
@@ -326,7 +324,7 @@ impl NodeState {
             *view_guard = None;
         }
 
-        pool.push(tx.clone());
+        pool.push((txid, tx.clone()));
         meta.insert(txid, new_meta);
         bytes = bytes.saturating_add(size);
         self.mempool_bytes.store(bytes, Ordering::Relaxed);
@@ -343,8 +341,9 @@ impl NodeState {
 
     /// Drop mempool txs that were included in (or conflict with) a committed block.
     pub fn on_block_committed(&self, block: &Block) {
-        let included: Vec<Hash> = block.txs.iter().map(|tx| tx.txid()).collect();
-        let spent: Vec<OutPoint> = block
+        let included: std::collections::HashSet<Hash> =
+            block.txs.iter().map(|tx| tx.txid()).collect();
+        let spent: std::collections::HashSet<OutPoint> = block
             .txs
             .iter()
             .flat_map(|tx| tx.inputs.iter().map(|input| input.prev_out))
@@ -353,14 +352,14 @@ impl NodeState {
         let mut meta = self.mempool_meta.lock().unwrap();
         let before = pool.len();
         let mut removed_bytes = 0u64;
-        pool.retain(|tx| {
-            let keep = !included.contains(&tx.txid())
+        pool.retain(|(id, tx)| {
+            let keep = !included.contains(id)
                 && !tx
                     .inputs
                     .iter()
                     .any(|input| spent.contains(&input.prev_out));
             if !keep {
-                if let Some(old) = meta.remove(&tx.txid()) {
+                if let Some(old) = meta.remove(id) {
                     removed_bytes = removed_bytes.saturating_add(old.size);
                 }
             }
@@ -397,23 +396,22 @@ impl NodeState {
         let before = pool.len();
         let mut kept = Vec::with_capacity(pool.len());
         let mut bytes = 0u64;
-        for tx in pool.drain(..) {
+        for (txid, tx) in pool.drain(..) {
             let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
             let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
             if utxos
                 .apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
                 .is_ok()
             {
-                let txid = tx.txid();
                 let size = meta
                     .get(&txid)
                     .map(|m| m.size)
                     .unwrap_or_else(|| tx.canonical_size() as u64);
                 meta.entry(txid).or_insert(MempoolMeta { size, fee: 0 });
                 bytes = bytes.saturating_add(size);
-                kept.push(tx);
+                kept.push((txid, tx));
             } else {
-                meta.remove(&tx.txid());
+                meta.remove(&txid);
             }
         }
         let changed = kept.len() != before;
@@ -495,7 +493,12 @@ impl NodeState {
 
     #[allow(dead_code)]
     pub fn mempool_snapshot(&self) -> Vec<Transaction> {
-        self.mempool.lock().unwrap().clone()
+        self.mempool
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, tx)| tx.clone())
+            .collect()
     }
 
     /// Mempool snapshot ordered by fee rate (highest first) for block templates.
@@ -504,8 +507,8 @@ impl NodeState {
         let meta = self.mempool_meta.lock().unwrap();
         let mut txs: Vec<(u128, Transaction)> = pool
             .iter()
-            .map(|tx| {
-                let rate = meta.get(&tx.txid()).map(|m| m.fee_rate()).unwrap_or(0);
+            .map(|(id, tx)| {
+                let rate = meta.get(id).map(|m| m.fee_rate()).unwrap_or(0);
                 (rate, tx.clone())
             })
             .collect();
@@ -569,7 +572,7 @@ impl NodeState {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|tx| tx.outputs.iter().any(names))
+                .any(|(_, tx)| tx.outputs.iter().any(names))
     }
 
     /// Persist a job payload (blob store) and index it by `(model_hash, input_hash)`.

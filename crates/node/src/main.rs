@@ -67,7 +67,9 @@ enum Commands {
         peers: Vec<String>,
         #[arg(long, default_value_t = false)]
         mine: bool,
-        #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
+        /// Ignored: difficulty always targets `TARGET_BLOCK_TIME_SECS` (60 s),
+        /// which consensus fixes. Kept so existing command lines still parse.
+        #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS, hide = true)]
         block_time: u64,
         #[arg(long)]
         miner_key: Option<String>,
@@ -93,7 +95,9 @@ enum Commands {
         peers: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:9340")]
         listen: String,
-        #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
+        /// Ignored: difficulty always targets `TARGET_BLOCK_TIME_SECS` (60 s),
+        /// which consensus fixes. Kept so existing command lines still parse.
+        #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS, hide = true)]
         block_time: u64,
         #[arg(long)]
         pool_key: Option<String>,

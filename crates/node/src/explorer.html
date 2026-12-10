@@ -141,8 +141,10 @@ async function doSearch() {
   if (!q) return;
   if (/^\d+$/.test(q)) return showBlock(Number(q));
   if (/^[0-9a-fA-F]{64}$/.test(q)) {
-    try { return await showTx(q.toLowerCase()); }
-    catch { return showAddress(q.toLowerCase()); }
+    // A 64-char hex string is either a txid or an address: try the tx first.
+    const id = q.toLowerCase();
+    try { await RPC('gettransaction', [id]); return showTx(id); }
+    catch { return showAddress(id); }
   }
   el('view').innerHTML = '<p class="err">Enter a block height, a 64-char txid or address.</p>';
 }

@@ -550,6 +550,175 @@ pub struct PayoutLedger {
 pub struct PendingPayout {
     pub txid: String,
     pub paid_through: HashMap<String, u64>,
+    /// The signed payout, re-sent until it is mined. Never guessing that it was
+    /// dropped is what prevents paying the same shares twice.
+    #[serde(default)]
+    pub tx: Option<Transaction>,
+}
+
+/// Inputs per payout or consolidation transaction. Each ML-DSA-44 input carries
+/// a 1,312-byte public key and a 2,420-byte signature (about 3.8 KB), so 20
+/// inputs stay well under the relay size limit with room for worker outputs.
+pub const MAX_PAYOUT_INPUTS: usize = 20;
+
+/// Transactions one payout run sends.
+#[derive(Debug, Default)]
+pub struct PayoutPlan {
+    /// Pays workers from the largest spendable outputs; `None` when every share
+    /// would be dust.
+    pub payout: Option<Transaction>,
+    /// Workers that received an output in `payout`.
+    pub paid_workers: Vec<String>,
+    /// Folds the remaining small outputs into one pool output each, so later
+    /// payouts need few inputs.
+    pub consolidations: Vec<Transaction>,
+}
+
+fn unsigned_inputs(outpoints: &[(utxo::OutPoint, u64)]) -> Vec<TxInput> {
+    outpoints
+        .iter()
+        .map(|(op, _)| TxInput {
+            prev_out: *op,
+            sig_type: utxo::SigType::MlDsa44,
+            pubkey: Vec::new(),
+            signature: Vec::new(),
+        })
+        .collect()
+}
+
+/// Build and sign a transaction whose fee covers the relay floor for its real
+/// signed size. `build(fee)` returns the unsigned transaction plus extra data.
+fn sign_with_relay_fee<T>(
+    key: &SigningKey,
+    min_fee: u64,
+    build: impl Fn(u64) -> Result<(Transaction, T)>,
+) -> Result<(Transaction, T)> {
+    let mut fee = min_fee;
+    for _ in 0..4 {
+        let (mut tx, extra) = build(fee)?;
+        tx.sign_all(key);
+        let size = tx.canonical_size() as u64;
+        ensure!(
+            size <= crate::state::MAX_TX_BYTES as u64,
+            "transaction is {size} bytes, over the {}-byte relay limit (raise --min-payout to pay fewer workers)",
+            crate::state::MAX_TX_BYTES
+        );
+        let needed = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+        if fee >= needed {
+            return Ok((tx, extra));
+        }
+        fee = needed;
+    }
+    Err(anyhow!("could not settle the transaction fee"))
+}
+
+/// Plan one payout run. `spendable` are the pool's spendable outputs; the
+/// largest `MAX_PAYOUT_INPUTS` fund the payout, the rest are consolidated.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_payout(
+    pool_key: &SigningKey,
+    mut spendable: Vec<(utxo::OutPoint, u64)>,
+    unpaid: &HashMap<String, u64>,
+    unpaid_total: u64,
+    base_fee: u64,
+    min_payout: u64,
+    pool_fee_bps: u64,
+    fee_address: Option<Hash>,
+) -> Result<PayoutPlan> {
+    let pool_addr = pool_key.address();
+    spendable.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.txid.cmp(&b.0.txid)));
+    let rest = spendable.split_off(spendable.len().min(MAX_PAYOUT_INPUTS));
+    let funding = spendable;
+    let mut plan = PayoutPlan::default();
+
+    let balance = funding
+        .iter()
+        .try_fold(0u64, |acc, (_, a)| acc.checked_add(*a))
+        .ok_or_else(|| anyhow!("pool balance overflow"))?;
+    if unpaid_total > 0 && balance > base_fee {
+        let built = sign_with_relay_fee(pool_key, base_fee, |fee| {
+            ensure!(
+                balance > fee,
+                "pool balance {balance} does not cover fee {fee}"
+            );
+            let gross = balance - fee;
+            let pool_fee = gross.saturating_mul(pool_fee_bps) / 10_000;
+            let distributable = gross - pool_fee;
+            let payouts = split_payouts(unpaid, unpaid_total, distributable, min_payout);
+            ensure!(!payouts.is_empty(), "nothing to pay out");
+            let mut outputs = Vec::new();
+            let mut paid = 0u64;
+            let mut workers = Vec::new();
+            for (addr_hex, amount) in payouts {
+                let Some(addr) = hex::decode(&addr_hex)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                else {
+                    eprintln!("Pool payout: skipping invalid worker address {addr_hex}");
+                    continue;
+                };
+                outputs.push(TxOutput {
+                    amount,
+                    lock: OutputLock::PqcHash(addr),
+                });
+                paid = paid.saturating_add(amount);
+                workers.push(addr_hex);
+            }
+            if let (true, Some(addr)) = (pool_fee > 0, fee_address) {
+                outputs.push(TxOutput {
+                    amount: pool_fee,
+                    lock: OutputLock::PqcHash(addr),
+                });
+            }
+            let change = balance - paid - fee - pool_fee;
+            if change > 0 {
+                outputs.push(TxOutput {
+                    amount: change,
+                    lock: OutputLock::PqcHash(pool_addr),
+                });
+            }
+            Ok((
+                Transaction {
+                    kind: TxKind::Transfer,
+                    inputs: unsigned_inputs(&funding),
+                    outputs,
+                },
+                workers,
+            ))
+        });
+        match built {
+            Ok((tx, workers)) => {
+                plan.payout = Some(tx);
+                plan.paid_workers = workers;
+            }
+            Err(e) if e.to_string().contains("nothing to pay out") => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    for chunk in rest.chunks(MAX_PAYOUT_INPUTS) {
+        let sum = chunk
+            .iter()
+            .fold(0u64, |acc, (_, a)| acc.saturating_add(*a));
+        let built = sign_with_relay_fee(pool_key, base_fee, |fee| {
+            ensure!(sum > fee, "outputs too small to consolidate");
+            Ok((
+                Transaction {
+                    kind: TxKind::Transfer,
+                    inputs: unsigned_inputs(chunk),
+                    outputs: vec![TxOutput {
+                        amount: sum - fee,
+                        lock: OutputLock::PqcHash(pool_addr),
+                    }],
+                },
+                (),
+            ))
+        });
+        if let Ok((tx, ())) = built {
+            plan.consolidations.push(tx);
+        }
+    }
+    Ok(plan)
 }
 
 impl PayoutLedger {
@@ -652,125 +821,202 @@ pub fn run_pool_payout(
     };
     let shares: PoolSharesFile = serde_json::from_slice(&std::fs::read(shares_path)?)?;
     let mut ledger = PayoutLedger::load(shares_path)?;
-    if let Some(pending) = ledger.pending.take() {
+    if let Some(pending) = ledger.pending.clone() {
         let mined = rpc_call(rpc, "gettransaction", json!([pending.txid]))
             .map(|v| v.get("height").is_some_and(|h| !h.is_null()))
             .unwrap_or(false);
-        if mined {
-            ledger.paid_through = pending.paid_through;
-        } else {
-            let in_mempool = rpc_call(rpc, "getmempool", json!([]))
-                .ok()
-                .and_then(|v| serde_json::from_value::<Vec<Transaction>>(v).ok())
-                .is_some_and(|txs| txs.iter().any(|tx| hex::encode(tx.txid()) == pending.txid));
-            ensure!(
-                !in_mempool,
-                "previous payout {} is still in the mempool; run again once it is mined",
-                pending.txid
-            );
-            eprintln!(
-                "Pool payout: previous payout {} was dropped; its shares stay unpaid",
-                pending.txid
-            );
-        }
+        ensure_pending_mined(rpc, &pending, mined, shares_path)?;
+        ledger.paid_through = pending.paid_through;
+        ledger.pending = None;
         ledger.save(shares_path)?;
     }
     let (unpaid, unpaid_total) = unpaid_shares(&shares.shares, &ledger.paid_through);
-    ensure!(unpaid_total > 0, "no new shares since the last payout");
 
     let raw = rpc_call(rpc, "getutxos", json!([hex::encode(pool_addr)]))?;
     let entries: Vec<PoolUtxo> = serde_json::from_value(raw)?;
     let info = rpc_call(rpc, "getinfo", json!([]))?;
     let current_height = info["height"].as_u64().unwrap_or(0) + 1;
-    let mut inputs = Vec::new();
-    let mut balance = 0u64;
-    for e in entries {
-        let spendable = match e.output.lock {
+    let spendable: Vec<(utxo::OutPoint, u64)> = entries
+        .into_iter()
+        .filter(|e| match e.output.lock {
             OutputLock::PqcHash(_) => true,
             OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
             _ => false,
-        };
-        if spendable {
-            balance = balance.saturating_add(e.output.amount);
-            inputs.push(TxInput {
-                prev_out: e.outpoint,
-                sig_type: utxo::SigType::MlDsa44,
-                pubkey: Vec::new(),
-                signature: Vec::new(),
-            });
-        }
-    }
+        })
+        .map(|e| (e.outpoint, e.output.amount))
+        .collect();
+    let balance = spendable
+        .iter()
+        .fold(0u64, |acc, (_, a)| acc.saturating_add(*a));
     ensure!(
         balance > fee,
         "pool balance {balance} does not cover fee {fee}"
     );
 
-    let gross = balance - fee;
-    let pool_fee = gross.saturating_mul(pool_fee_bps) / 10_000;
-    let distributable = gross - pool_fee;
-    let payouts = split_payouts(&unpaid, unpaid_total, distributable, min_payout);
-    ensure!(!payouts.is_empty(), "nothing to pay out");
+    let plan = plan_payout(
+        pool_key,
+        spendable,
+        &unpaid,
+        unpaid_total,
+        fee,
+        min_payout,
+        pool_fee_bps,
+        fee_address,
+    )?;
 
-    let mut outputs = Vec::new();
-    let mut paid = 0u64;
-    let mut paid_workers: Vec<&String> = Vec::new();
-    for (addr_hex, amount) in &payouts {
-        let Ok(bytes) = hex::decode(addr_hex) else {
-            eprintln!("Pool payout: skipping invalid worker address {addr_hex}");
-            continue;
-        };
-        let Ok(addr) = <[u8; 32]>::try_from(bytes) else {
-            eprintln!("Pool payout: skipping non-32-byte worker address {addr_hex}");
-            continue;
-        };
-        outputs.push(TxOutput {
-            amount: *amount,
-            lock: OutputLock::PqcHash(addr),
+    if let Some(tx) = plan.payout {
+        let res = rpc_call(rpc, "sendrawtx", json!([tx]))?;
+        // Only workers who received an output become paid up; dust-only workers
+        // keep their shares for the next payout (their amount stayed as change).
+        // Applied to `paid_through` by the next run once this tx is mined.
+        let mut after = ledger.paid_through.clone();
+        for worker in &plan.paid_workers {
+            let through = *shares.shares.get(worker).unwrap_or(&0);
+            after.insert(worker.clone(), through);
+        }
+        ledger.pending = Some(PendingPayout {
+            txid: hex::encode(tx.txid()),
+            paid_through: after,
+            tx: Some(tx),
         });
-        paid = paid.saturating_add(*amount);
-        paid_workers.push(addr_hex);
+        ledger.save(shares_path)?;
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else if unpaid_total == 0 {
+        println!("Pool payout: no new shares since the last payout");
+    } else {
+        println!("Pool payout: every worker's share is below --min-payout; nothing paid");
     }
-    if let (true, Some(addr)) = (pool_fee > 0, fee_address) {
-        outputs.push(TxOutput {
-            amount: pool_fee,
-            lock: OutputLock::PqcHash(addr),
-        });
+    for tx in &plan.consolidations {
+        match rpc_call(rpc, "sendrawtx", json!([tx])) {
+            Ok(_) => println!(
+                "Pool payout: consolidated {} outputs into {}",
+                tx.inputs.len(),
+                hex::encode(tx.txid())
+            ),
+            Err(e) => eprintln!("Pool payout: consolidation not sent: {e}"),
+        }
     }
-    let change = balance - paid - fee - pool_fee;
-    if change > 0 {
-        outputs.push(TxOutput {
-            amount: change,
-            lock: OutputLock::PqcHash(pool_addr),
-        });
-    }
-
-    let mut tx = Transaction {
-        kind: TxKind::Transfer,
-        inputs,
-        outputs,
-    };
-    tx.sign_all(pool_key);
-    let res = rpc_call(rpc, "sendrawtx", json!([tx]))?;
-    // Only workers who received an output become paid up; dust-only workers
-    // keep their shares for the next payout (their amount stayed as change).
-    // Applied to `paid_through` by the next run once this tx is mined.
-    let mut after = ledger.paid_through.clone();
-    for worker in paid_workers {
-        let through = *shares.shares.get(worker).unwrap_or(&0);
-        after.insert(worker.clone(), through);
-    }
-    ledger.pending = Some(PendingPayout {
-        txid: hex::encode(tx.txid()),
-        paid_through: after,
-    });
-    ledger.save(shares_path)?;
-    println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
+}
+
+/// Stop unless the previous payout is mined. It is never assumed dropped: an
+/// unmined payout is re-sent unchanged (the node ignores a copy it already
+/// holds), so its shares cannot be paid twice by a second payout.
+fn ensure_pending_mined(
+    rpc: &str,
+    pending: &PendingPayout,
+    mined: bool,
+    shares_path: &Path,
+) -> Result<()> {
+    if mined {
+        return Ok(());
+    }
+    let Some(tx) = &pending.tx else {
+        anyhow::bail!(
+            "previous payout {} is not mined yet; run again once it is",
+            pending.txid
+        );
+    };
+    match rpc_call(rpc, "sendrawtx", json!([tx])) {
+        Ok(_) => anyhow::bail!(
+            "previous payout {} is not mined yet (re-sent to the node); run again once it is mined",
+            pending.txid
+        ),
+        Err(e) => anyhow::bail!(
+            "previous payout {} is not mined and could not be re-sent ({e}). Check whether the pool's outputs were spent on chain before editing {}",
+            pending.txid,
+            PayoutLedger::path(shares_path).display()
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sixty unlocked block rewards (one hour of blocks) used to make a payout
+    /// larger than the relay size limit with a fee below the relay floor. The
+    /// plan must stay within both and every transaction must validate.
+    #[test]
+    fn test_payout_plan_fits_relay_limits_and_validates() {
+        let pool_key = SigningKey::generate();
+        let pool_addr = pool_key.address();
+        let height = 1_000u64;
+        let mut utxos = utxo::UtxoSet::new();
+        let mut spendable = Vec::new();
+        for i in 0..60u32 {
+            let op = utxo::OutPoint {
+                txid: [i as u8 + 1; 32],
+                vout: 0,
+            };
+            let amount = 11_500 + u64::from(i) * 1_000;
+            utxos.entries.insert(
+                op,
+                TxOutput {
+                    amount,
+                    lock: OutputLock::BlockReward {
+                        miner_pubkey_hash: pool_addr,
+                        unlock_height: height - 1,
+                        block_height: height - 1 - CHALLENGE_WINDOW,
+                    },
+                },
+            );
+            spendable.push((op, amount));
+        }
+        let total_in: u64 = spendable.iter().map(|(_, a)| a).sum();
+        let unpaid: HashMap<String, u64> = [
+            (hex::encode([0x11u8; 32]), 30u64),
+            (hex::encode([0x22u8; 32]), 10u64),
+        ]
+        .into_iter()
+        .collect();
+        let fee_addr = [0x33u8; 32];
+
+        let plan = plan_payout(
+            &pool_key,
+            spendable,
+            &unpaid,
+            40,
+            10_000,
+            1_000,
+            100,
+            Some(fee_addr),
+        )
+        .unwrap();
+        let payout = plan.payout.as_ref().expect("payout planned");
+        assert_eq!(payout.inputs.len(), MAX_PAYOUT_INPUTS);
+        assert_eq!(
+            plan.consolidations.len(),
+            2,
+            "40 leftover outputs in two batches"
+        );
+        assert_eq!(plan.paid_workers.len(), 2);
+
+        let mut fees = 0u64;
+        for tx in std::iter::once(payout).chain(plan.consolidations.iter()) {
+            let size = tx.canonical_size() as u64;
+            assert!(
+                size <= crate::state::MAX_TX_BYTES as u64,
+                "tx is {size} bytes"
+            );
+            let fee = utxos
+                .apply_tx(tx, height, 0)
+                .expect("planned tx must validate");
+            assert!(
+                fee >= size * consensus::MIN_RELAY_FEE_PER_BYTE,
+                "fee {fee} below floor"
+            );
+            fees += fee;
+        }
+        // Nothing is created or lost: every input ends up as an output or a fee.
+        let total_out: u64 = utxos.entries.values().map(|o| o.amount).sum();
+        assert_eq!(total_out + fees, total_in);
+        // Workers are paid 3:1, and the fee goes to the fee address.
+        let paid = |addr: [u8; 32]| utxos.balance_of(&addr);
+        let (a, b) = (paid([0x11; 32]), paid([0x22; 32]));
+        assert!(a > 0 && b > 0 && a / b == 3, "split {a}:{b}");
+        assert!(paid(fee_addr) > 0);
+    }
 
     #[test]
     fn test_template_timestamp_is_strictly_above_mtp() {

@@ -401,7 +401,11 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
         "getmempool" => {
             // The pool can hold 32 MiB; return at most MAX_RPC_LIST_ITEMS txs.
             let pool = state.mempool.lock().unwrap();
-            let shown: Vec<&Transaction> = pool.iter().take(MAX_RPC_LIST_ITEMS).collect();
+            let shown: Vec<&Transaction> = pool
+                .iter()
+                .take(MAX_RPC_LIST_ITEMS)
+                .map(|(_, tx)| tx)
+                .collect();
             Ok(serde_json::to_value(shown)?)
         }
         "sendrawtx" => {
@@ -422,9 +426,10 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
             let addr: Hash = bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("address must be 32 bytes"))?;
+            // Capped: an address can own any number of outputs.
             let matching: Vec<Value> = state
                 .store
-                .address_utxos(&addr)?
+                .address_utxos_limited(&addr, MAX_RPC_LIST_ITEMS)?
                 .into_iter()
                 .map(|(op, out)| json!({ "outpoint": op, "output": out }))
                 .collect();

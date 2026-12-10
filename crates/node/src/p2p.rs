@@ -1,6 +1,6 @@
 use crate::state::{NodeState, P2pMessage, MAX_TX_BYTES};
 use anyhow::Result;
-use consensus::Block;
+use consensus::{Block, BlockHeader};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -21,14 +21,44 @@ pub const MIN_GETBLOCKS_INTERVAL: Duration = Duration::from_millis(500);
 /// Most blocks buffered from one peer while downloading a fork longer than one
 /// sync response. The fork is validated as a whole once complete.
 pub const MAX_PENDING_SYNC_BLOCKS: usize = 200_000;
+/// Most canonical bytes buffered from one peer for a pending fork.
+pub const MAX_PENDING_SYNC_BYTES: usize = 256 * 1024 * 1024;
 /// Locator hashes accepted from a peer (a real locator is ~log2(height) + 10).
 pub const MAX_LOCATOR_HASHES: usize = 128;
+/// Largest serialized `Blocks` reply. Half the line limit, so the receiver never
+/// drops it as oversized and the sender never builds a huge reply per request.
+pub const MAX_SYNC_REPLY_BYTES: usize = MAX_P2P_LINE / 2;
 
 /// A fork being downloaded from one peer in `MAX_SYNC_BLOCKS` chunks.
 #[derive(Default)]
 pub(crate) struct SyncBuffer {
     fork_height: u64,
     blocks: Vec<Block>,
+    bytes: usize,
+    /// The last `LWMA_WINDOW + 1` headers before the next expected block (local
+    /// headers below the fork point, then buffered ones), used to check each
+    /// buffered block's difficulty target and timestamp.
+    context: Vec<BlockHeader>,
+}
+
+/// Local canonical headers for heights `below - count .. below`.
+fn headers_below(state: &NodeState, below: u64, count: usize) -> Option<Vec<BlockHeader>> {
+    let start = below.saturating_sub(count as u64);
+    (start..below)
+        .map(|h| state.store.get_block(h).ok().flatten().map(|b| b.header))
+        .collect()
+}
+
+/// Header checks a fork block must pass before it is buffered: full work, the
+/// difficulty target the chain rule requires after `context`, and the
+/// median-time-past bound. Without them, blocks with a self-chosen easy target
+/// cost nothing to make and could fill memory.
+fn screen_fork_header(context: &[BlockHeader], header: &BlockHeader) -> bool {
+    let expected =
+        consensus::retarget_difficulty_target(context, consensus::TARGET_BLOCK_TIME_SECS);
+    header.difficulty_target == expected
+        && header.timestamp > consensus::median_time_past(context).unwrap_or(0)
+        && consensus::verify_pouw_full(header).is_ok()
 }
 
 fn locator_request(state: &NodeState) -> Option<String> {
@@ -36,49 +66,57 @@ fn locator_request(state: &NodeState) -> Option<String> {
     serde_json::to_string(&P2pMessage::GetBlocksLocator { locator }).ok()
 }
 
-/// Up to `MAX_SYNC_BLOCKS` canonical blocks starting at `from_height`.
+/// Canonical blocks from `from_height` for a sync reply: at most
+/// `MAX_SYNC_BLOCKS`, and at most `MAX_SYNC_REPLY_BYTES` serialized.
 fn blocks_from(state: &NodeState, from_height: u64) -> Vec<Block> {
+    blocks_from_capped(state, from_height, MAX_SYNC_REPLY_BYTES)
+}
+
+/// Like [`blocks_from`] with an explicit byte budget. The first block is always
+/// included so sync keeps moving even past an unusually large block.
+fn blocks_from_capped(state: &NodeState, from_height: u64, max_bytes: usize) -> Vec<Block> {
     let tip_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
     let mut blocks = Vec::new();
+    let mut bytes = 0usize;
     if from_height <= tip_h {
         let last = from_height
             .saturating_add(MAX_SYNC_BLOCKS.saturating_sub(1))
             .min(tip_h);
         for h in from_height..=last {
-            if let Ok(Some(b)) = state.store.get_block(h) {
-                blocks.push(b);
+            let Ok(Some(b)) = state.store.get_block(h) else {
+                break;
+            };
+            let size = serde_json::to_vec(&b)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX);
+            if !blocks.is_empty() && bytes.saturating_add(size) > max_bytes {
+                break;
             }
+            bytes = bytes.saturating_add(size);
+            blocks.push(b);
         }
     }
     blocks
 }
 
 /// Handle one `Blocks` response. Blocks that extend our tip are committed
-/// directly; a fork is buffered until the peer's last chunk arrives and then
-/// validated as one reorg from its fork point, so forks longer than one
-/// response can still win on total work. Returns the next height to request.
+/// directly; a fork is buffered until the peer sends an empty reply and is then
+/// validated as one reorg from its fork point, so forks longer than one response
+/// can still win on total work. Returns the next height to request.
 pub(crate) fn handle_blocks_chunk(
     state: &NodeState,
     buf: &mut SyncBuffer,
     blocks: Vec<Block>,
 ) -> Option<u64> {
-    handle_blocks_chunk_sized(state, buf, blocks, MAX_SYNC_BLOCKS)
-}
-
-fn handle_blocks_chunk_sized(
-    state: &NodeState,
-    buf: &mut SyncBuffer,
-    blocks: Vec<Block>,
-    chunk_size: u64,
-) -> Option<u64> {
     let Some(first) = blocks.first() else {
-        // An empty reply ends a fork whose length is a multiple of the chunk size.
+        // An empty reply means the peer has nothing more: apply the fork.
         if !buf.blocks.is_empty() {
             finish_fork(state, buf);
         }
         return None;
     };
-    let full_chunk = blocks.len() as u64 == chunk_size;
+    // Replies can be cut short by the byte cap, so a short reply does not mean
+    // the peer has nothing more: keep asking until it sends an empty reply.
     let next = blocks.last().map(|b| b.header.height.saturating_add(1));
 
     if buf.blocks.is_empty() {
@@ -91,7 +129,7 @@ fn handle_blocks_chunk_sized(
                 }
                 state.on_block_committed(blk);
             }
-            return if full_chunk { next } else { None };
+            return next;
         }
         // A fork must branch off a block we hold (or replace from genesis).
         if h > 0 {
@@ -105,7 +143,9 @@ fn handle_blocks_chunk_sized(
                 return None;
             }
         }
+        let context = headers_below(state, h, consensus::LWMA_WINDOW + 1)?;
         buf.fork_height = h;
+        buf.context = context;
     } else {
         let last = buf.blocks.last().expect("non-empty");
         if first.header.height != last.header.height + 1
@@ -117,24 +157,30 @@ fn handle_blocks_chunk_sized(
         }
     }
 
-    // Cheap screen before buffering: every block must carry valid work for its
-    // claimed target. Full validation happens in the reorg.
-    if buf.blocks.len() + blocks.len() > MAX_PENDING_SYNC_BLOCKS
-        || blocks
-            .iter()
-            .filter(|b| b.header.height > 0)
-            .any(|b| consensus::verify_pouw_certificate(&b.header).is_err())
-    {
+    // Screen before buffering: full work at the difficulty the chain rule
+    // requires, so a buffered fork costs its sender real mining work. Full
+    // transaction validation happens in the reorg.
+    if buf.blocks.len() + blocks.len() > MAX_PENDING_SYNC_BLOCKS {
         *buf = SyncBuffer::default();
         return None;
     }
-    buf.blocks.extend(blocks);
-    if full_chunk {
-        return next;
+    for blk in &blocks {
+        if blk.header.height > 0 && !screen_fork_header(&buf.context, &blk.header) {
+            *buf = SyncBuffer::default();
+            return None;
+        }
+        buf.bytes = buf.bytes.saturating_add(consensus::block_size_bytes(blk));
+        if buf.bytes > MAX_PENDING_SYNC_BYTES {
+            *buf = SyncBuffer::default();
+            return None;
+        }
+        buf.context.push(blk.header.clone());
+        if buf.context.len() > consensus::LWMA_WINDOW + 1 {
+            buf.context.remove(0);
+        }
     }
-
-    finish_fork(state, buf);
-    None
+    buf.blocks.extend(blocks);
+    next
 }
 
 /// Validate a fully downloaded fork as one reorg from its fork point.
@@ -412,27 +458,21 @@ mod tests {
             .unwrap();
         assert_eq!(shared, 0);
 
-        // Chunks of 2: [1,2] and [3,4] are full, so A asks for more; [5] ends it.
+        // B replies in pieces; A keeps asking until an empty reply ends the fork.
         let mut buf = SyncBuffer::default();
         let chunk = |from: u64, to: u64| -> Vec<Block> {
             (from..=to)
                 .map(|h| b.store.get_block(h).unwrap().unwrap())
                 .collect()
         };
-        assert_eq!(
-            handle_blocks_chunk_sized(&a, &mut buf, chunk(1, 2), 2),
-            Some(3)
-        );
-        assert_eq!(
-            handle_blocks_chunk_sized(&a, &mut buf, chunk(3, 4), 2),
-            Some(5)
-        );
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, chunk(1, 2)), Some(3));
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, chunk(3, 4)), Some(5));
         // Nothing is applied until the fork is complete.
         assert_eq!(a.store.tip().unwrap().unwrap().0, 3);
-        assert_eq!(
-            handle_blocks_chunk_sized(&a, &mut buf, chunk(5, 5), 2),
-            None
-        );
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, chunk(5, 5)), Some(6));
+        assert_eq!(a.store.tip().unwrap().unwrap().0, 3);
+        // B has nothing after 5: its empty reply completes the fork.
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, vec![]), None);
         assert_eq!(
             a.store.tip().unwrap().unwrap(),
             b.store.tip().unwrap().unwrap()
@@ -443,11 +483,81 @@ mod tests {
         mine(&c, &backend, [0xcc; 32]);
         let mut buf = SyncBuffer::default();
         let light = vec![c.store.get_block(1).unwrap().unwrap()];
-        assert_eq!(handle_blocks_chunk_sized(&a, &mut buf, light, 2), None);
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, light), Some(2));
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, vec![]), None);
         assert_eq!(a.store.tip().unwrap().unwrap().0, 5);
 
         for dir in [dir_a, dir_b, dir_c] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Blocks that claim an easier target than the chain's difficulty rule
+    /// allows cost almost nothing to make. They must not be buffered, or a peer
+    /// could fill memory with a 200k-block junk "fork".
+    #[test]
+    fn test_fork_blocks_with_a_self_chosen_easy_target_are_not_buffered() {
+        let backend = ComputeBackend::new_auto();
+        let (dir, a) = node("easy");
+        for _ in 0..3 {
+            mine(&a, &backend, [0xaa; 32]);
+        }
+        let genesis = a.store.get_block(0).unwrap().unwrap();
+        let easy = [0xffu8; 32];
+        let mut prev = genesis.header.block_hash();
+        let mut junk = Vec::new();
+        for height in 1..=2u64 {
+            let cb = Transaction {
+                kind: TxKind::Coinbase { height },
+                inputs: vec![],
+                outputs: vec![TxOutput {
+                    amount: block_reward(height),
+                    lock: OutputLock::PqcHash([0xee; 32]),
+                }],
+            };
+            let header = mine_header(
+                &backend,
+                MineParams {
+                    height,
+                    prev_hash: prev,
+                    merkle_root: compute_merkle_root(std::slice::from_ref(&cb)),
+                    timestamp: 1_700_000_000 + height * 60,
+                    difficulty_target: easy,
+                    mode: consensus::PouwMode::FallbackGemm,
+                    matrix_dim: consensus::POUW_MATRIX_DIM,
+                    accept_target: None,
+                    nonce_start: 0,
+                },
+            );
+            prev = header.block_hash();
+            junk.push(Block {
+                header,
+                txs: vec![cb],
+            });
+        }
+        let mut buf = SyncBuffer::default();
+        // Junk must end the download instead of asking for more.
+        assert_eq!(handle_blocks_chunk(&a, &mut buf, junk), None);
+        assert!(buf.blocks.is_empty(), "junk fork blocks were buffered");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sync reply must fit the receiver's line limit whatever the block size.
+    #[test]
+    fn test_sync_reply_is_capped_by_size() {
+        let backend = ComputeBackend::new_auto();
+        let (dir, a) = node("cap");
+        for _ in 0..4 {
+            mine(&a, &backend, [0xaa; 32]);
+        }
+        let one = serde_json::to_vec(&a.store.get_block(1).unwrap().unwrap())
+            .unwrap()
+            .len();
+        // Room for two blocks: the reply stops there instead of sending all four.
+        let blocks = blocks_from_capped(&a, 1, one * 2 + one / 2);
+        assert_eq!(blocks.len(), 2);
+        // A single block larger than the cap is still sent, so sync can progress.
+        assert_eq!(blocks_from_capped(&a, 1, 1).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

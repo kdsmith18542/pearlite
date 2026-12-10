@@ -160,9 +160,15 @@ to the server.
   differ from the pool address. Generate it with `wallet keygen` on a separate
   machine; the server only needs the address.
 * Each payout covers only shares earned since the previous mined payout. The
-  ledger in `chain.pool.shares.paid.json` records what was paid; do not delete it,
-  or old shares are paid again. A run waits while the previous payout is still in
-  the mempool, and a dropped payout leaves its shares unpaid for the next run.
+  ledger in `chain.pool.shares.paid.json` records what was paid and keeps the
+  signed payout until it is mined; do not delete it, or old shares are paid
+  again. While the previous payout is unmined, a run re-sends that same
+  transaction and stops, so the same shares are never paid twice.
+* Every input costs about 3.8 KB (ML-DSA-44 public key and signature), so a
+  payout spends at most 20 outputs, largest first. Remaining outputs are folded
+  into the pool address in batches of 20 by consolidation transactions, so
+  later payouts need few inputs. `--fee` is a minimum: each transaction's fee is
+  raised to cover 1 nacre per byte of its signed size.
 
 Run it hourly from cron, with a lock so runs cannot overlap:
 
