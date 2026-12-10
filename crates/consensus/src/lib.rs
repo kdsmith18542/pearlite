@@ -378,7 +378,7 @@ fn hash_i32s(values: &[i32]) -> Hash {
 }
 
 /// Returns `Ok(true)` when the header's claimed commitment does not match the
-/// GEMM output re-executed from its seed — i.e. the miner forged the commitment.
+/// GEMM output re-executed from its seed, meaning the miner forged the commitment.
 ///
 /// This is the proof predicate for the block-reward challenge game.
 pub fn commitment_is_forged(header: &BlockHeader) -> Result<bool> {

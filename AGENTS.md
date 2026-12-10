@@ -1,4 +1,4 @@
-# AGENTS.md — Pearlite (`PRLT`) Contributor & Agent Guide
+# AGENTS.md: Pearlite (`PRLT`) Contributor and Agent Guide
 
 ## Project Overview
 Pearlite (`PRLT`) is a Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Layer-1 blockchain designed for consumer GPUs and real AI compute demand, avoiding data-center hardware lock-in.
@@ -12,12 +12,12 @@ Pearlite (`PRLT`) is a Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Lay
   ```
 
 ## Workspace Crates
-- `crates/utxo` — UTXO types, ML-DSA-44 (FIPS 204) signatures with legacy Ed25519 sunset, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants.
-- `crates/consensus` — Block headers, deterministic `INT8 × INT8 → INT32` matrix generation, $O(N)$ spot-check verification, canonical binary hashing, integer LWMA/emission, and proved job execution.
-- `crates/pouw-miner` — Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel (`gemm_int8.wgsl`), CPU fallback, and mining/benchmarking helpers.
-- `crates/storage` — Persistent `redb` chain & UTXO storage (`ChainStore`).
-- `crates/node` — Full node (`run`), JSON-RPC server, P2P block/tx gossip, local `devnet`, and GPU `bench`.
-- `crates/wallet` — CLI wallet (`keygen`, address derivation).
+- `crates/utxo`: UTXO types, ML-DSA-44 (FIPS 204) signatures with legacy Ed25519 sunset, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants.
+- `crates/consensus`: Block headers, deterministic `INT8 × INT8 → INT32` matrix generation, $O(N)$ spot-check verification, canonical binary hashing, integer LWMA/emission, and proved job execution.
+- `crates/pouw-miner`: Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel (`gemm_int8.wgsl`), CPU fallback, and mining/benchmarking helpers.
+- `crates/storage`: Persistent `redb` chain and UTXO storage (`ChainStore`) and the BLAKE3 blob store.
+- `crates/node`: Full node (`run`), JSON-RPC server, P2P block/tx gossip, Stratum-PRLT pool, challenge watcher, local `devnet`, and GPU `bench`.
+- `crates/wallet`: CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`).
 
 ## Invariants & Coding Rules
 1. **Bit-Exact Determinism:** Any GPU kernel (`wgpu`/WGSL, CUDA, ROCm) must produce bit-identical `i32` output matching `pouw_miner::gemm_cpu` and `consensus::compute_spot_check_dot`.

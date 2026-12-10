@@ -1,29 +1,30 @@
-# Pearlite Testnet (prepared, not yet announced)
+# Pearlite Testnet
 
-Status: **testnet genesis prepared and locally verified; not a public incentivized
-testnet.** Do not send mainnet funds or reuse mainnet keys.
+Status: **prepared, not public.** The testnet genesis is defined in code and
+verified, but no public testnet has been announced. Do not reuse mainnet keys
+on testnet.
 
 ## 1. Identity
 
 | Item | Value |
 | :--- | :--- |
-| Network | `testnet` (`--network testnet`) |
-| Genesis timestamp | `1_780_000_000` (distinct from mainnet) |
-| Genesis value | 0 nacre to burn address `0x7e…7e` |
+| Network flag | `--network testnet` |
+| Genesis timestamp | `1_780_000_000` (differs from mainnet) |
+| Genesis output | 0 nacre to the burn address `0x7e…7e` |
 | Genesis hash | `1290318540c4bfc1fdbaffde6e06d02c5a221712780f3c0b7f002f6d86771c05` |
-| Block time / difficulty | 60 s / LWMA 60, same as mainnet |
-| Signatures | ML-DSA-44, Ed25519 sunset |
+| Block time / difficulty | 60 s, LWMA over 60 blocks (same as mainnet) |
+| Signatures | ML-DSA-44 |
 | Challenge window | 720 blocks |
 
-Testnet and mainnet genesis hashes differ, so blocks cannot be replayed across
-chains. Use fresh testnet keys anyway.
+Testnet and mainnet have different genesis hashes, so blocks cannot be replayed
+between them. The code path is covered by
+`test_testnet_genesis_differs_from_mainnet`.
 
-## 2. VPS layout (side-by-side with the main pool)
+## 2. Running a testnet node next to a mainnet node
 
-Do **not** reuse the main data directory or ports.
+Use a separate data directory and separate ports:
 
 ```bash
-sudo install -d -o ubuntu /var/lib/pearlite-testnet
 ./target/release/node pool \
   --network testnet \
   --data-dir /var/lib/pearlite-testnet/chain.redb \
@@ -33,10 +34,10 @@ sudo install -d -o ubuntu /var/lib/pearlite-testnet
   --listen 0.0.0.0:19340
 ```
 
-Firewall only if you intend to invite miners: `19333/tcp`, `19340/tcp`.
-Keep `19332` loopback-only.
+Open `19333/tcp` and `19340/tcp` only if you are inviting miners. Keep `19332`
+on loopback.
 
-## 3. Join from a GPU box
+## 3. Mining on testnet
 
 ```bash
 cargo run -j 8 --release -p wallet -- keygen --out testnet-worker.key
@@ -45,35 +46,13 @@ cargo run -j 8 --release -p node -- pool-mine \
   --worker-key-file testnet-worker.key
 ```
 
-The worker gets shares and blocks through the normal Stratum-PRLT protocol.
-Payouts use the 720-block matured `BlockReward` outputs; there is no faucet.
+There is no faucet. Coins come from mining, and pool payouts start once block
+rewards unlock after 720 blocks.
 
-## 4. Verification before announcing
+## 4. Checklist before announcing
 
-- [ ] `getblock 0` hashes differ from mainnet.
 - [ ] Two independent nodes compute the same genesis hash.
-- [ ] Mine at least 20 blocks; `node verify` passes 20/20.
-- [ ] Pool restart preserves shares; payout drill with matured rewards.
-- [ ] Publish the testnet genesis hash, seed endpoint, and reset policy.
-- [ ] Label it **unaudited, non-incentivized** until the Phase 4 audit lands.
-
-## 5. What is already verified
-
-The testnet genesis code path is covered by
-`test_testnet_genesis_differs_from_mainnet`.
-
-On the reference VPS, a side-by-side testnet instance was started on
-`19333/19332/19334/19340` with `/var/lib/pearlite-testnet`, mined by the GTX 1080
-through an SSH tunnel, and checked:
-
-| Check | Result |
-| :--- | :--- |
-| Genesis hash | `1290318540c4bfc1fdbaffde6e06d02c5a221712780f3c0b7f002f6d86771c05` (differs from mainnet `bb758951…`) |
-| Genesis lock | burn address `0x7e…7e` |
-| Worker | 63 fully verified shares |
-| Chain | height 18 |
-| `node verify` | **18/18 block certificates matched** |
-| Public exposure | none; testnet listeners stayed on loopback/tunnel and the process is stopped |
-
-The testnet data directory remains at `/var/lib/pearlite-testnet` for the next
-drill; no public announcement has been made.
+- [ ] At least 20 blocks mined, and `node verify` matches every block.
+- [ ] Pool restart keeps shares; a payout from unlocked rewards is mined.
+- [ ] Testnet genesis hash, seed endpoint and reset policy published.
+- [ ] Testnet labelled **unaudited and non-incentivized** until the audit lands.

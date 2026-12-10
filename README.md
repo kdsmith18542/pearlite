@@ -2,32 +2,45 @@
 
 A **Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Layer-1 blockchain** built from scratch for consumer GPUs and real AI compute demand.
 
-## Why This Exists
+## Why Pearlite
 
-Existing PoUW networks like Pearl (PRL) demonstrated that GPU matrix multiplication can secure a blockchain. Pearlite takes the *idea* — a matrix-multiplication lottery with noise — and deliberately diverges where it matters for consumer hardware:
+Pearl's network showed that GPU matrix multiplication can secure a blockchain
+([references](docs/REFERENCES.md)). Pearlite starts from the same research idea
+and makes different choices for consumer hardware:
 
-1. **No hardware lock-in:** consensus requires only `INT8 × INT8 → INT32`. Pearl's draft FP8 path (PIP-3) would restrict mining to Hopper/Blackwell-class cards; Pearlite keeps Pascal/RTX/AMD/Intel-class hardware eligible. FP8-only rules are not ported (AGENTS.md #2).
-2. **Real buyer demand, not just "AI-shaped PoW":** native `JobEscrow` / `JobClaim` covenants let buyers pay for deterministic compute. Until buyer tiles *are* the lottery (P2), the honest label is **"GPU PoW + verifiable INT8 compute marketplace"**.
-3. **Lightweight verification:** O(N) spot checks for fast paths, full re-execution at the fixed 64×64 consensus dimension, and bonded challenge games for light nodes. Pearlite does not repeat unverified claims about a competitor's "ZK tax" or noise exploit; those were removed from the positioning.
+1. **No hardware lock-in.** Consensus requires only `INT8 × INT8 → INT32`
+   integer arithmetic, so Pascal-era cards such as the GTX 1080 stay eligible
+   alongside newer NVIDIA, AMD, Intel and Apple GPUs. Pearl's draft FP8 proposal
+   (PIP-3) would favour recent data-center-class cards; Pearlite will not adopt
+   FP8-only rules.
+2. **Paid compute on chain.** Native `JobEscrow` and `JobClaim` covenants let
+   buyers pay miners for deterministic INT8 compute. Until buyer work also
+   drives block production, Pearlite describes itself as **GPU proof of work
+   plus a verifiable INT8 compute marketplace**.
+3. **Simple verification.** Every node re-executes each block's 64×64 GEMM and
+   every job claim. Bonded challenge games add a second line of defense.
 
-The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cross-vendor GPU compute (`wgpu` / Vulkan / Metal / DX12), ML-DSA-44 post-quantum signatures, native UTXO covenants, canonical binary hashing, and integer-only consensus.
+The stack is a single Rust workspace: deterministic cross-vendor GPU compute
+(`wgpu` with Vulkan, Metal or DX12), ML-DSA-44 post-quantum signatures, native
+UTXO covenants, canonical binary hashing and integer-only consensus.
 
 ---
 
-## Architecture & Docs
+## Documentation
 
-* [ARCHITECTURE.md](ARCHITECTURE.md) — High-level system design & crate overview
-* [docs/ROADMAP.md](docs/ROADMAP.md) — Phased development roadmap (Devnet → Testnet → Mainnet)
-* [docs/POUW_PROTOCOL.md](docs/POUW_PROTOCOL.md) — Detailed PoUW math, anti-cheat guarantees, and job escrow lifecycle
-* [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md) — Cross-vendor GPU support matrix, measured vs expected, PRLT H/s unit
-* [docs/INFERENCE_SPEC.md](docs/INFERENCE_SPEC.md) — Integer-only paid-job arithmetic and the non-GEMM gate
-* [docs/FORGE_TICKET.md](docs/FORGE_TICKET.md) — P2 forge-transcript-ticket research design (not consensus yet)
-* [docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md) — Phase 4 audit/testnet entry criteria
-* [docs/GENESIS.md](docs/GENESIS.md) — Candidate genesis parameters and freeze checklist
-* [docs/RELEASE.md](docs/RELEASE.md) — Reproducible release build, checksums, testnet/mainnet gates
-* [docs/TESTNET.md](docs/TESTNET.md) — Prepared testnet genesis, side-by-side VPS layout, join instructions
-* [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) — Hosting the website, explorer and pool on a single VPS (includes the live reference deployment)
-* [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md) — Consensus/tokenomics review with per-item status
+* [ARCHITECTURE.md](ARCHITECTURE.md): system design and crate overview
+* [docs/POUW_PROTOCOL.md](docs/POUW_PROTOCOL.md): work function, verification and the paid-job lifecycle
+* [docs/ROADMAP.md](docs/ROADMAP.md): development phases from devnet to mainnet
+* [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md): GPU support, measured results and the PRLT H/s unit
+* [docs/INFERENCE_SPEC.md](docs/INFERENCE_SPEC.md): integer-only arithmetic for paid jobs
+* [docs/FORGE_TICKET.md](docs/FORGE_TICKET.md): research design for an INT8 useful-work lottery (not in consensus)
+* [docs/GENESIS.md](docs/GENESIS.md): candidate genesis parameters
+* [docs/TESTNET.md](docs/TESTNET.md): testnet identity and how to join
+* [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): running a pool and explorer node
+* [docs/DRILLS.md](docs/DRILLS.md): operational drills before launch
+* [docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md): audit scope and launch entry criteria
+* [docs/RELEASE.md](docs/RELEASE.md): reproducible release builds
+* [docs/REFERENCES.md](docs/REFERENCES.md): research and background sources
 
 ---
 
@@ -44,17 +57,23 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 
 ---
 
-## Quickstart
-
-> Requires Rust toolchain (`cargo`) and a Vulkan/Metal/DX12-capable GPU (falls back to CPU automatically if none is detected). Consensus is integer-only, so Pascal cards such as the GTX 1080 remain eligible.
-
 ## Status
 
-Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 56 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
+Pearlite is pre-launch and unaudited. Consensus hardening is complete: chain
+weight is PoW-only, ML-DSA-44 signatures are live, job claims and challenges are
+proved by re-execution, consensus is integer-only, headers and transactions use
+canonical binary hashing, timestamps are bounded, and fee and DoS limits are
+enforced. The remaining gates (independent audit, multi-vendor testnet, mainnet
+genesis) are listed in [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Quickstart
+
+Requires a Rust toolchain. A Vulkan, Metal or DX12 GPU is used when available;
+otherwise the miner falls back to the CPU.
 
 ```bash
-# Run workspace unit tests (use -j 8 to limit CPU heat)
-cargo test -j 8 --workspace
+# Run the test suite
+cargo test -j 8 --locked --workspace
 
 # Benchmark cross-vendor INT8 GEMM on your GPU (and verify bit-exact CPU match)
 cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
@@ -62,9 +81,9 @@ cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
 # Fully re-execute every block's PoUW GEMM and check its output commitment
 cargo run -j 8 --release -p node -- verify --data-dir ./data/chain.redb
 
-# Serve the block explorer + JSON-RPC at http://127.0.0.1:9332/
+# Serve the block explorer and JSON-RPC at http://127.0.0.1:9332/
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb
-# Public/read-only explorer listener (safe behind nginx)
+# Add a read-only listener for a public explorer behind a reverse proxy
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --public-rpc 127.0.0.1:9334
 
 # Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
@@ -73,7 +92,7 @@ cargo run -j 8 --release -p node -- devnet --blocks 4
 # Run a persistent full node with P2P, JSON-RPC, LWMA retargeting, and GPU mining
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine
 
-# Optional CUDA backend (requires the CUDA toolkit; ~2x faster than the portable WGSL kernel)
+# Optional CUDA backend (requires the CUDA toolkit; about 2x faster than the WGSL kernel)
 cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100
 
 # Stratum-PRLT pool: run a pool node, then a worker miner against it

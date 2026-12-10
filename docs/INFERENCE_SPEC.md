@@ -37,13 +37,13 @@ The current job runner uses the deterministic requantisation step
 next_input[i] = (acc[i] >> 8) as i8
 ```
 
-This is a special case of §1 with `M = 1`, `S = 8`, and wrapping truncation.
+This is a special case of section 1 with `M = 1`, `S = 8`, and wrapping truncation.
 Every GPU backend must reproduce it bit-for-bit (`gemm_cpu` is the reference).
 
 Allowed nonlinearities for a future paid-job version:
 
-1. **ReLU:** `max(0, y)` — exact, no table.
-2. **Clamped identity:** `clamp(y, -128, 127)` — exact.
+1. **ReLU:** `max(0, y)`, exact, no table.
+2. **Clamped identity:** `clamp(y, -128, 127)`, exact.
 3. **Integer GELU lookup:** a 256-entry `i8` table committed by BLAKE3 in the
    job payload; index by `y + 128`. The table itself is consensus data, so every
    node uses the same values.

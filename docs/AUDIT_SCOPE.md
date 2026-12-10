@@ -1,19 +1,20 @@
 # Phase 4 Audit & Testnet Scope
 
-Status: **external process — not complete**. This document records the entry
+Status: **external process, not complete**. This document records the entry
 criteria and the work that cannot be closed from the repository alone.
 
 ## 1. Entry criteria (must all hold)
 
-- [x] P0.1 `PaidJob` weight removed and label bound into `work_seed`.
-- [x] P0.2 job claims re-executed; challenges proved; miner/challenger bonds.
-- [x] P0.3 integer emission and integer LWMA (no `f32`/`f64` in consensus).
-- [x] P0.4 canonical binary encoding, 256-bit targets, MTP/+2h timestamps,
-      720-block challenge window.
-- [x] P0.5 ML-DSA-44 signatures (`PqcHash`, `sig_type`, Ed25519 sunset).
-- [x] P1 pool shares fully verified; cross-connection replay protection;
-      mempool byte/count caps, per-peer rate limit, 2 MB block cap, 10k tx cap,
-      100-job cap (incl. `BlockChallenge`), 1 nacre/byte relay floor.
+- [x] Chain weight is PoW-only; the `PaidJob` label is bound into `work_seed`.
+- [x] Job claims are re-executed; challenges need a proved mismatch; miner and
+      challenger bonds.
+- [x] Integer emission and integer LWMA (no `f32`/`f64` in consensus).
+- [x] Canonical binary encoding, 256-bit targets, median-time-past and +2 h
+      timestamp rules, 720-block challenge window.
+- [x] ML-DSA-44 signatures (`PqcHash`, `sig_type`, Ed25519 sunset).
+- [x] Pool shares fully verified with replay protection; mempool byte and count
+      caps, per-peer rate limit, 2 MB block cap, 10k tx cap, 100 job txs per
+      block (including `BlockChallenge`), 1 nacre/byte relay floor.
 - [x] `Cargo.lock` tracked; CI builds/tests with `--locked`.
 - [ ] Independent cryptographic & consensus audit completed.
 - [ ] Public incentivized multi-vendor testnet completed.
@@ -21,8 +22,8 @@ criteria and the work that cannot be closed from the repository alone.
 
 ## 2. Audit scope to agree
 
-1. UTXO covenant transitions: `JobEscrow` → `JobClaim` → `Challenge` /
-   `JobRefund`; `BlockReward` → `BlockChallenge`.
+1. UTXO covenant transitions: `JobEscrow` to `JobClaim`, `Challenge` or
+   `JobRefund`; `BlockReward` to `BlockChallenge`.
 2. ML-DSA-44 verification path, signature malleability, and the Ed25519 sunset
    boundary. The current `ml-dsa 0.1.3` crate is pure Rust but upstream warns it
    has **never been independently audited**; include a dependency review and
@@ -38,8 +39,11 @@ criteria and the work that cannot be closed from the repository alone.
 5. LWMA 60 + timestamp rules under a >50% adversary; emission issuance bounds.
 6. Mempool/P2P DoS: byte caps, fee-rate eviction, per-peer throttle, oversized
    message rejection.
-7. Pool share verification and payout accounting (no replay, no forgery).
-8. GPU kernel bit-exactness across Pascal/Ampere/Ada/RDNA/Metal, including
+7. Pool share verification and payout accounting (no replay, no forgery, no
+   double payment).
+8. Block sync and reorg from a fork point, including forks longer than one sync
+   response.
+9. GPU kernel bit-exactness across Pascal/Ampere/Ada/RDNA/Metal, including
    driver-version drift.
 
 ## 3. Testnet matrix (external hardware)
@@ -69,4 +73,4 @@ game with a forged block, ML-DSA key rotation, and a 24-hour mempool flood.
 
 The audit, testnet, and mainnet need independent reviewers, external GPU
 hardware, and operators. The repository can only freeze scope, provide the
-regression tests, and publish the runbooks.
+regression tests, and publish the operator documentation.

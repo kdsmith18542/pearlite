@@ -1,10 +1,10 @@
-# Pearlite (`PRLT`) — PoUW Protocol Specification
+# Pearlite (`PRLT`) PoUW Protocol Specification
 
 ## 1. Design Principles
 
 1. **Bit-Exact Cross-Vendor Determinism:** Floating-point arithmetic (`FP8`/`FP16`/`FP32`) varies slightly across GPU vendors, architectures, and compiler flags (FMA fusion, rounding modes). Consensus-critical PoUW **must not** rely on hardware-specific FP rounding. All PoUW matrix verification uses **wrapping `INT8 × INT8 → INT32` integer arithmetic**, which is bit-exact across NVIDIA, AMD, Intel, Apple Silicon, and CPU reference implementations.
-2. **No Tunable Game-Theory Knobs:** Unlike Pearl's `noise_rank` parameter—which allowed miners to game jackpot probabilities—work difficulty scales strictly with matrix dimension $N$ ($2N^3$ MACs) and `work_hash <= difficulty_target`.
-3. **Low Verification Cost:** Full nodes must never re-run the full $O(N^3)$ matrix multiplication to validate a block.
+2. **No Tunable Work Parameters:** The work per attempt is fixed by the consensus matrix dimension $N$ ($N^3$ MACs), and a block is valid when `work_hash <= difficulty_target`. Miners cannot choose a parameter that changes their odds.
+3. **Cheap Full Verification:** At the consensus dimension $N = 64$, re-running the whole GEMM costs about 262k MACs, so every node verifies every block in full. Spot checks are kept as a fast pre-filter.
 
 ---
 
@@ -13,22 +13,23 @@
 When no paid `JobEscrow` tasks are available, miners compute a deterministic $N \times N$ integer GEMM:
 
 1. **Seed Derivation:**
-   $$\text{seed} = \text{BLAKE3}(\text{height} \parallel \text{prev\_hash} \parallel \text{merkle\_root} \parallel \text{timestamp} \parallel \text{difficulty\_target} \parallel \text{nonce})$$
+   $$\text{seed} = \text{BLAKE3}(\texttt{"PRLT-WORK-SEED-V1"} \parallel \text{height} \parallel \text{prev\_hash} \parallel \text{merkle\_root} \parallel \text{timestamp} \parallel \text{difficulty\_target} \parallel \text{nonce} \parallel \text{mode} \parallel \text{matrix\_dim})$$
+   Fields use the canonical binary encoding, so the work mode and dimension cannot be changed after mining.
 2. **Matrix Generation:**
    `A` and `B` ($N \times N$ `i8` matrices) are expanded deterministically from `seed` via `BLAKE3` XOF (`"POUW_INT8_GEMM_V1" || seed`).
 3. **GPU Execution:**
    The miner computes $C = A \times B$ in `i32` (wrapping arithmetic) and hashes the row-major output buffer:
-   $$\text{output\_commitment} = \text{BLAKE3}(C)$$
+   $$\text{output\_commitment} = \text{BLAKE3}(\texttt{"PRLT-I32-OUTPUT-V1"} \parallel C)$$
 4. **Work Check:**
    $$\text{work\_hash} = \text{BLAKE3}(\text{seed} \parallel \text{output\_commitment})$$
    The block is valid if $\text{work\_hash} \le \text{difficulty\_target}$.
 5. **Fiat-Shamir Spot-Checks ($O(N)$ Verification):**
    To make guessing a random `output_commitment` costly, `SPOT_CHECK_COUNT` (8) `(row, col)` indices are derived deterministically from `BLAKE3("POUW_SPOT_CHECK_V1" || seed || output_commitment)`.
-   The miner includes `C[row, col]` for each index. Any full node verifies each entry in $O(N)$ time by computing only that single row-column dot product.
+   The miner includes `C[row, col]` for each index, and a certificate must contain exactly 8 entries. Any node can check an entry in $O(N)$ time by computing that single row-column dot product.
 
 ### 2.1 Soundness Model
 
-Because `output_commitment` is derived from the full GEMM output, the $O(N)$ spot-check path alone is **not** a proof of full computation: a dishonest miner could pick an arbitrary commitment, derive the 8 indices from it, and compute only those 8 dot products ($8N$ MACs instead of $2N^3$). The test `test_forged_commitment_passes_light_check_but_fails_full_check` demonstrates exactly that.
+Because `output_commitment` is derived from the full GEMM output, the $O(N)$ spot-check path alone is **not** a proof of full computation: a dishonest miner could pick an arbitrary commitment, derive the 8 indices from it, and compute only those 8 dot products ($8N$ MACs instead of $N^3$). The test `test_forged_commitment_passes_light_check_but_fails_full_check` demonstrates exactly that.
 
 Consensus therefore **does not rely on spot checks alone**:
 
@@ -46,9 +47,14 @@ Evidence: `test_fallback_block_challenge_slashes_forgery` (the test-only light-v
 
 ## 3. Paid AI Compute Lifecycle (`JobEscrow` → `JobClaim` → `Challenge`)
 
-To solve the **"unbought demand"** problem on a UTXO ledger without full smart contracts:
+Paid compute works on the UTXO ledger without general smart contracts:
 
 1. **Submission (`JobEscrow`):** A buyer locks `amount` tokens in an output specifying `model_hash`, `input_hash`, `work_units`, `expiry_height`, and `buyer_pubkey_hash`.
-2. **Execution & Claim (`JobClaim`):** A miner executes the inference and includes a `JobClaim` with `output_hash`, one BLAKE3 `layer_roots` commitment per layer, and the bounded payload itself (`MAX_JOB_DIM = 64`, `MAX_JOB_LAYERS = 16`). The chain re-executes the payload and checks every root; the escrowed amount (minus the 5% burn) moves into a `ChallengeLocked` miner bond for exactly `CHALLENGE_WINDOW`.
+2. **Execution & Claim (`JobClaim`):** The node that will mine the block executes the inference and includes a `JobClaim` with `output_hash`, one BLAKE3 `layer_roots` commitment per layer, and the bounded payload itself (`MAX_JOB_DIM = 64`, `MAX_JOB_LAYERS = 16`). The chain re-executes the payload and checks every root; the escrowed amount (minus the 5% burn) moves into a `ChallengeLocked` miner bond for exactly `CHALLENGE_WINDOW`.
 3. **Proved Verification (`Challenge`):** During `CHALLENGE_WINDOW`, a verifier names a layer and adds a `MIN_CHALLENGE_BOND`. Consensus re-executes the payload; the challenge is accepted only if that layer's committed root does not match. A random/differing hash is not proof, an invalid challenge is rejected, and a proved challenge pays the claim plus the bond to the challenger.
 4. **Expiry Refund (`JobRefund`):** If no miner claims the job before `expiry_height`, the buyer reclaims their locked tokens.
+
+### 3.1 Relay rules
+
+* The buyer broadcasts the `JobEscrow` first, then the job payload. Nodes accept a relayed payload only while an open escrow (confirmed or in the mempool) pays for it, and drop payloads whose escrow is gone when the registry is full.
+* A `JobClaim` reveals the job result. Nodes never relay claims and refuse claims from peers, so another miner cannot copy a result and re-sign it. The claim becomes public only inside the block that includes it.

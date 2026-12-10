@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate a new Ed25519 keypair and address.
+    /// Generate a new ML-DSA-44 keypair and address.
     Keygen {
         #[arg(long)]
         out: Option<PathBuf>,

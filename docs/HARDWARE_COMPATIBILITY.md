@@ -9,7 +9,7 @@ Pearlite consensus only requires `INT8 × INT8 → INT32`. That keeps Pascal-cla
 consumer cards eligible; no FP8, tensor-core, or vendor-specific instruction is
 allowed in consensus (AGENTS.md #2).
 
-Measured on a Pascal GTX 1080 (existing benchmark run, bit-exact CPU match):
+Measured on a Pascal GTX 1080 (bit-exact match with the CPU reference):
 
 | Backend | Shape | Result |
 | :--- | :--- | :--- |
@@ -52,14 +52,13 @@ instruction directly.
 | :--- | :--- | :--- |
 | NVIDIA Vulkan (wgpu) | measured | GTX 1080 table above |
 | NVIDIA CUDA `dp4a` | measured | GTX 1080 table above |
-| AMD ROCm/HIP | **deferred** | no AMD GPU on the build host; maintainer accepted deferral 2026-12-10 |
-| AMD Vulkan (wgpu) | expected | same WGSL kernel, not benchmarked here |
-| Intel Arc (Vulkan) | **deferred** | no Intel GPU on the build host; maintainer accepted deferral 2026-12-10 |
-| Apple Metal (wgpu) | expected | same WGSL kernel, not benchmarked here |
+| AMD ROCm/HIP | **deferred** | needs AMD hardware to build and verify |
+| AMD Vulkan (wgpu) | expected | same WGSL kernel, not benchmarked yet |
+| Intel Arc (Vulkan) | expected | same WGSL kernel, not benchmarked yet |
+| Apple Metal (wgpu) | expected | same WGSL kernel, not benchmarked yet |
 | CPU fallback | measured | bit-exact reference on every test run |
 
-The hardware table in `README.md` must keep the word **Expected** for rows that
-have not been reproduced. A benchmark claim without a card, driver, shape, and
+Rows that have not been reproduced on real hardware stay **expected**. A benchmark claim without a card, driver, shape, and
 bit-exact result is not evidence.
 
 ## 5. Tensor-path evaluation

@@ -1,62 +1,58 @@
-# Operational Drills (current chain)
+# Operational Drills
 
-Status: **drilled on the 19-block hosted chain (2026-12-10)**. Repeat every
-drill against the frozen genesis candidate before the public testnet.
+Run these drills against the frozen genesis and the release binary before the
+public testnet, and repeat them after any release that touches storage, sync or
+the pool. Paths assume the layout in [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## 1. Full-chain verification
 
 ```bash
-sudo systemctl stop pearlite-pool
-/opt/pearlite/target/release/node verify --data-dir /var/lib/pearlite/chain.redb
-sudo systemctl start pearlite-pool
+cp -a /var/lib/pearlite /tmp/pearlite-verify
+./target/release/node verify --data-dir /tmp/pearlite-verify/chain.redb
+rm -rf /tmp/pearlite-verify
 ```
 
-Observed: `OK: 19 block certificates fully re-executed and matched their
-commitments.` The verifier is CPU-only on the VPS and exits non-zero on the
-first mismatch.
+Expected: `OK: N block certificates fully re-executed and matched their
+commitments.` The verifier re-runs every block's GEMM on the CPU and exits
+non-zero on the first mismatch. Running it on a copy avoids stopping the node.
 
-## 2. Restart / persistence
+## 2. Restart and persistence
 
 ```bash
 sudo systemctl restart pearlite-pool
-sleep 2
 curl -s -X POST 127.0.0.1:9334 \
   -d '{"jsonrpc":"2.0","id":1,"method":"getchainstats","params":[]}'
 ```
 
-Observed: service active, `height` and `tip_hash` unchanged across restarts,
-UTXO/supply counters preserved. The pool key is a 32-byte ML-DSA seed in
-`chain.redb.pool.key`; back it up offline.
+Expected: `height`, `tip_hash`, supply and UTXO count are unchanged.
 
-## 3. Pool-restart / share persistence
+## 3. Pool restart and share persistence
 
 ```bash
 sudo systemctl restart pearlite-pool
-sleep 2
 cat /var/lib/pearlite/chain.pool.shares.json
 ```
 
-Observed: the share file survives the restart and is flushed atomically
-(temp file + rename) at most every 5 s. A worker reconnects with the same
-ML-DSA key and continues from its recorded share count.
+Expected: share counts survive the restart. The file is written atomically
+(temporary file, then rename) at most every 5 s, so up to 5 s of shares can be
+lost on a crash. A worker that reconnects with the same key keeps its count.
 
 ## 4. Reorg
 
-The consensus reorg path is exercised by
-`test_reorg_to_heavier_chain_rebuilds_utxos_and_indexes`:
+Covered by tests:
 
 ```bash
-cargo test -j 8 -p storage test_reorg_to_heavier_chain
+cargo test -j 8 --locked -p storage test_reorg
+cargo test -j 8 --locked -p node test_fork_longer_than_one_response_wins_by_work
 ```
 
-It builds a heavier alternative chain (same genesis, four new blocks), calls
-`try_reorg_full_chain`, and asserts the tip, UTXO balances, tx index, and old
-transaction removal are all rebuilt. A live two-node reorg drill is scheduled
-for the multi-vendor testnet.
+They check that a heavier chain replaces the tip and rebuilds the UTXO set and
+indexes, that a fork is applied from the fork point, and that a fork longer than
+one sync response wins only by total work.
 
 ## 5. Pre-launch checklist
 
-- [ ] Repeat 1–4 on the frozen genesis/release binary.
-- [ ] Run the reorg drill with two real peers and a partitioned miner.
-- [ ] Restore a chain backup into a clean data directory and verify.
-- [ ] Confirm the 720-block pool payout lag with a real payout.
+- [ ] Drills 1 to 4 pass on the frozen genesis and release binary.
+- [ ] Live reorg drill with two nodes and a partitioned miner.
+- [ ] A chain backup restored into a clean data directory passes `node verify`.
+- [ ] A real pool payout is mined after the 720-block reward lock.

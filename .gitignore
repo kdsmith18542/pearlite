@@ -23,3 +23,6 @@ data/
 
 # Release artifacts
 dist/
+
+# Private operator notes (server details, runbooks, internal plans)
+/private/

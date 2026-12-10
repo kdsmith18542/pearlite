@@ -1,4 +1,4 @@
-# Forge Transcript Ticket (P2 research design)
+# Forge Transcript Ticket (research design)
 
 Status: **prototype implemented, not consensus**. `consensus::forge` now has a
 tested deterministic seed/noise/transcript/ticket implementation
@@ -29,18 +29,20 @@ buyer, the miner, or a TEE.
    `BLAKE3(transcript, key=forge_seed) <= target`.
 5. **Denoise.** The verifier removes the low-rank noise in `O(n²r)` and checks
    the transcript commitment and the final tile. A winning ticket reveals only
-   the tile position, shape, input/output commitments, and a Merkle path — not
+   the tile position, shape, input/output commitments, and a Merkle path, not
    the whole model.
 6. **Useful output.** The denoised tile is the buyer's result. Payment is the
    escrowed fee (95% to the miner, 5% burned); chain weight stays PoW-only.
 
 ## 3. What must be proved before code
 
-- **INT8 noise security.** The published analysis is for floating-point
-  accumulation. Pearlite must show that an `i8` tile cannot be approximated
+- **INT8 noise security.** The published analysis
+  ([Komargodski and Weinstein](https://arxiv.org/abs/2504.09971)) is for
+  floating-point accumulation. Pearlite must show that an `i8` tile cannot be approximated
   without doing the work, including for low-rank inputs and adversarial buyers.
 - **Sensitivity rule.** Removing any single noise entry must change the product
-  (the INT8 analogue of the Ding sensitivity condition). The verifier must be
+  (the INT8 analogue of the sensitivity condition in
+  [Ding](https://arxiv.org/abs/2610.25347)). The verifier must be
   cheaper than re-running the full tile.
 - **Transcript binding.** No relabelling, partial-transcript replay, or
   tile-position grinding.
@@ -51,7 +53,8 @@ buyer, the miner, or a TEE.
 
 ## 4. Explicit non-goals
 
-- No Pearl names (`cuPOW`, `NoisyGEMM`, `Jackpot`, `grain`, cert versions).
+- No reuse of Pearl's protocol names (see the naming table in
+  [ARCHITECTURE.md](../ARCHITECTURE.md)).
 - No FP8 consensus path.
 - No claim that provenance is verified until buyer tiles actually open the
   lottery. Until then the product is described as **GPU PoW + verifiable INT8
@@ -62,16 +65,18 @@ buyer, the miner, or a TEE.
 
 `crates/consensus/src/forge.rs` provides:
 
-* `forge_seed(chain_seed, params)` — job/tile/nonce binding.
-* `forge_noise(seed, dim, rank)` — `EL` 6-bit uniform + `ER` choice matrix.
-* `forge_transcript(chain_seed, params, dim, rank)` — noised transcript and
+* `forge_seed(chain_seed, params)`: job/tile/nonce binding.
+* `forge_noise(seed, dim, rank)`: `EL` 6-bit uniform + `ER` choice matrix.
+* `forge_transcript(chain_seed, params, dim, rank)`: noised transcript and
 denoised output commitments.
-* `try_forge` / `verify_forge_ticket` — ticket creation and verification.
+* `try_forge` / `verify_forge_ticket`: ticket creation and verification.
 
 The module is public for review but has no call site in block acceptance. The
 remaining work is the INT8 security analysis and a consensus activation plan.
 
 ## 6. Gating tests
+
+These tests must pass before activation:
 
 1. A forged ticket with a valid-looking transcript fails full verification.
 2. A ticket for a different tile/job cannot be replayed.

@@ -48,6 +48,6 @@ git-ignored; upload the binaries and checksums to the release page.
 
 ## 5. What this repository cannot complete
 
-The audit, multi-vendor testnet, domain/TLS order, and mainnet launch require
-independent reviewers, external hardware/operators, and the maintainer's domain
-purchase. The code and runbooks above are the repository side of those gates.
+The audit, multi-vendor testnet, and mainnet launch require independent
+reviewers, external hardware and operators. The code and documents above are the
+repository side of those gates.
