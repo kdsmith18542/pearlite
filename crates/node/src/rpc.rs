@@ -260,6 +260,8 @@ fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> R
             Ok(json!({
                 "hashps": hashps.to_string(),
                 "unit": "PRLT H/s",
+                "estimated": true,
+                "method": "target-implied (total target work / target block time)",
                 "height": height,
                 "target_block_time_secs": secs,
             }))
