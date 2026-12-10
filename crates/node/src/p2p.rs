@@ -14,6 +14,10 @@ pub const MAX_P2P_LINE: usize = 16 * 1024 * 1024;
 pub const MAX_PEER_MSGS_PER_SEC: u32 = 64;
 /// Maximum blocks returned in one sync response.
 pub const MAX_SYNC_BLOCKS: u64 = 2_000;
+/// Minimum spacing between `GetBlocks` requests served to one peer. Each one can
+/// return up to `MAX_SYNC_BLOCKS` blocks read from disk, so without a limit a
+/// peer could ask 64 times a second and turn the node into a bandwidth amplifier.
+pub const MIN_GETBLOCKS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Read one newline-delimited message, refusing to buffer more than `max` bytes.
 pub(crate) async fn read_line_max<R: AsyncBufReadExt + Unpin>(
@@ -86,6 +90,7 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
     let mut reader = BufReader::new(reader);
     let mut rx = state.gossip_tx.subscribe();
     let mut last_sync_request = Instant::now() - Duration::from_secs(60);
+    let mut last_getblocks_served = Instant::now() - Duration::from_secs(60);
     let mut rate_window = Instant::now();
     let mut rate_count = 0u32;
 
@@ -127,6 +132,10 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                     }
                                 }
                                 P2pMessage::GetBlocks { from_height } => {
+                                    if last_getblocks_served.elapsed() < MIN_GETBLOCKS_INTERVAL {
+                                        continue;
+                                    }
+                                    last_getblocks_served = Instant::now();
                                     let tip_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
                                     let mut blocks = Vec::new();
                                     if from_height <= tip_h {

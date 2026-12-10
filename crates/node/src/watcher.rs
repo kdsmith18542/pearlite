@@ -565,4 +565,138 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_mempool_proves_job_claims_and_rejects_coinbase() {
+        let dir =
+            std::env::temp_dir().join(format!("pearlite_mempool_claim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+        let backend = ComputeBackend::new_auto();
+        let buyer = SigningKey::generate();
+        let miner = SigningKey::generate();
+        let buyer_addr = buyer.address();
+        let miner_addr = miner.address();
+
+        let state = NodeState::new(store, blobs, 60);
+        state.store.set_coinbase_bond_required(false).unwrap();
+        state.ensure_genesis(buyer_addr).unwrap();
+        // Launch-ramp rewards are small; two blocks fund a fee-paying escrow.
+        mine_block(&state, &backend, vec![], buyer_addr);
+        mine_block(&state, &backend, vec![], buyer_addr);
+
+        let payload = ComputeJobPayload {
+            dim: 4,
+            layers: 2,
+            weights_a: (0..16).map(|v| v as i8 - 8).collect(),
+            input_b: (0..16).map(|v| 8 - v as i8).collect(),
+        };
+        let (funding_op, funding_amount) = state
+            .store
+            .load_utxo_set()
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|(_, out)| matches!(out.lock, OutputLock::PqcHash(h) if h == buyer_addr))
+            .map(|(op, out)| (op, out.amount))
+            .max_by_key(|(_, amount)| *amount)
+            .unwrap();
+        let job_amount = 20_000;
+        assert!(funding_amount > job_amount + 1);
+        let mut escrow = Transaction {
+            kind: TxKind::JobEscrow,
+            inputs: vec![TxInput {
+                prev_out: funding_op,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: vec![],
+            }],
+            outputs: vec![
+                TxOutput {
+                    amount: job_amount,
+                    lock: OutputLock::JobEscrow {
+                        model_hash: payload.model_hash(),
+                        input_hash: payload.input_hash(),
+                        work_units: 32,
+                        expiry_height: 1_000,
+                        buyer_pubkey_hash: buyer_addr,
+                        min_vram_mb: utxo::DEFAULT_MIN_VRAM_MB,
+                    },
+                },
+                TxOutput {
+                    amount: funding_amount - job_amount - 1,
+                    lock: OutputLock::PqcHash(buyer_addr),
+                },
+            ],
+        };
+        escrow.sign_all(&buyer);
+        mine_block(&state, &backend, vec![escrow.clone()], miner_addr);
+
+        let height = state.store.tip().unwrap().unwrap().0 + 1;
+        let (real_hash, _, real_roots) = execute_compute_job(&backend, &payload);
+        let claim = |output_hash: utxo::Hash, roots: Vec<utxo::Hash>| {
+            let mut tx = Transaction {
+                kind: TxKind::JobClaim {
+                    output_hash,
+                    layer_roots: roots,
+                    payload: payload.clone(),
+                },
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: escrow.txid(),
+                        vout: 0,
+                    },
+                    sig_type: utxo::SigType::MlDsa44,
+                    pubkey: Vec::new(),
+                    signature: vec![],
+                }],
+                outputs: vec![TxOutput {
+                    // Leaves a relay fee (1 nacre/byte) on top of the 5% burn.
+                    amount: job_amount / 4,
+                    lock: OutputLock::ChallengeLocked {
+                        miner_pubkey_hash: miner_addr,
+                        unlock_height: height + CHALLENGE_WINDOW,
+                        job_txid: escrow.txid(),
+                        claimed_output_hash: output_hash,
+                    },
+                }],
+            };
+            tx.sign_all(&miner);
+            tx
+        };
+
+        // A claim with a fabricated output passes plain UTXO checks and pays a
+        // fee, so without proof it would poison every block template.
+        let mut lie = real_hash;
+        lie[0] ^= 0xff;
+        let mut lying_roots = real_roots.clone();
+        *lying_roots.last_mut().unwrap() = lie;
+        let err = state
+            .add_to_mempool(claim(lie, lying_roots))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("re-execution"), "unexpected error: {err}");
+        assert!(state.mempool_snapshot().is_empty());
+
+        // The honest claim is accepted and can be put in a valid template.
+        state
+            .add_to_mempool(claim(real_hash, real_roots))
+            .expect("honest claim must enter the mempool");
+        let mut utxos = state.store.load_utxo_set().unwrap();
+        let (txs, fees) = state.select_template_txs(&mut utxos, height, 0, 0);
+        assert_eq!(txs.len(), 1);
+        assert!(fees > 0);
+
+        // A zero-value coinbase must never be relayed into templates.
+        let coinbase = Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let err = state.add_to_mempool(coinbase).unwrap_err().to_string();
+        assert!(err.contains("coinbase"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

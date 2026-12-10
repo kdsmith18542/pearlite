@@ -497,7 +497,7 @@ impl UtxoSet {
                 } if miner_pubkey_hash == addr => Some(out.amount),
                 _ => None,
             })
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Validate and apply a transaction at `block_height`. Returns the fee paid to
@@ -547,7 +547,13 @@ impl UtxoSet {
         if let TxKind::Coinbase { height } = tx.kind {
             ensure!(height == block_height, "coinbase height mismatch");
             ensure!(tx.inputs.is_empty(), "coinbase must have no inputs");
-            let total_out: u64 = tx.outputs.iter().map(|o| o.amount).sum();
+            // Checked sum: release builds wrap on overflow, so an unchecked sum would
+            // let outputs like [u64::MAX, reward + 1] wrap to `reward` and mint coins.
+            let total_out: u64 = tx
+                .outputs
+                .iter()
+                .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
+                .ok_or_else(|| anyhow::anyhow!("coinbase output overflow"))?;
             ensure!(
                 total_out <= max_coinbase,
                 "coinbase output {total_out} exceeds allowed {max_coinbase}"
@@ -1439,6 +1445,22 @@ mod tests {
         double_spend.sign_all(&key);
         let err = utxos.apply_tx(&double_spend, 2, 0).unwrap_err().to_string();
         assert!(err.contains("duplicate input"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_coinbase_output_overflow_is_rejected() {
+        // [u64::MAX, reward + 1] wraps to `reward` with an unchecked sum.
+        let reward = 1000u64;
+        let addr = [9u8; 32];
+        let mut cb = coinbase(1, u64::MAX, addr);
+        cb.outputs.push(TxOutput {
+            amount: reward + 1,
+            lock: OutputLock::PqcHash(addr),
+        });
+        let mut utxos = UtxoSet::new();
+        let err = utxos.apply_tx(&cb, 1, reward).unwrap_err().to_string();
+        assert!(err.contains("overflow"), "unexpected error: {err}");
+        assert!(utxos.entries.is_empty(), "no output may be created");
     }
 
     #[test]

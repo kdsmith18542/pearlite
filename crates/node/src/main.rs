@@ -149,7 +149,7 @@ fn load_or_create_key_at(
         }
     }
     let key = SigningKey::generate();
-    std::fs::write(key_path, hex::encode(key.to_seed()))?;
+    write_secret_file(key_path, &hex::encode(key.to_seed()))?;
     Ok(key)
 }
 
@@ -165,6 +165,20 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Write a secret key file readable only by its owner (0600 on Unix).
+/// `create_new` refuses to overwrite an existing key.
+fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(contents.as_bytes())
 }
 
 fn main() -> Result<()> {
@@ -459,22 +473,14 @@ fn main() -> Result<()> {
                         let Ok(mut utxos) = st.store.load_utxo_set() else {
                             continue;
                         };
-                        let mut fees = 0u64;
-                        let mut included: Vec<Transaction> = Vec::new();
-                        for tx in st.mempool_snapshot_by_fee_rate() {
-                            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
-                            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
-                            if let Ok(outcome) = utxos.apply_tx_with_fraud(
-                                &tx,
-                                height,
-                                0,
-                                block_verified,
-                                job_verified,
-                            ) {
-                                fees = fees.saturating_add(outcome.fee);
-                                included.push(tx);
-                            }
-                        }
+                        // Respect every consensus block limit, keeping one job slot
+                        // and room for this miner's own claim.
+                        let (mut included, mut fees) = st.select_template_txs(
+                            &mut utxos,
+                            height,
+                            1,
+                            state::TEMPLATE_RESERVED_BYTES + state::TEMPLATE_CLAIM_RESERVED_BYTES,
+                        );
 
                         let mut mode = PouwMode::FallbackGemm;
                         if let Some((op, amount, payload)) = st.find_claimable_job() {

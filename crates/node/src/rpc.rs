@@ -76,12 +76,27 @@ const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
 /// Maximum concurrent HTTP connections per listener.
 const MAX_RPC_CONNECTIONS: usize = 128;
 
+/// Time allowed to receive a complete request. Without it, 128 idle sockets
+/// (slowloris) hold every connection permit and take the RPC and explorer down.
+const RPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Most history entries or mempool txs one call may return.
+const MAX_RPC_LIST_ITEMS: usize = 1_000;
+
 /// Self-contained explorer UI served at `GET /`.
 const EXPLORER_HTML: &str = include_str!("explorer.html");
 
-/// Read a complete HTTP request (method, path, body), honouring `Content-Length`
-/// and rejecting oversize bodies.
-async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>)> {
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    /// Browsers attach `Origin` to cross-site (and same-site) POSTs; the wallet
+    /// and scripts do not.
+    has_origin: bool,
+}
+
+/// Read a complete HTTP request, honouring `Content-Length` and rejecting
+/// oversize bodies.
+async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -121,8 +136,14 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Ve
         buf.extend_from_slice(&chunk[..n]);
     }
 
+    let has_origin = headers.lines().any(|line| line.starts_with("origin:"));
     let end = (header_end + content_length).min(buf.len());
-    Ok((method, path, buf[header_end..end].to_vec()))
+    Ok(HttpRequest {
+        method,
+        path,
+        body: buf[header_end..end].to_vec(),
+        has_origin,
+    })
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -144,7 +165,15 @@ async fn handle_http(
             .peer_addr()
             .map(|addr| addr.ip().is_loopback())
             .unwrap_or(false);
-    let (method, path, body) = match read_http_request(&mut stream).await {
+    let read = tokio::time::timeout(RPC_READ_TIMEOUT, read_http_request(&mut stream))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("request timed out")));
+    let HttpRequest {
+        method,
+        path,
+        body,
+        has_origin,
+    } = match read {
         Ok(req) => req,
         Err(e) => {
             let json_body = serde_json::to_string(&RpcResponse {
@@ -190,7 +219,11 @@ async fn handle_http(
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
         Ok(req) => {
             let id = req.id.clone().unwrap_or(Value::Null);
-            match dispatch(&state, &req.method, req.params, is_local) {
+            // A web page the operator visits can POST to 127.0.0.1 (CSRF / DNS
+            // rebinding). Browsers always send `Origin` on such requests, so
+            // refuse write methods whenever it is present.
+            let can_write = is_local && !has_origin;
+            match dispatch(&state, &req.method, req.params, can_write) {
                 Ok(result) => RpcResponse {
                     jsonrpc: "2.0",
                     id,
@@ -223,9 +256,11 @@ async fn handle_http(
     Ok(())
 }
 
-fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> Result<Value> {
-    if is_write_method(method) && !is_local {
-        anyhow::bail!("method `{method}` is only available to loopback clients");
+fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> Result<Value> {
+    if is_write_method(method) && !can_write {
+        anyhow::bail!(
+            "method `{method}` is only available to loopback clients without a browser Origin"
+        );
     }
     match method {
         "getinfo" => {
@@ -317,7 +352,11 @@ fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> R
             let addr: Hash = hex::decode(addr_hex)?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("address must be 32 bytes hex"))?;
-            let limit = params.get(1).and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let limit = params
+                .get(1)
+                .and_then(|v| v.as_u64())
+                .unwrap_or(200)
+                .min(MAX_RPC_LIST_ITEMS as u64) as usize;
             let history: Vec<Value> = state
                 .store
                 .address_history(&addr, limit)?
@@ -360,8 +399,10 @@ fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> R
             Ok(json!({ "address": addr_hex, "balance": bal }))
         }
         "getmempool" => {
+            // The pool can hold 32 MiB; return at most MAX_RPC_LIST_ITEMS txs.
             let pool = state.mempool.lock().unwrap();
-            Ok(serde_json::to_value(&*pool)?)
+            let shown: Vec<&Transaction> = pool.iter().take(MAX_RPC_LIST_ITEMS).collect();
+            Ok(serde_json::to_value(shown)?)
         }
         "sendrawtx" => {
             let tx_val = params

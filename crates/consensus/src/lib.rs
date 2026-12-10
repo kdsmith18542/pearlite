@@ -305,9 +305,12 @@ pub fn verify_pouw_work(header: &BlockHeader) -> Result<Hash> {
         "matrix_dim must be {POUW_MATRIX_DIM}, got {}",
         cert.matrix_dim
     );
+    // Exactly SPOT_CHECK_COUNT: extra, unverified entries would still be hashed
+    // into the block id, letting anyone relabel a mined header without new work.
     ensure!(
-        cert.spot_checks.len() >= SPOT_CHECK_COUNT,
-        "insufficient spot checks"
+        cert.spot_checks.len() == SPOT_CHECK_COUNT,
+        "expected exactly {SPOT_CHECK_COUNT} spot checks, got {}",
+        cert.spot_checks.len()
     );
 
     let seed = header.work_seed();
@@ -593,6 +596,21 @@ mod tests {
         header.pouw_cert.matrix_dim = 8;
         let err = verify_pouw_certificate(&header).unwrap_err().to_string();
         assert!(err.contains("matrix_dim"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_extra_spot_checks_cannot_malleate_block_hash() {
+        let header = mined_header(1, 100, [0xff; 32], PouwMode::FallbackGemm);
+        verify_pouw_full(&header).unwrap();
+        let mut padded = header.clone();
+        padded.pouw_cert.spot_checks.push(SpotCheck {
+            row: 0,
+            col: 0,
+            value: 12345,
+        });
+        assert_ne!(padded.block_hash(), header.block_hash());
+        let err = verify_pouw_full(&padded).unwrap_err().to_string();
+        assert!(err.contains("exactly"), "unexpected error: {err}");
     }
 
     #[test]

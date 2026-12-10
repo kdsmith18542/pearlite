@@ -169,6 +169,20 @@ fn select_utxos(
     Ok((inputs, total))
 }
 
+/// Write a secret key file readable only by its owner (0600 on Unix).
+/// `create_new` refuses to overwrite an existing key.
+fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(contents.as_bytes())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -178,7 +192,7 @@ fn main() -> Result<()> {
             let addr = key.address();
             let sk_hex = hex::encode(key.to_seed());
             if let Some(path) = out {
-                std::fs::write(&path, &sk_hex)?;
+                write_secret_file(&path, &sk_hex)?;
                 println!("Saved secret key to {}", path.display());
             } else {
                 println!("Secret Key: {sk_hex}");

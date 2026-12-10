@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use storage::blobs::BlobStore;
 use storage::ChainStore;
 use tokio::sync::broadcast;
-use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput};
+use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet};
 
 /// Chain identity for genesis-only separation. Testnet and mainnet have different
 /// genesis hashes, so blocks cannot be replayed across chains.
@@ -58,6 +58,11 @@ pub const MAX_TX_BYTES: usize = 100_000;
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
 /// Mempool byte ceiling (canonical encoding).
 pub const MAX_MEMPOOL_BYTES: u64 = 32 * 1024 * 1024;
+/// Template bytes kept free for the header and coinbase.
+pub const TEMPLATE_RESERVED_BYTES: usize = 4 * 1024;
+/// Extra template bytes kept free for a miner's own job claim (payload +
+/// layer roots + ML-DSA key and signature).
+pub const TEMPLATE_CLAIM_RESERVED_BYTES: usize = 32 * 1024;
 /// Maximum distinct job payloads retained on disk.
 pub const MAX_JOB_PAYLOADS: usize = 10_000;
 
@@ -84,6 +89,10 @@ pub struct NodeState {
     mempool_meta: Mutex<HashMap<Hash, MempoolMeta>>,
     mempool_bytes: AtomicU64,
     mempool_revision: AtomicU64,
+    /// Chain UTXO set with every mempool tx applied, keyed by the tip hash it was
+    /// built on. Lets an insertion validate one tx instead of re-verifying every
+    /// signature in the pool (which made each NewTx cost O(pool) ML-DSA checks).
+    mempool_view: Mutex<Option<(Hash, UtxoSet)>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
     pub target_block_time_secs: u64,
@@ -101,6 +110,7 @@ impl NodeState {
             mempool_meta: Mutex::new(HashMap::new()),
             mempool_bytes: AtomicU64::new(0),
             mempool_revision: AtomicU64::new(0),
+            mempool_view: Mutex::new(None),
             gossip_tx,
             peer_count: Mutex::new(0),
             target_block_time_secs,
@@ -192,22 +202,60 @@ impl NodeState {
             "transaction {size} bytes exceeds relay limit {MAX_TX_BYTES}"
         );
 
-        let mut utxos = self.store.load_utxo_set()?;
-        let height = self.store.tip()?.map(|(h, _, _)| h + 1).unwrap_or(1);
+        // A coinbase is only valid as a block's first tx; templates copy the
+        // mempool, so one in the pool would make every mined block invalid.
+        anyhow::ensure!(
+            !matches!(tx.kind, TxKind::Coinbase { .. }),
+            "coinbase transactions are not relayed"
+        );
+
+        let Some((tip_height, tip_hash, _)) = self.store.tip()? else {
+            anyhow::bail!("no chain tip yet");
+        };
+        let height = tip_height + 1;
 
         let mut pool = self.mempool.lock().unwrap();
-        if pool.iter().any(|existing| existing.txid() == txid) {
+        if self.mempool_meta.lock().unwrap().contains_key(&txid) {
             return Ok(txid);
         }
-        // Validate against the chain plus every mempool tx, so conflicting
-        // spends of the same outpoint cannot both enter the pool.
-        for existing in pool.iter() {
-            let existing_block = matches!(existing.kind, TxKind::BlockChallenge { .. });
-            let existing_job = matches!(existing.kind, TxKind::Challenge { .. });
-            utxos.apply_tx_with_fraud(existing, height, 0, existing_block, existing_job)?;
+
+        // Prove job claims before they can reach a block template. Without this
+        // a claim with a wrong output passes plain UTXO checks, pays a fee, gets
+        // copied into every template, and makes every mined block invalid while
+        // also locking the escrow away from honest claimers. Consensus requires
+        // the escrow to be confirmed, so check against the chain set only.
+        if matches!(tx.kind, TxKind::JobClaim { .. }) {
+            let chain = self.store.load_utxo_set()?;
+            storage::verify_job_claim(&tx, &chain)?;
         }
+
+        // Validate against the chain plus every mempool tx (the cached view), so
+        // conflicting spends of the same outpoint cannot both enter the pool.
+        let mut view_guard = self.mempool_view.lock().unwrap();
+        let view_is_current = matches!(&*view_guard, Some((hash, _)) if *hash == tip_hash);
+        if !view_is_current {
+            let mut view = self.store.load_utxo_set()?;
+            for existing in pool.iter() {
+                let existing_block = matches!(existing.kind, TxKind::BlockChallenge { .. });
+                let existing_job = matches!(existing.kind, TxKind::Challenge { .. });
+                // A stale entry is dropped later by `revalidate_mempool`.
+                let _ = view.apply_tx_with_fraud(existing, height, 0, existing_block, existing_job);
+            }
+            *view_guard = Some((tip_hash, view));
+        }
+        let view = &mut view_guard.as_mut().expect("view built above").1;
+        let restored: Vec<(OutPoint, TxOutput)> = tx
+            .inputs
+            .iter()
+            .filter_map(|i| {
+                view.entries
+                    .get(&i.prev_out)
+                    .map(|o| (i.prev_out, o.clone()))
+            })
+            .collect();
+        // `apply_tx_with_fraud` only mutates the set after every check passes.
         let outcome =
-            utxos.apply_tx_with_fraud(&tx, height, 0, block_fraud_verified, job_fraud_verified)?;
+            view.apply_tx_with_fraud(&tx, height, 0, block_fraud_verified, job_fraud_verified)?;
         let paid = outcome.fee.saturating_add(outcome.burned);
         let is_fraud_proof = matches!(
             tx.kind,
@@ -215,10 +263,10 @@ impl NodeState {
         );
         if !is_fraud_proof {
             let min_fee = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
-            anyhow::ensure!(
-                paid >= min_fee,
-                "relay fee {paid} below {min_fee} (1 nacre/byte)"
-            );
+            if paid < min_fee {
+                undo_view_apply(view, &tx, txid, restored);
+                anyhow::bail!("relay fee {paid} below {min_fee} (1 nacre/byte)");
+            }
         }
 
         let mut meta = self.mempool_meta.lock().unwrap();
@@ -234,17 +282,17 @@ impl NodeState {
                         .map(|m| (idx, m.fee_rate()))
                 })
                 .min_by_key(|(_, rate)| *rate);
-            let Some((idx, worst_rate)) = worst else {
-                anyhow::bail!("mempool is full");
+            let Some((idx, _)) = worst.filter(|(_, r)| new_meta.fee_rate() > *r) else {
+                undo_view_apply(view, &tx, txid, restored);
+                anyhow::bail!("mempool full: new fee rate is not better than the eviction floor");
             };
-            anyhow::ensure!(
-                new_meta.fee_rate() > worst_rate,
-                "mempool full: new fee rate is not better than the eviction floor"
-            );
             let removed = pool.remove(idx);
             if let Some(old) = meta.remove(&removed.txid()) {
                 bytes = bytes.saturating_sub(old.size);
             }
+            // The evicted tx (and any child of it) is still applied in the view;
+            // rebuild it on the next insertion. `revalidate_mempool` drops orphans.
+            *view_guard = None;
         }
 
         pool.push(tx.clone());
@@ -252,6 +300,7 @@ impl NodeState {
         bytes = bytes.saturating_add(size);
         self.mempool_bytes.store(bytes, Ordering::Relaxed);
         drop(meta);
+        drop(view_guard);
         drop(pool);
         self.bump_mempool_revision();
         let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
@@ -300,18 +349,18 @@ impl NodeState {
     /// no longer validate (orphaned children, reorg conflicts, spent parents).
     /// Without this, one orphan makes every later insertion fail.
     pub fn revalidate_mempool(&self) {
+        // Hold the pool lock while reading the tip and UTXO set so the rebuilt
+        // view cannot be paired with a different tip than the one it reflects.
+        let mut pool = self.mempool.lock().unwrap();
+        let Ok(Some((tip_height, tip_hash, _))) = self.store.tip() else {
+            return;
+        };
         let Ok(mut utxos) = self.store.load_utxo_set() else {
             return;
         };
-        let height = self
-            .store
-            .tip()
-            .ok()
-            .flatten()
-            .map(|(h, _, _)| h + 1)
-            .unwrap_or(1);
-        let mut pool = self.mempool.lock().unwrap();
+        let height = tip_height + 1;
         let mut meta = self.mempool_meta.lock().unwrap();
+        let before = pool.len();
         let mut kept = Vec::with_capacity(pool.len());
         let mut bytes = 0u64;
         for tx in pool.drain(..) {
@@ -333,14 +382,81 @@ impl NodeState {
                 meta.remove(&tx.txid());
             }
         }
-        let changed = kept.len() != pool.len();
+        let changed = kept.len() != before;
         *pool = kept;
         self.mempool_bytes.store(bytes, Ordering::Relaxed);
         drop(meta);
+        // `utxos` is now exactly chain + kept mempool txs: reuse it as the view.
+        *self.mempool_view.lock().unwrap() = Some((tip_hash, utxos));
         drop(pool);
         if changed {
             self.bump_mempool_revision();
         }
+    }
+
+    /// Mempool txs for a block template at `height`, applied to `utxos` (the
+    /// confirmed chain set), in fee-rate order and within every consensus block
+    /// limit. Returns the selected txs and their total fees.
+    ///
+    /// `reserved_job_txs` / `reserved_bytes` leave room for txs the caller adds
+    /// itself (its own job claim, the coinbase and header).
+    pub fn select_template_txs(
+        &self,
+        utxos: &mut UtxoSet,
+        height: u64,
+        reserved_job_txs: usize,
+        reserved_bytes: usize,
+    ) -> (Vec<Transaction>, u64) {
+        let byte_budget = consensus::MAX_BLOCK_BYTES.saturating_sub(reserved_bytes);
+        let job_budget = consensus::MAX_JOB_TXS_PER_BLOCK.saturating_sub(reserved_job_txs);
+        // Coinbase plus any tx the caller reserves a job slot for.
+        let tx_budget = consensus::MAX_TXS_PER_BLOCK.saturating_sub(1 + reserved_job_txs);
+        let chain_escrows: std::collections::HashSet<OutPoint> = utxos
+            .entries
+            .iter()
+            .filter(|(_, o)| matches!(o.lock, OutputLock::JobEscrow { .. }))
+            .map(|(op, _)| *op)
+            .collect();
+
+        let mut bytes = 0usize;
+        let mut job_txs = 0usize;
+        let mut fees = 0u64;
+        let mut included = Vec::new();
+        for tx in self.mempool_snapshot_by_fee_rate() {
+            if included.len() >= tx_budget {
+                break;
+            }
+            let size = tx.canonical_size();
+            if bytes.saturating_add(size) > byte_budget {
+                continue;
+            }
+            let is_job = is_job_tx(&tx);
+            if is_job && job_txs >= job_budget {
+                continue;
+            }
+            // Consensus proves claims against escrows confirmed before the block.
+            if matches!(tx.kind, TxKind::JobClaim { .. })
+                && !tx
+                    .inputs
+                    .first()
+                    .is_some_and(|i| chain_escrows.contains(&i.prev_out))
+            {
+                continue;
+            }
+            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
+            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
+            if let Ok(outcome) =
+                utxos.apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
+            {
+                fees = fees.saturating_add(outcome.fee);
+                bytes += size;
+                if is_job {
+                    job_txs += 1;
+                }
+                included.push(tx);
+            }
+        }
+        (included, fees)
     }
 
     #[allow(dead_code)]
@@ -442,6 +558,35 @@ impl NodeState {
         }
         None
     }
+}
+
+/// Transactions counted against `MAX_JOB_TXS_PER_BLOCK` by consensus.
+pub fn is_job_tx(tx: &Transaction) -> bool {
+    matches!(
+        tx.kind,
+        TxKind::JobEscrow
+            | TxKind::JobClaim { .. }
+            | TxKind::JobRefund
+            | TxKind::Challenge { .. }
+            | TxKind::BlockChallenge { .. }
+    )
+}
+
+/// Reverse a successful `apply_tx_with_fraud` of `tx` on `view`: drop the
+/// outputs it created and restore the outputs it spent.
+fn undo_view_apply(
+    view: &mut UtxoSet,
+    tx: &Transaction,
+    txid: Hash,
+    restored: Vec<(OutPoint, TxOutput)>,
+) {
+    for vout in 0..tx.outputs.len() {
+        view.entries.remove(&OutPoint {
+            txid,
+            vout: vout as u32,
+        });
+    }
+    view.entries.extend(restored);
 }
 
 #[cfg(test)]

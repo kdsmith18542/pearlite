@@ -246,18 +246,9 @@ async fn handle_worker(
         let Ok(mut utxos) = state.store.load_utxo_set() else {
             return None;
         };
-        let mut fees = 0u64;
-        let mut included: Vec<Transaction> = Vec::new();
-        for tx in state.mempool_snapshot_by_fee_rate() {
-            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
-            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
-            if let Ok(outcome) =
-                utxos.apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
-            {
-                fees = fees.saturating_add(outcome.fee);
-                included.push(tx);
-            }
-        }
+        // Respect every consensus block limit, or the found block is rejected.
+        let (included, fees) =
+            state.select_template_txs(&mut utxos, height, 0, crate::state::TEMPLATE_RESERVED_BYTES);
 
         let cb = Transaction {
             kind: TxKind::Coinbase { height },

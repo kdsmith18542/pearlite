@@ -500,47 +500,7 @@ impl ChainStore {
             .collect();
 
         for claim in claims.iter().filter(|_| verify_claims) {
-            let TxKind::JobClaim {
-                output_hash,
-                layer_roots,
-                payload,
-            } = &claim.kind
-            else {
-                unreachable!()
-            };
-            ensure!(
-                claim.inputs.len() == 1,
-                "job claim must spend exactly one escrow"
-            );
-            let escrow = utxos
-                .entries
-                .get(&claim.inputs[0].prev_out)
-                .ok_or_else(|| anyhow::anyhow!("job claim references a missing escrow"))?;
-            let OutputLock::JobEscrow {
-                model_hash,
-                input_hash,
-                ..
-            } = &escrow.lock
-            else {
-                anyhow::bail!("job claim input is not a JobEscrow");
-            };
-            ensure!(
-                payload.model_hash() == *model_hash,
-                "job claim payload model hash does not match escrow"
-            );
-            ensure!(
-                payload.input_hash() == *input_hash,
-                "job claim payload input hash does not match escrow"
-            );
-            let execution = execute_compute_job_cpu(payload)?;
-            ensure!(
-                execution.output_hash == *output_hash,
-                "job claim output hash does not match re-execution"
-            );
-            ensure!(
-                execution.layer_roots == *layer_roots,
-                "job claim layer commitments do not match re-execution"
-            );
+            verify_job_claim(claim, utxos)?;
         }
 
         let mut verified = HashSet::new();
@@ -703,7 +663,7 @@ impl ChainStore {
                         }
                         _ => None,
                     })
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             })
             .unwrap_or(0);
         ensure!(
@@ -862,7 +822,9 @@ impl ChainStore {
             }
         }
         let spent_outputs: Vec<(OutPoint, TxOutput)> = spent_map.into_iter().collect();
-        let spent_sum: u64 = spent_outputs.iter().map(|(_, o)| o.amount).sum();
+        let spent_sum: u64 = spent_outputs
+            .iter()
+            .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
 
         apply_block_txs(
             &mut utxos,
@@ -887,7 +849,9 @@ impl ChainStore {
                 }
             }
         }
-        let created_sum: u64 = created_outputs.iter().map(|(_, o)| o.amount).sum();
+        let created_sum: u64 = created_outputs
+            .iter()
+            .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
         let created_count = created_outputs.len() as i64;
         let spent_count = spent_outputs.len() as i64;
 
@@ -1159,7 +1123,10 @@ impl ChainStore {
                     )?;
                 }
             }
-            let supply: u64 = utxos.entries.values().map(|o| o.amount).sum();
+            let supply: u64 = utxos
+                .entries
+                .values()
+                .fold(0u64, |acc, o| acc.saturating_add(o.amount));
             let count = utxos.entries.len() as u64;
 
             let mut meta = w.open_table(META_TABLE)?;
@@ -1175,6 +1142,58 @@ impl ChainStore {
         w.commit()?;
         Ok(true)
     }
+}
+
+/// Prove a `JobClaim` against the escrow it spends in `utxos`: the payload must
+/// match the escrow's model/input hashes and its CPU re-execution must reproduce
+/// the claimed output and every layer commitment.
+///
+/// Consensus requires the escrow to exist *before* the claiming block, so
+/// callers outside block validation (mempool, block templates) must pass the
+/// confirmed chain UTXO set, not a mempool overlay.
+pub fn verify_job_claim(claim: &Transaction, utxos: &UtxoSet) -> Result<()> {
+    let TxKind::JobClaim {
+        output_hash,
+        layer_roots,
+        payload,
+    } = &claim.kind
+    else {
+        anyhow::bail!("not a job claim");
+    };
+    ensure!(
+        claim.inputs.len() == 1,
+        "job claim must spend exactly one escrow"
+    );
+    let escrow = utxos
+        .entries
+        .get(&claim.inputs[0].prev_out)
+        .ok_or_else(|| anyhow::anyhow!("job claim references a missing escrow"))?;
+    let OutputLock::JobEscrow {
+        model_hash,
+        input_hash,
+        ..
+    } = &escrow.lock
+    else {
+        anyhow::bail!("job claim input is not a JobEscrow");
+    };
+    ensure!(
+        payload.model_hash() == *model_hash,
+        "job claim payload model hash does not match escrow"
+    );
+    ensure!(
+        payload.input_hash() == *input_hash,
+        "job claim payload input hash does not match escrow"
+    );
+    let execution = execute_compute_job_cpu(payload)?;
+    ensure!(
+        execution.output_hash == *output_hash,
+        "job claim output hash does not match re-execution"
+    );
+    ensure!(
+        execution.layer_roots == *layer_roots,
+        "job claim layer commitments do not match re-execution"
+    );
+    Ok(())
 }
 
 fn apply_block_txs(
@@ -1199,7 +1218,10 @@ fn apply_block_txs(
             .checked_add(outcome.fee)
             .ok_or_else(|| anyhow::anyhow!("block fee overflow"))?;
     }
-    utxos.apply_tx(&block.txs[0], block.header.height, reward + fees)?;
+    let max_coinbase = reward
+        .checked_add(fees)
+        .ok_or_else(|| anyhow::anyhow!("coinbase allowance overflow"))?;
+    utxos.apply_tx(&block.txs[0], block.header.height, max_coinbase)?;
     Ok(())
 }
 
