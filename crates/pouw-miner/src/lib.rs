@@ -335,6 +335,9 @@ pub struct MineParams {
     /// Optional easier threshold to stop at once reached (pool shares). The header
     /// still commits to `difficulty_target`; this only affects when mining stops.
     pub accept_target: Option<Hash>,
+    /// Nonce to start searching from. Pool workers randomise this so repeated work
+    /// on an unchanged template produces distinct shares instead of replays.
+    pub nonce_start: u64,
 }
 
 /// Mine a valid PoUW block header by searching nonces until `work_hash <= difficulty_target`.
@@ -348,9 +351,10 @@ pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader 
         mode,
         matrix_dim,
         accept_target,
+        nonce_start,
     } = params;
     let accept = accept_target.unwrap_or(difficulty_target);
-    let mut nonce = 0u64;
+    let mut nonce = nonce_start;
     let n = matrix_dim as usize;
 
     loop {

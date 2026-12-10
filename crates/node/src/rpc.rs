@@ -184,7 +184,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
     match method {
         "getinfo" => {
             let tip = state.store.tip()?;
-            let utxos = state.store.load_utxo_set()?;
+            let (_, utxo_count) = state.store.utxo_totals()?;
             let peers = *state.peer_count.lock().unwrap();
             let (height, tip_hash, total_work) = match tip {
                 Some((h, hash, w)) => (h, hex::encode(hash), w.to_string()),
@@ -194,7 +194,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                 "height": height,
                 "tip_hash": tip_hash,
                 "total_work": total_work,
-                "utxo_count": utxos.entries.len(),
+                "utxo_count": utxo_count,
                 "peer_count": peers,
             }))
         }
@@ -256,22 +256,21 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                 .into_iter()
                 .map(|(height, txid)| json!({ "height": height, "txid": hex::encode(txid) }))
                 .collect();
-            let balance = state.store.load_utxo_set()?.balance_of(&addr);
+            let balance = state.store.balance_of(&addr)?;
             Ok(json!({ "address": addr_hex, "balance": balance, "history": history }))
         }
         "getchainstats" => {
             let tip = state.store.tip()?;
-            let utxos = state.store.load_utxo_set()?;
             let (height, tip_hash, total_work) = match tip {
                 Some((h, hash, w)) => (h, hex::encode(hash), w.to_string()),
                 None => (0, String::new(), "0".to_string()),
             };
-            let supply: u64 = utxos.entries.values().map(|o| o.amount).sum();
+            let (supply, utxo_count) = state.store.utxo_totals()?;
             Ok(json!({
                 "height": height,
                 "tip_hash": tip_hash,
                 "total_work": total_work,
-                "utxo_count": utxos.entries.len(),
+                "utxo_count": utxo_count,
                 "circulating_supply": supply,
                 "peer_count": *state.peer_count.lock().unwrap(),
                 "mempool_size": state.mempool.lock().unwrap().len(),
@@ -286,7 +285,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
             let addr: Hash = bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("address must be 32 bytes"))?;
-            let bal = state.store.load_utxo_set()?.balance_of(&addr);
+            let bal = state.store.balance_of(&addr)?;
             Ok(json!({ "address": addr_hex, "balance": bal }))
         }
         "getmempool" => {
@@ -311,20 +310,10 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
             let addr: Hash = bytes
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("address must be 32 bytes"))?;
-            let utxos = state.store.load_utxo_set()?;
-            let matching: Vec<Value> = utxos
-                .entries
+            let matching: Vec<Value> = state
+                .store
+                .address_utxos(&addr)?
                 .into_iter()
-                .filter(|(_, out)| match &out.lock {
-                    OutputLock::PubKeyHash(h) => *h == addr,
-                    OutputLock::ChallengeLocked {
-                        miner_pubkey_hash, ..
-                    } => *miner_pubkey_hash == addr,
-                    OutputLock::BlockReward {
-                        miner_pubkey_hash, ..
-                    } => *miner_pubkey_hash == addr,
-                    _ => false,
-                })
                 .map(|(op, out)| json!({ "outpoint": op, "output": out }))
                 .collect();
             Ok(json!(matching))

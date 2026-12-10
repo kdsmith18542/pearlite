@@ -338,6 +338,7 @@ fn main() -> Result<()> {
                         mode: mode.clone(),
                         matrix_dim: POUW_MATRIX_DIM,
                         accept_target: None,
+                        nonce_start: 0,
                     },
                 );
                 let block = Block { header, txs };
@@ -489,6 +490,7 @@ fn main() -> Result<()> {
                                 mode: mode.clone(),
                                 matrix_dim: POUW_MATRIX_DIM,
                                 accept_target: None,
+                                nonce_start: 0,
                             },
                         );
                         let block = Block { header, txs };

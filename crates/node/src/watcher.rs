@@ -231,6 +231,7 @@ mod tests {
                 mode: consensus::PouwMode::FallbackGemm,
                 matrix_dim: consensus::POUW_MATRIX_DIM,
                 accept_target: None,
+                nonce_start: 0,
             },
         );
         state
@@ -286,6 +287,7 @@ mod tests {
                     mode: consensus::PouwMode::FallbackGemm,
                     matrix_dim: consensus::POUW_MATRIX_DIM,
                     accept_target: None,
+                    nonce_start: 0,
                 },
             ),
             txs: vec![coinbase],

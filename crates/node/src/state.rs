@@ -5,6 +5,7 @@ use consensus::{
 };
 use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::blobs::BlobStore;
 use storage::ChainStore;
@@ -25,6 +26,7 @@ pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
     pub mempool: Mutex<Vec<Transaction>>,
+    mempool_revision: AtomicU64,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
     pub target_block_time_secs: u64,
@@ -37,6 +39,7 @@ impl NodeState {
             store,
             blobs,
             mempool: Mutex::new(Vec::new()),
+            mempool_revision: AtomicU64::new(0),
             gossip_tx,
             peer_count: Mutex::new(0),
             target_block_time_secs,
@@ -106,6 +109,8 @@ impl NodeState {
         utxos.apply_tx(&tx, height, 0)?;
 
         pool.push(tx.clone());
+        drop(pool);
+        self.bump_mempool_revision();
         let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
         Ok(txid)
     }
@@ -119,6 +124,7 @@ impl NodeState {
             .flat_map(|tx| tx.inputs.iter().map(|input| input.prev_out))
             .collect();
         let mut pool = self.mempool.lock().unwrap();
+        let before = pool.len();
         pool.retain(|tx| {
             !included.contains(&tx.txid())
                 && !tx
@@ -126,10 +132,24 @@ impl NodeState {
                     .iter()
                     .any(|input| spent.contains(&input.prev_out))
         });
+        let changed = pool.len() != before;
+        drop(pool);
+        if changed {
+            self.bump_mempool_revision();
+        }
     }
 
     pub fn mempool_snapshot(&self) -> Vec<Transaction> {
         self.mempool.lock().unwrap().clone()
+    }
+
+    /// Monotonic revision counter; changes whenever the mempool contents change.
+    pub fn mempool_revision(&self) -> u64 {
+        self.mempool_revision.load(Ordering::Relaxed)
+    }
+
+    fn bump_mempool_revision(&self) {
+        self.mempool_revision.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Persist a job payload (blob store) and index it by `(model_hash, input_hash)`.

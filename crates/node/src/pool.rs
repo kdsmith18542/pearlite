@@ -8,7 +8,7 @@ use ed25519_dalek::SigningKey;
 use pouw_miner::{mine_header, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -80,6 +80,11 @@ impl PoolAccounting {
 /// file on every share (SSD endurance on long-running hosts).
 const SHARE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Returns true the first time a work hash is seen; false for replays.
+pub fn is_new_share(seen: &mut HashSet<Hash>, work_hash: Hash) -> bool {
+    seen.insert(work_hash)
+}
+
 /// Pro-rata payout split: `distributable` is shared by weight, dropping dust below `min_payout`.
 pub fn split_payouts(
     shares: &HashMap<String, u64>,
@@ -148,11 +153,41 @@ async fn handle_worker(
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
-    let send_template = || {
+    let send_template = |cached: &mut Option<(u64, Hash, u64)>,
+                         cached_txs: &mut Vec<Transaction>,
+                         cached_target: &mut Hash|
+     -> Option<(String, Vec<Transaction>, Hash, u64, Hash, Hash)> {
         let Ok(Some((tip_h, tip_hash, _))) = state.store.tip() else {
             return None;
         };
         let height = tip_h + 1;
+        let rev = state.mempool_revision();
+
+        // Reuse the template while the tip and mempool are unchanged.
+        if let Some((h, hash, r)) = *cached {
+            if h == height && hash == tip_hash && r == rev {
+                let msg = PoolMessage::WorkTemplate {
+                    height,
+                    prev_hash: tip_hash,
+                    merkle_root: compute_merkle_root(cached_txs),
+                    difficulty_target: *cached_target,
+                    share_target: make_share_target(cached_target),
+                    matrix_dim: POUW_MATRIX_DIM,
+                    mode: PouwMode::FallbackGemm,
+                };
+                let merkle_root = compute_merkle_root(cached_txs);
+                let line = serde_json::to_string(&msg).ok()?;
+                return Some((
+                    line,
+                    cached_txs.clone(),
+                    *cached_target,
+                    height,
+                    tip_hash,
+                    merkle_root,
+                ));
+            }
+        }
+
         let network_target = state.next_difficulty_target().unwrap_or([0x1f; 32]);
         let share_target = make_share_target(&network_target);
 
@@ -185,6 +220,11 @@ async fn handle_worker(
         let mut txs = vec![cb];
         txs.extend(included);
         let merkle_root = compute_merkle_root(&txs);
+
+        *cached = Some((height, tip_hash, rev));
+        *cached_txs = txs.clone();
+        *cached_target = network_target;
+
         let msg = PoolMessage::WorkTemplate {
             height,
             prev_hash: tip_hash,
@@ -202,6 +242,12 @@ async fn handle_worker(
     let mut current_net_target = [0x1fu8; 32];
     let mut current_template: Option<(u64, Hash, Hash)> = None;
     let mut last_flush = Instant::now();
+    let mut seen_shares: HashSet<Hash> = HashSet::new();
+    // Cache the last built template; rebuilding it per share re-reads the whole
+    // UTXO set, which is the pool's hottest path at high share rates.
+    let mut cached: Option<(u64, Hash, u64)> = None;
+    let mut cached_txs: Vec<Transaction> = Vec::new();
+    let mut cached_target = [0x1fu8; 32];
 
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
@@ -210,7 +256,9 @@ async fn handle_worker(
         match msg {
             PoolMessage::Authorize { worker_addr_hex } => {
                 println!("Pool: worker authorized {worker_addr_hex}");
-                if let Some((tmpl, txs, net_t, h, prev, merkle)) = send_template() {
+                if let Some((tmpl, txs, net_t, h, prev, merkle)) =
+                    send_template(&mut cached, &mut cached_txs, &mut cached_target)
+                {
                     current_txs = txs;
                     current_net_target = net_t;
                     current_template = Some((h, prev, merkle));
@@ -249,6 +297,15 @@ async fn handle_worker(
                             PoolMessage::ShareResult {
                                 accepted: false,
                                 reason: "share does not meet share target".to_string(),
+                                worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
+                                total_shares: acc.total_shares,
+                            }
+                        } else if !is_new_share(&mut seen_shares, work_hash) {
+                            // Replaying an identical header must not earn extra credit.
+                            let acc = accounting.lock().unwrap();
+                            PoolMessage::ShareResult {
+                                accepted: false,
+                                reason: "duplicate share".to_string(),
                                 worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
                                 total_shares: acc.total_shares,
                             }
@@ -310,7 +367,9 @@ async fn handle_worker(
                 };
                 let s = serde_json::to_string(&res)?;
                 writer.write_all(format!("{s}\n").as_bytes()).await?;
-                if let Some((tmpl, txs, net_t, h, prev, merkle)) = send_template() {
+                if let Some((tmpl, txs, net_t, h, prev, merkle)) =
+                    send_template(&mut cached, &mut cached_txs, &mut cached_target)
+                {
                     current_txs = txs;
                     current_net_target = net_t;
                     current_template = Some((h, prev, merkle));
@@ -370,6 +429,7 @@ pub async fn run_pool_miner(
                             mode,
                             matrix_dim: POUW_MATRIX_DIM,
                             accept_target: Some(share_target),
+                            nonce_start: rand::random(),
                         },
                     )
                 })
@@ -521,6 +581,15 @@ mod tests {
         net[0] = 0x10;
         let share = make_share_target(&net);
         assert!(share > net);
+    }
+
+    #[test]
+    fn test_replayed_share_is_rejected() {
+        let mut seen = HashSet::new();
+        let work = [0x7au8; 32];
+        assert!(is_new_share(&mut seen, work), "first submission is new");
+        assert!(!is_new_share(&mut seen, work), "replay must be rejected");
+        assert!(is_new_share(&mut seen, [0x7bu8; 32]));
     }
 
     #[test]
