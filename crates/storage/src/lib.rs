@@ -811,8 +811,8 @@ impl ChainStore {
         // Re-execute every job claim and prove every job challenge before any tx
         // is applied. Claims are data-available by construction; a missing
         // payload is a consensus error, not a soft failure.
-        // Full nodes prove job claims on entry. Light nodes rely on the bonded
-        // challenge game, exactly as they do for block GEMM commitments.
+        // Production nodes prove job claims on entry. The test-only light path
+        // relies on the bonded challenge game, like the block GEMM path.
         let verified_job_challenges = self.validate_job_txs(
             block,
             &utxos,
