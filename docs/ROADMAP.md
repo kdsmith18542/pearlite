@@ -82,7 +82,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 ## Phase 3.6: Hosted Pool & Explorer (done)
 - [x] **Single-VPS deployment:** `pearlite-pool.service` on an a small VPS serving P2P `9333`, pool `9340`, public read-only RPC `9334` behind nginx, and the built-in explorer at `/`.
 - [x] **Operational hardening:** ufw (22/80/443/9333/9340), systemd restart policy, loopback-only write RPC, read-only public listener.
-- [x] **End-to-end proof:** a GTX 1080 worker mined 64 shares into the hosted pool, producing 19 blocks; `node verify` re-executed 19/19; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
+- [x] **End-to-end proof:** a GTX 1080 worker mined 66 shares into the hosted pool, producing 19 blocks; `node verify` re-executed 19/19; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
 - [ ] **TLS + domain:** planned domain **example.org** (availability checked, order pending); certbot once pointed at the host, then link the explorer from the README.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
