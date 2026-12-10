@@ -70,6 +70,12 @@ enum Commands {
     Pool {
         #[arg(long, default_value = "./data/chain.redb")]
         data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:9333")]
+        p2p: String,
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:9340")]
         listen: String,
         #[arg(long, default_value_t = 64)]
@@ -86,10 +92,23 @@ enum Commands {
         #[arg(long, default_value = "./data/worker.key")]
         worker_key_file: PathBuf,
     },
+    /// Pay pool workers pro-rata from the pool address's spendable UTXOs.
+    PoolPayout {
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long, default_value = "./data/chain.redb")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        pool_key: Option<String>,
+        #[arg(long, default_value_t = 1000)]
+        fee: u64,
+        #[arg(long, default_value_t = 1)]
+        min_payout: u64,
+    },
 }
 
-fn load_or_create_key(
-    data_dir: &std::path::Path,
+fn load_or_create_key_at(
+    key_path: &std::path::Path,
     hex_override: Option<&str>,
 ) -> Result<SigningKey> {
     if let Some(h) = hex_override {
@@ -98,9 +117,8 @@ fn load_or_create_key(
             .map_err(|_| anyhow::anyhow!("miner_key must be 32 bytes hex"))?;
         return Ok(SigningKey::from_bytes(&bytes));
     }
-    let key_path = data_dir.with_extension("key");
     if key_path.exists() {
-        let content = std::fs::read_to_string(&key_path)?;
+        let content = std::fs::read_to_string(key_path)?;
         let bytes: [u8; 32] = hex::decode(content.trim())?
             .try_into()
             .map_err(|_| anyhow::anyhow!("corrupt keyfile"))?;
@@ -112,8 +130,15 @@ fn load_or_create_key(
         }
     }
     let key = SigningKey::generate(&mut OsRng);
-    std::fs::write(&key_path, hex::encode(key.to_bytes()))?;
+    std::fs::write(key_path, hex::encode(key.to_bytes()))?;
     Ok(key)
+}
+
+/// Key file used by the `pool` node (distinct from the plain node key).
+fn pool_key_path(data_dir: &std::path::Path) -> PathBuf {
+    let mut p = data_dir.as_os_str().to_owned();
+    p.push(".pool.key");
+    PathBuf::from(p)
 }
 
 fn now_secs() -> u64 {
@@ -281,6 +306,7 @@ fn main() -> Result<()> {
                         difficulty_target: target,
                         mode: mode.clone(),
                         matrix_dim: dim,
+                        accept_target: None,
                     },
                 );
                 let block = Block { header, txs };
@@ -322,7 +348,8 @@ fn main() -> Result<()> {
         } => {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
-            let node_key = load_or_create_key(&data_dir, miner_key.as_deref())?;
+            let node_key =
+                load_or_create_key_at(&data_dir.with_extension("key"), miner_key.as_deref())?;
             let miner_addr = pubkey_hash(&node_key.verifying_key().to_bytes());
             let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis(miner_addr)?;
@@ -420,6 +447,7 @@ fn main() -> Result<()> {
                                 difficulty_target: target,
                                 mode: mode.clone(),
                                 matrix_dim: dim,
+                                accept_target: None,
                             },
                         );
                         let block = Block { header, txs };
@@ -445,6 +473,9 @@ fn main() -> Result<()> {
         }
         Commands::Pool {
             data_dir,
+            p2p,
+            rpc,
+            peers,
             listen,
             dim,
             block_time,
@@ -452,15 +483,19 @@ fn main() -> Result<()> {
         } => {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
-            let key = load_or_create_key(&data_dir.with_extension("pool"), pool_key.as_deref())?;
+            let key = load_or_create_key_at(&pool_key_path(&data_dir), pool_key.as_deref())?;
             let pool_addr = pubkey_hash(&key.verifying_key().to_bytes());
             let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis(pool_addr)?;
 
             println!("Pool payout addr: {}", hex::encode(pool_addr));
+            let shares_path = data_dir.with_extension("pool.shares.json");
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
-                pool::start_pool_server(listen, Arc::clone(&state), pool_addr, dim).await?;
+                p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
+                rpc::start_rpc(rpc, Arc::clone(&state)).await?;
+                pool::start_pool_server(listen, Arc::clone(&state), pool_addr, dim, shares_path)
+                    .await?;
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), anyhow::Error>(())
             })?;
@@ -469,13 +504,30 @@ fn main() -> Result<()> {
             pool,
             worker_key_file,
         } => {
-            let worker_key = load_or_create_key(&worker_key_file, None)?;
+            let worker_key = load_or_create_key_at(&worker_key_file, None)?;
             let worker_addr = pubkey_hash(&worker_key.verifying_key().to_bytes());
             println!("Pool worker addr: {}", hex::encode(worker_addr));
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
                 pool::run_pool_miner(pool, hex::encode(worker_addr), Arc::new(backend)).await
             })?;
+        }
+        Commands::PoolPayout {
+            rpc,
+            data_dir,
+            pool_key,
+            fee,
+            min_payout,
+        } => {
+            let key_path = pool_key_path(&data_dir);
+            anyhow::ensure!(
+                pool_key.is_some() || key_path.exists(),
+                "pool key not found at {} (run `pool` first or pass --pool-key)",
+                key_path.display()
+            );
+            let key = load_or_create_key_at(&key_path, pool_key.as_deref())?;
+            let shares_path = data_dir.with_extension("pool.shares.json");
+            pool::run_pool_payout(&rpc, &key, &shares_path, fee, min_payout)?;
         }
     }
 

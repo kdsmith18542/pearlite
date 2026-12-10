@@ -332,6 +332,9 @@ pub struct MineParams {
     pub difficulty_target: Hash,
     pub mode: PouwMode,
     pub matrix_dim: u32,
+    /// Optional easier threshold to stop at once reached (pool shares). The header
+    /// still commits to `difficulty_target`; this only affects when mining stops.
+    pub accept_target: Option<Hash>,
 }
 
 /// Mine a valid PoUW block header by searching nonces until `work_hash <= difficulty_target`.
@@ -344,7 +347,9 @@ pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader 
         difficulty_target,
         mode,
         matrix_dim,
+        accept_target,
     } = params;
+    let accept = accept_target.unwrap_or(difficulty_target);
     let mut nonce = 0u64;
     let n = matrix_dim as usize;
 
@@ -376,7 +381,7 @@ pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader 
         let commitment = *h.finalize().as_bytes();
         let work_hash = compute_work_hash(&seed, &commitment);
 
-        if work_hash <= difficulty_target {
+        if work_hash <= accept {
             let indices =
                 derive_spot_check_indices(&seed, &commitment, matrix_dim, SPOT_CHECK_COUNT);
             let spot_checks = indices

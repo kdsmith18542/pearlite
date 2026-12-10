@@ -1,16 +1,21 @@
 use crate::state::{NodeState, P2pMessage};
-use anyhow::Result;
+use anyhow::{anyhow, ensure, Result};
 use consensus::{
-    block_reward, compute_merkle_root, verify_pouw_certificate, Block, BlockHeader, PouwMode,
+    block_reward, compute_merkle_root, verify_pouw_work, Block, BlockHeader, PouwMode,
 };
+use ed25519_dalek::SigningKey;
 use pouw_miner::{mine_header, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
-use utxo::{Hash, OutputLock, Transaction, TxKind, TxOutput};
+use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
+use utxo::{pubkey_hash, Hash, OutputLock, Transaction, TxInput, TxKind, TxOutput};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PoolMessage {
@@ -38,11 +43,57 @@ pub enum PoolMessage {
     },
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PoolAccounting {
     pub shares: HashMap<String, u64>,
     pub total_shares: u64,
     pub blocks_found: u64,
+}
+
+impl PoolAccounting {
+    /// Load share accounting from disk, or start empty.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Atomically persist share accounting (write temp file, then rename).
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Pro-rata payout split: `distributable` is shared by weight, dropping dust below `min_payout`.
+pub fn split_payouts(
+    shares: &HashMap<String, u64>,
+    total_shares: u64,
+    distributable: u64,
+    min_payout: u64,
+) -> Vec<(String, u64)> {
+    if total_shares == 0 {
+        return vec![];
+    }
+    let mut out: Vec<(String, u64)> = shares
+        .iter()
+        .map(|(addr, weight)| {
+            let amount =
+                ((distributable as u128) * (*weight as u128) / (total_shares as u128)) as u64;
+            (addr.clone(), amount)
+        })
+        .filter(|(_, amount)| *amount >= min_payout.max(1))
+        .collect();
+    out.sort();
+    out
 }
 
 pub fn make_share_target(network_target: &Hash) -> Hash {
@@ -58,17 +109,22 @@ pub async fn start_pool_server(
     state: Arc<NodeState>,
     pool_addr: Hash,
     matrix_dim: u32,
+    shares_path: PathBuf,
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
-    let accounting = Arc::new(Mutex::new(PoolAccounting::default()));
-    println!("Stratum-PoUW Pool listening on {listen_addr}");
+    let accounting = Arc::new(Mutex::new(PoolAccounting::load(&shares_path)));
+    println!(
+        "Stratum-PoUW Pool listening on {listen_addr} (shares: {})",
+        shares_path.display()
+    );
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let st = Arc::clone(&state);
             let acc = Arc::clone(&accounting);
+            let shares = shares_path.clone();
             tokio::spawn(async move {
-                let _ = handle_worker(stream, st, acc, pool_addr, matrix_dim).await;
+                let _ = handle_worker(stream, st, acc, pool_addr, matrix_dim, shares).await;
             });
         }
     });
@@ -77,11 +133,12 @@ pub async fn start_pool_server(
 }
 
 async fn handle_worker(
-    stream: TcpStream,
+    stream: AsyncTcpStream,
     state: Arc<NodeState>,
     accounting: Arc<Mutex<PoolAccounting>>,
     pool_addr: Hash,
     matrix_dim: u32,
+    shares_path: PathBuf,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -93,15 +150,31 @@ async fn handle_worker(
         let height = tip_h + 1;
         let network_target = state.next_difficulty_target().unwrap_or([0x1f; 32]);
         let share_target = make_share_target(&network_target);
+
+        // Include only mempool txs that are still valid against the tip and
+        // claim their fees in the pool coinbase.
+        let Ok(mut utxos) = state.store.load_utxo_set() else {
+            return None;
+        };
+        let mut fees = 0u64;
+        let mut included: Vec<Transaction> = Vec::new();
+        for tx in state.mempool_snapshot() {
+            if let Ok(fee) = utxos.apply_tx(&tx, height, 0) {
+                fees = fees.saturating_add(fee);
+                included.push(tx);
+            }
+        }
+
         let cb = Transaction {
             kind: TxKind::Coinbase { height },
             inputs: vec![],
             outputs: vec![TxOutput {
-                amount: block_reward(height),
+                amount: block_reward(height).saturating_add(fees),
                 lock: OutputLock::PubKeyHash(pool_addr),
             }],
         };
-        let txs = vec![cb];
+        let mut txs = vec![cb];
+        txs.extend(included);
         let merkle_root = compute_merkle_root(&txs);
         let msg = PoolMessage::WorkTemplate {
             height,
@@ -158,35 +231,57 @@ async fn handle_worker(
                     writer.write_all(format!("{s}\n").as_bytes()).await?;
                     continue;
                 }
-                let mut share_header = header.clone();
-                share_header.difficulty_target = make_share_target(&current_net_target);
-                let res = match verify_pouw_certificate(&share_header) {
-                    Ok(()) => {
-                        let (ws, ts) = {
-                            let mut acc = accounting.lock().unwrap();
-                            let entry = acc.shares.entry(worker_addr_hex.clone()).or_insert(0);
-                            *entry += 1;
-                            let ws = *entry;
-                            acc.total_shares += 1;
-                            (ws, acc.total_shares)
-                        };
-                        if header.pouw_cert.work_hash <= current_net_target {
-                            let mut net_header = header;
-                            net_header.difficulty_target = current_net_target;
-                            let block = Block {
-                                header: net_header,
-                                txs: current_txs.clone(),
-                            };
-                            if state.store.commit_block(&block).is_ok() {
-                                accounting.lock().unwrap().blocks_found += 1;
-                                let _ = state.gossip_tx.send(P2pMessage::NewBlock(Box::new(block)));
+                let share_target = make_share_target(&current_net_target);
+                let res = match verify_pouw_work(&header) {
+                    Ok(work_hash) => {
+                        if work_hash > share_target {
+                            let acc = accounting.lock().unwrap();
+                            PoolMessage::ShareResult {
+                                accepted: false,
+                                reason: "share does not meet share target".to_string(),
+                                worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
+                                total_shares: acc.total_shares,
                             }
-                        }
-                        PoolMessage::ShareResult {
-                            accepted: true,
-                            reason: "ok".to_string(),
-                            worker_shares: ws,
-                            total_shares: ts,
+                        } else {
+                            let (ws, ts) = {
+                                let mut acc = accounting.lock().unwrap();
+                                let entry = acc.shares.entry(worker_addr_hex.clone()).or_insert(0);
+                                *entry += 1;
+                                let ws = *entry;
+                                acc.total_shares += 1;
+                                if let Err(e) = acc.save(&shares_path) {
+                                    eprintln!("Pool: failed to persist shares: {e}");
+                                }
+                                (ws, acc.total_shares)
+                            };
+                            if work_hash <= current_net_target {
+                                // Header already commits to the network target, so submit as-is.
+                                let block = Block {
+                                    header,
+                                    txs: current_txs.clone(),
+                                };
+                                match state.store.commit_block(&block) {
+                                    Ok(()) => {
+                                        state.on_block_committed(&block);
+                                        let mut acc = accounting.lock().unwrap();
+                                        acc.blocks_found += 1;
+                                        let _ = acc.save(&shares_path);
+                                        drop(acc);
+                                        let _ = state
+                                            .gossip_tx
+                                            .send(P2pMessage::NewBlock(Box::new(block)));
+                                    }
+                                    Err(e) => {
+                                        eprintln!("Pool: block candidate rejected: {e}");
+                                    }
+                                }
+                            }
+                            PoolMessage::ShareResult {
+                                accepted: true,
+                                reason: "ok".to_string(),
+                                worker_shares: ws,
+                                total_shares: ts,
+                            }
                         }
                     }
                     Err(e) => {
@@ -219,7 +314,7 @@ pub async fn run_pool_miner(
     worker_addr_hex: String,
     backend: Arc<ComputeBackend>,
 ) -> Result<()> {
-    let stream = TcpStream::connect(&pool_addr).await?;
+    let stream = AsyncTcpStream::connect(&pool_addr).await?;
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
@@ -237,10 +332,10 @@ pub async fn run_pool_miner(
                 height,
                 prev_hash,
                 merkle_root,
+                difficulty_target,
                 share_target,
                 matrix_dim,
                 mode,
-                ..
             } => {
                 let b = Arc::clone(&backend);
                 let header = tokio::task::spawn_blocking(move || {
@@ -248,6 +343,8 @@ pub async fn run_pool_miner(
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
+                    // The header commits to the network target; the easier share
+                    // target only decides when to stop searching.
                     mine_header(
                         &b,
                         MineParams {
@@ -255,9 +352,10 @@ pub async fn run_pool_miner(
                             prev_hash,
                             merkle_root,
                             timestamp: ts,
-                            difficulty_target: share_target,
+                            difficulty_target,
                             mode,
                             matrix_dim,
+                            accept_target: Some(share_target),
                         },
                     )
                 })
@@ -284,6 +382,114 @@ pub async fn run_pool_miner(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PoolSharesFile {
+    shares: HashMap<String, u64>,
+    total_shares: u64,
+}
+
+#[derive(Deserialize)]
+struct PoolUtxo {
+    outpoint: utxo::OutPoint,
+    output: TxOutput,
+}
+
+fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
+    let body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))?;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr)?;
+    stream.write_all(req.as_bytes())?;
+    let mut resp_str = String::new();
+    stream.read_to_string(&mut resp_str)?;
+    let resp_body = resp_str
+        .split("\r\n\r\n")
+        .nth(1)
+        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
+    let v: Value = serde_json::from_str(resp_body)?;
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        anyhow::bail!("RPC error: {err}");
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Pay pool workers pro-rata from the pool address's spendable UTXOs.
+pub fn run_pool_payout(
+    rpc: &str,
+    pool_key: &SigningKey,
+    shares_path: &Path,
+    fee: u64,
+    min_payout: u64,
+) -> Result<()> {
+    let pool_addr = pubkey_hash(&pool_key.verifying_key().to_bytes());
+    let shares: PoolSharesFile = serde_json::from_slice(&std::fs::read(shares_path)?)?;
+    ensure!(shares.total_shares > 0, "no shares recorded yet");
+
+    let raw = rpc_call(rpc, "getutxos", json!([hex::encode(pool_addr)]))?;
+    let entries: Vec<PoolUtxo> = serde_json::from_value(raw)?;
+    let mut inputs = Vec::new();
+    let mut balance = 0u64;
+    for e in entries {
+        if matches!(e.output.lock, OutputLock::PubKeyHash(_)) {
+            balance = balance.saturating_add(e.output.amount);
+            inputs.push(TxInput {
+                prev_out: e.outpoint,
+                pubkey: [0; 32],
+                signature: vec![],
+            });
+        }
+    }
+    ensure!(
+        balance > fee,
+        "pool balance {balance} does not cover fee {fee}"
+    );
+
+    let payouts = split_payouts(
+        &shares.shares,
+        shares.total_shares,
+        balance - fee,
+        min_payout,
+    );
+    ensure!(!payouts.is_empty(), "nothing to pay out");
+
+    let mut outputs = Vec::new();
+    let mut paid = 0u64;
+    for (addr_hex, amount) in &payouts {
+        let addr: [u8; 32] = hex::decode(addr_hex)?
+            .try_into()
+            .map_err(|_| anyhow!("worker address must be 32 bytes hex"))?;
+        outputs.push(TxOutput {
+            amount: *amount,
+            lock: OutputLock::PubKeyHash(addr),
+        });
+        paid = paid.saturating_add(*amount);
+    }
+    let change = balance - paid - fee;
+    if change > 0 {
+        outputs.push(TxOutput {
+            amount: change,
+            lock: OutputLock::PubKeyHash(pool_addr),
+        });
+    }
+
+    let mut tx = Transaction {
+        kind: TxKind::Transfer,
+        inputs,
+        outputs,
+    };
+    tx.sign_all(pool_key);
+    let res = rpc_call(rpc, "sendrawtx", json!([tx]))?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +500,25 @@ mod tests {
         net[0] = 0x10;
         let share = make_share_target(&net);
         assert!(share > net);
+    }
+
+    #[test]
+    fn test_split_payouts_pro_rata_with_dust_drop() {
+        let mut shares = HashMap::new();
+        shares.insert("aa".to_string(), 1);
+        shares.insert("bb".to_string(), 3);
+
+        // 1000 split 1:3.
+        let payouts = split_payouts(&shares, 4, 1000, 1);
+        assert_eq!(
+            payouts,
+            vec![("aa".to_string(), 250), ("bb".to_string(), 750)]
+        );
+
+        // Worker "aa" is below the dust threshold and is dropped.
+        let payouts = split_payouts(&shares, 4, 1000, 300);
+        assert_eq!(payouts, vec![("bb".to_string(), 750)]);
+
+        assert!(split_payouts(&shares, 0, 1000, 1).is_empty());
     }
 }

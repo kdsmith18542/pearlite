@@ -151,8 +151,12 @@ pub fn compute_spot_check_dot(a: &[i8], b: &[i8], dim: u32, row: u32, col: u32) 
     acc
 }
 
-/// Verify a block header's PoUW certificate in O(N * SPOT_CHECK_COUNT) time.
-pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
+/// Verify a block header's PoUW certificate in O(N * SPOT_CHECK_COUNT) time,
+/// without enforcing the difficulty target. Returns the recomputed `work_hash`.
+///
+/// Used for pool share validation, where a share must be a genuine PoUW output
+/// but need not meet the network difficulty.
+pub fn verify_pouw_work(header: &BlockHeader) -> Result<Hash> {
     let cert = &header.pouw_cert;
     ensure!(cert.matrix_dim > 0, "matrix_dim must be > 0");
     ensure!(
@@ -163,10 +167,6 @@ pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
     let seed = header.work_seed();
     let expected_work_hash = compute_work_hash(&seed, &cert.output_commitment);
     ensure!(cert.work_hash == expected_work_hash, "work_hash mismatch");
-    ensure!(
-        cert.work_hash <= header.difficulty_target,
-        "work_hash does not meet difficulty target"
-    );
 
     let expected_indices = derive_spot_check_indices(
         &seed,
@@ -190,6 +190,16 @@ pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
         );
     }
 
+    Ok(expected_work_hash)
+}
+
+/// Verify a block header's PoUW certificate in O(N * SPOT_CHECK_COUNT) time.
+pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
+    let work_hash = verify_pouw_work(header)?;
+    ensure!(
+        work_hash <= header.difficulty_target,
+        "work_hash does not meet difficulty target"
+    );
     Ok(())
 }
 

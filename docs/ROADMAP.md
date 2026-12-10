@@ -25,7 +25,7 @@
 - [x] **4× `i8` Packing (`extractBits`):** Matrices upload as packed `u32` words (4× `i8` each) and are unpacked in-kernel.
 - [x] **Optional CUDA Backend:** Feature-gated `cuda` backend (`nvcc` + `__dp4a`) in `crates/pouw-miner/src/gemm_cuda.cu`; `559-576 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match.
 - [ ] **Optional ROCm/HIP Backend:** AMD equivalent of the CUDA path behind a feature flag.
-- [x] **Stratum-PoUW Pool Protocol:** Pool server (`node pool`) + worker miner (`node pool-mine`) in `crates/node/src/pool.rs` with work-template validation, share accounting, and block submission.
+- [x] **Stratum-PoUW Pool Protocol:** Pool node (`node pool`, full P2P + JSON-RPC + pool), worker miner (`node pool-mine`), and pro-rata payout (`node pool-payout`) in `crates/node/src/pool.rs`. Shares persist to `<data_dir>.pool.shares.json` across restarts; templates include mempool txs and claim their fees.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
