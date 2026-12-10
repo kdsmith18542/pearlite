@@ -85,5 +85,7 @@ rewards unlock after 720 blocks.
       on both nodes).
 - [ ] Pool restart keeps shares; a payout from unlocked rewards is mined.
 - [ ] Testnet genesis hash, seed endpoint and reset policy published.
+- [ ] Homepage and pool page live over HTTPS, with connection instructions and
+      payout rules ([ROADMAP.md](ROADMAP.md) phase 3.7).
 - [x] Testnet labelled **unaudited and non-incentivized** until the audit lands
       (explorer badge and notice on every page).

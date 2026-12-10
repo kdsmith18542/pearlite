@@ -27,7 +27,7 @@
 - [x] **Tiled WGSL kernel:** shared-memory tiling with register blocking and packed `i8` uploads (286 GOPS at 512×512 on a GTX 1080, bit-exact).
 - [x] **Optional CUDA backend:** feature-gated `__dp4a` kernel (645 GOPS at 512×512 on a GTX 1080, bit-exact).
 - [ ] **Optional ROCm/HIP backend:** deferred until AMD hardware is available to build and verify it.
-- [x] **Stratum-PRLT pool:** `node pool`, `node pool-mine` and `node pool-payout` (`crates/node/src/pool.rs`). Shares are fully re-executed and replay-protected; payouts pay only shares earned since the last mined payout, and an optional pool fee goes to a separate operator address.
+- [x] **Stratum-PRLT pool:** `node pool`, `node pool-mine` and `node pool-payout` (`crates/node/src/pool.rs`). Shares are fully re-executed and replay-protected. Each found block is recorded with the shares that earned it, and its reward is paid to those shares once the 720-block lock ends; an optional pool fee goes to a separate operator address.
 - [x] **Explorer:** `GET /` serves a self-contained explorer backed by `getchainstats`, `getblockhash`, `gettransaction` and `getaddresshistory`. Operator guide: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Phase 3.5: Consensus hardening (done)
@@ -48,6 +48,17 @@
 - [x] **GTX 1080 floor card and PRLT H/s unit:** [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 - [x] **VRAM policy:** 512 MB consensus working set; jobs declare `min_vram_mb` and miners skip jobs above their budget.
 - [ ] **Cross-vendor tensor path:** optional, only if bit-exact; waiting on AMD and Intel hardware.
+
+## Phase 3.7: Public web presence (planned, before the testnet is announced)
+
+Served by the same host as the pool and explorer, behind the reverse proxy.
+
+- [ ] **Domain and TLS:** HTTPS for the site and explorer; DNS names for the P2P seeds and the pool endpoint.
+- [ ] **Homepage:** a static page explaining what Pearlite is (GPU proof of work with verifiable INT8 compute jobs), its testnet status, and links to the explorer, pool page, repository and docs. Wording follows the naming rules in [ARCHITECTURE.md](../ARCHITECTURE.md) section 2.5.
+- [ ] **Pool page:** how to connect (`pool-mine --pool <host>:<port>`), supported hardware, and the payout rules: per-block rounds, 720-block lock, minimum payout, opt-in fee and payout schedule.
+- [ ] **Pool statistics:** a read-only `getpoolstats` RPC (workers, pool share rate, blocks found, rounds awaiting unlock, next unlock height, recent payouts) shown on the pool page. It must not expose worker connection details.
+- [ ] **Per-worker lookup:** a worker enters an address to see its shares, credited rounds, amount owed and paid outputs.
+- [ ] **Explorer link:** link the explorer and pool page from the README once TLS is live.
 
 ## Phase 4: Audit, public testnet and fair-launch mainnet
 
