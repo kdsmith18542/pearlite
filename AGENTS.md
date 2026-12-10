@@ -7,13 +7,13 @@ Pearlite (`PRLT`) is a Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Lay
 - **Always pass `-j 8`** to Cargo build/clippy/test commands to avoid excessive CPU heat:
   ```bash
   cargo fmt --all -- --check
-  cargo clippy -j 8 --workspace --all-targets -- -D warnings
-  cargo test -j 8 --workspace
+  cargo clippy -j 8 --locked --workspace --all-targets -- -D warnings
+  cargo test -j 8 --locked --workspace
   ```
 
 ## Workspace Crates
-- `crates/utxo` — UTXO types, `Ed25519` signatures, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants.
-- `crates/consensus` — Block headers, deterministic `INT8 × INT8 → INT32` matrix generation, $O(N)$ spot-check verification, LWMA difficulty retargeting, and smooth per-block emission.
+- `crates/utxo` — UTXO types, ML-DSA-44 (FIPS 204) signatures with legacy Ed25519 sunset, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants.
+- `crates/consensus` — Block headers, deterministic `INT8 × INT8 → INT32` matrix generation, $O(N)$ spot-check verification, canonical binary hashing, integer LWMA/emission, and proved job execution.
 - `crates/pouw-miner` — Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel (`gemm_int8.wgsl`), CPU fallback, and mining/benchmarking helpers.
 - `crates/storage` — Persistent `redb` chain & UTXO storage (`ChainStore`).
 - `crates/node` — Full node (`run`), JSON-RPC server, P2P block/tx gossip, local `devnet`, and GPU `bench`.

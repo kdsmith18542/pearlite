@@ -19,7 +19,7 @@
 - [x] **Node/P2P Job Payload Registry:** JSON-RPC (`submitjobpayload`, `getjobs`, `getutxos`) and P2P gossip (`NewJobPayload`) for distributing job inputs/weights.
 - [x] **External Model Registry (IPFS / Blob Store):** Content-addressed `BlobStore` (`crates/storage/src/blobs.rs`, BLAKE3-keyed) with `putblob` / `getblob` JSON-RPC streaming for large model weights and job inputs.
 - [x] **Automated Challenge Watcher:** Background verifier daemon (`crates/node/src/watcher.rs`) that re-executes `JobClaim`s and broadcasts `ChallengeTx` on mismatch.
-- [x] **Job-Priority Block Weight:** `consensus::block_work` gives `PaidJob` blocks a 2× work-credit bonus over `FallbackGemm`, so verified AI compute is preferred under the heaviest-work rule.
+- [x] **PoW-Only Chain Weight:** `consensus::block_work` ignores `mode`; `PaidJob` is a validated label bound into `work_seed` and must contain a matching `JobClaim`.
 - [x] **Full-Computation Verification:** `consensus::verify_pouw_full` recomputes the complete `INT8` GEMM and compares `BLAKE3(C)` to the certificate commitment. It runs on every block commit and reorg by default, and `node verify` re-audits historical chains.
 - [x] **Bonded Block-Reward Challenge Game:** Every mined coinbase is locked as `BlockReward` for `CHALLENGE_WINDOW` blocks. Any verifier can publish a `BlockChallenge` tx that consensus accepts only after re-executing the challenged block and confirming its commitment is forged (`consensus::commitment_is_forged`); the bond is then paid to the challenger. `node run --light-verify` disables per-block O(N³) checks and relies on this game, so the mechanism scales to large `POUW_MATRIX_DIM`.
 
@@ -35,41 +35,49 @@
 Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md). Must land before the Phase 4 public testnet.
 
 **Landed since the plan was written** (see IMPROVEMENT_PLAN "Status" column):
-- Pool share **replay** is fixed: workers randomise `nonce_start` and the pool rejects duplicate `work_hash` (`is_new_share`). Spot-check-only **forgery** is still open.
+- Pool share **replay** is fixed: workers randomise `nonce_start` and the pool rejects duplicate `work_hash` (`is_new_share`).
+- Pool share **forgery** is fixed: shares are fully re-executed (`verify_share` → `verify_pouw_full_work`), not spot-check-only.
+- **ML-DSA-44 signatures** are live: `PqcHash` locks, `sig_type`, ML-DSA key files, and Ed25519 sunset at height 1.
+- **Integer emission + LWMA 60 + full 256-bit targets** are implemented; consensus has no `f32`/`f64`.
+- **Canonical binary encoding** covers `txid`, `signing_digest`, `block_hash`, and `work_seed`; `mode`/`matrix_dim` are bound into the work seed.
+- **Timestamp rules** (median-time-past + 2 h future drift) and the **720-block challenge window** are enforced in `commit_block` and reorg.
+- **Job claims are proved**: the chain re-executes the on-chain payload, checks every layer root, and only accepts a challenge after a proven mismatch; challenger bond required.
+- **Fee market / DoS limits**: 2 MB block cap, 100 job txs, 1 nacre/byte relay floor, fee-rate ordering, mempool count/byte caps with eviction, per-peer throttle.
+- **`Cargo.lock` is tracked** and CI builds/tests with `--locked`.
 - `consensus::DECIMALS`/`BASE_UNITS_PER_PRLT` are explicit (6), exposed via RPC, and the explorer formats from them.
 - An **emission-sum test** now pins the current curve (10-year band) so T1 can't drift silently.
 - Write RPC (`sendrawtx`, `submitjobpayload`, `putblob`) is loopback-only, and `--public-rpc` is a dedicated **read-only** listener so a reverse proxy cannot relay writes.
 
 **P0 — consensus bugs**
-- [ ] **Remove `PaidJob` 2× fork-choice weight (DECIDED: keep label, validate it):** chain weight = PoW only; bind all `pouw_cert` fields (incl. `mode`) into `work_seed()` so mined headers can't be relabeled; require exactly one matching `JobClaim` spending `job_txid` with the same `output_hash`.
-- [ ] **PQC signatures (ML-DSA-44):** add `PqcHash` lock + `sig_type`, verify with FIPS 204; wallet generates PQC keys; flag height disables Ed25519. Hashes stay BLAKE3.
-- [ ] **Proved job challenges:** consensus must re-execute (per-layer Merkle commitments + single-layer fraud proof) instead of accepting any `actual_output_hash != claimed_output_hash`; add miner claim bonds and challenger bonds; require output data availability.
-- [ ] **No floating point in consensus:** integer emission and integer LWMA (replace `f64::powf` and the `f64` retarget ratio).
-- [ ] **Canonical binary encoding** for headers/txs (replace `serde_json` hashing).
-- [ ] **Full 256-bit targets and chain work** (replace top-64-bit approximation).
-- [ ] **Timestamp rules:** median-time-past lower bound and future-drift limit.
-- [ ] **Longer `CHALLENGE_WINDOW`** (hours to days) for `BlockReward` bonds and job claims.
+- [x] **`PaidJob` weight removed (label kept + validated):** chain weight = PoW only; `mode`/`matrix_dim` bound into `work_seed()`; a `PaidJob` header must contain exactly one matching `JobClaim` spending `job_txid` with the same `output_hash`. Regression: `test_paid_job_relabel_is_rejected_at_commit`.
+- [x] **PQC signatures (ML-DSA-44):** `PqcHash` lock + `sig_type`, FIPS 204 verification, ML-DSA key files/wallet, Ed25519 sunset at height 1. Hashes stay BLAKE3. Tests: invalid ML-DSA and legacy Ed25519 spends rejected.
+- [x] **Proved job challenges:** `JobClaim` commits per-layer roots; the chain re-executes the on-chain payload and checks every root; a `Challenge` is accepted only after a proven layer mismatch. The claim is the miner bond and the challenger must add `MIN_CHALLENGE_BOND`; a missing payload is a consensus error. Full nodes also reject forged claims at commit; light nodes use the watcher challenge path.
+- [x] **No floating point in consensus:** fixed-point integer emission (347 start, 30k ramp, 10 PRLT tail) and integer LWMA 60 with `U256`/`U512`. `grep -rn "f32\|f64" crates/consensus crates/utxo crates/storage` is empty.
+- [x] **Canonical binary encoding** for headers/txs (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`); `serde_json` remains only as a storage/transport format, never for hashing.
+- [x] **Full 256-bit targets and chain work** (`U256` work, `U512` retarget; low bytes participate in the LWMA test).
+- [x] **Timestamp rules:** 11-header median-time-past lower bound and +2 h future-drift limit in `commit_block` and reorg.
+- [x] **`CHALLENGE_WINDOW = 720`** (12 h at 60 s) for `BlockReward` bonds and job claims; pool payouts spend only matured outputs.
 
 **P1 — economics & pool**
 - [x] **Pool share replay:** reject duplicate submitted headers and randomise the worker nonce start (`crates/node/src/pool.rs`).
-- [ ] **Pool share forgery:** fully verify shares (`verify_pouw_full`) or a random sample with bans, not spot checks only.
+- [x] **Pool share forgery:** every share is fully re-executed (`verify_share` → `verify_pouw_full_work`). Regression: `test_forged_share_is_rejected_by_full_verification`.
 - [x] **T1–T8 tokenomics DECIDED** (code pending): 1B cap / ~347 PRLT start; 10 PRLT tail; 30k-block ramp; LWMA 60 + timestamp rules; 2 MB / 100 jobs / 1 unit-per-byte fees, fee-rate ordering; 5% job burn after P0.1; `CHALLENGE_WINDOW` 720; 6 decimals; no treasury, opt-in 1% pool fee. Details in IMPROVEMENT_PLAN §P1-Tokenomics.
-- [ ] **T1–T8 implement:** raise start reward to ~347 PRLT, add 10 PRLT tail + 30k ramp + 5% burn, LWMA 60, timestamp rules, fee market, 720-block lock, retarget emission test to 1B.
+- [x] **T1–T8 implement:** 347 PRLT start, 10 PRLT tail, 30k ramp, 5% job burn, LWMA 60, timestamp rules, 2 MB/100-job caps, 1 nacre/byte relay floor + fee-rate ordering, 720-block lock, integer emission test to the 1B band. Pool fee defaults to 1% (`--pool-fee-bps`).
 
 **P2 — useful, GPU-bound work**
 - [ ] **INT8 Komargodski–Weinstein PoUW (research vision only — never "cuPOW")** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from our **forge transcript ticket** (Pearlite-native name for the transcript lottery), consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
-- [ ] **Integer-only inference spec** (fixed-point nonlinearities) before accepting non-GEMM paid jobs.
-- [ ] **GTX 1080 floor card:** consensus requires only `INT8 × INT8 → INT32`; every PoW parameter change publishes GTX 1080 Vulkan + CUDA benchmarks.
-- [ ] **Two-tier VRAM rule:** mining working set ≤ 512 MB by consensus (with a test), so 4–6 GB cards stay eligible; paid jobs declare `min_vram_mb` in `JobEscrow` and miners only take jobs that fit (6 GB default policy leaves ~2 GB headroom on 8 GB cards).
-- [ ] **Hashrate unit (1 H = one INT8 MAC):** per-GPU H/s in miner console and `node bench`, `getnetworkhashps` from difficulty, pool reported vs effective hashrate, temps/power/H-per-watt where available; document the unit in HARDWARE_COMPATIBILITY.md.
+- [x] **Integer-only inference spec:** [INFERENCE_SPEC.md](INFERENCE_SPEC.md) defines `i8`/`i32` arithmetic, requantisation, allowed nonlinearities, and the GEMM-only gate.
+- [x] **GTX 1080 floor card:** consensus requires only `INT8 × INT8 → INT32`; measured Vulkan/CUDA numbers and the benchmark-honesty rule are in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
+- [x] **Two-tier VRAM rule:** `MAX_MINING_WORKING_SET_BYTES = 512 MB` with a test; `JobEscrow.min_vram_mb` + `node run --vram-mb` (6 GB default) make miners skip jobs that do not fit.
+- [x] **Hashrate unit (1 H = one INT8 MAC):** `node bench` prints PRLT H/s, `getnetworkhashps` derives it from the tip target, and [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) defines the unit.
 - [ ] **Pascal `dp4a` kernel optimization:** ~559 GOPS today vs ~35 TOPS theoretical on GTX 1080; also try WGSL `dot4I8Packed` if `wgpu` exposes it.
-- [ ] **Pascal driver/toolkit pinning:** document NVIDIA R580 legacy driver (last branch with Pascal) and a CUDA toolkit that still targets `sm_61`.
-- [ ] **Cross-vendor tensor path:** evaluate Vulkan cooperative matrix; ROCm/HIP and Intel backends alongside CUDA.
+- [x] **Pascal driver/toolkit pinning:** R580 legacy + `sm_61` toolkit guidance recorded in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
+- [ ] **Cross-vendor tensor path:** evaluated in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md); optional only if bit-exact. ROCm/HIP remains blocked on AMD hardware.
 
 **P3 — docs & positioning**
-- [ ] **Correct PIP-3 claims:** draft status, certificate-version wording, disputed GPU list; cite sources; source or soften "Plonky2 ZK tax" and "`noise_rank` exploit" claims.
-- [ ] **Hardware table honesty:** "Expected" until benchmarked on real cards.
-- [ ] **Wording:** "GPU PoW + verifiable INT8 compute marketplace" until the P2 redesign lands; check `PRLT` vs `PRL` name/trademark risk.
+- [x] **Correct PIP-3 claims:** draft status, certificate-version wording, and the disputed GPU list are qualified/cited; unsourced "ZK tax" and "`noise_rank` exploit" claims are softened in IMPROVEMENT_PLAN §P3.
+- [x] **Hardware table honesty:** measured vs expected is explicit in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md); unmeasured rows stay "Expected".
+- [x] **Wording:** "GPU PoW + verifiable INT8 compute marketplace" is the current positioning; `PRLT` vs `PRL` remains a pre-launch trademark check.
 
 ## Phase 3.6: Hosted Pool & Explorer (done)
 - [x] **Single-VPS deployment:** `pearlite-pool.service` on an a small VPS serving P2P `9333`, pool `9340`, public read-only RPC `9334` behind nginx, and the built-in explorer at `/`.
@@ -79,10 +87,10 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 
-**Entry criteria** (all must hold before opening the testnet):
-- [ ] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
-- [ ] **P1** closed, or each remaining item accepted in writing with rationale.
-- [ ] Genesis parameters frozen: supply, emission schedule, decimals, `CHALLENGE_WINDOW`, block time, `POUW_MATRIX_DIM`.
+**Entry criteria** (all must hold before opening the testnet; full scope in [AUDIT_SCOPE.md](AUDIT_SCOPE.md)):
+- [x] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
+- [x] **P1** closed (pool forgery, mempool/P2P limits, `Cargo.lock`/`--locked`, T1–T8).
+- [ ] Genesis parameters frozen: supply, emission schedule, decimals, `CHALLENGE_WINDOW`, block time, `POUW_MATRIX_DIM` (code defaults are in place; freeze at launch).
 - [ ] `node verify` passes on the full chain; reorg, restart and pool-restart drills documented.
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 

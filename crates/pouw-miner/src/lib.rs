@@ -1,12 +1,13 @@
 use anyhow::Result;
 use consensus::{
     compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
-    BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
+    hash_i32_output, BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
 };
-use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::Instant;
 use utxo::Hash;
+
+pub use consensus::ComputeJobPayload;
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -378,11 +379,7 @@ pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader 
         let (a, b) = generate_matrices(&seed, matrix_dim);
         let c = backend.gemm_int8(&a, &b, matrix_dim);
 
-        let mut h = blake3::Hasher::new();
-        for v in &c {
-            h.update(&v.to_le_bytes());
-        }
-        let commitment = *h.finalize().as_bytes();
+        let commitment = hash_i32_output(&c);
         let work_hash = compute_work_hash(&seed, &commitment);
 
         if work_hash <= accept {
@@ -453,50 +450,25 @@ pub fn verify_pouw_full(_backend: &ComputeBackend, header: &consensus::BlockHead
     consensus::verify_pouw_full(header)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ComputeJobPayload {
-    pub dim: u32,
-    pub layers: u32,
-    pub weights_a: Vec<i8>,
-    pub input_b: Vec<i8>,
-}
-
-impl ComputeJobPayload {
-    pub fn model_hash(&self) -> Hash {
-        let mut h = blake3::Hasher::new();
-        h.update(&self.dim.to_le_bytes());
-        h.update(&self.layers.to_le_bytes());
-        let bytes: &[u8] = bytemuck::cast_slice(&self.weights_a);
-        h.update(bytes);
-        *h.finalize().as_bytes()
-    }
-
-    pub fn input_hash(&self) -> Hash {
-        let bytes: &[u8] = bytemuck::cast_slice(&self.input_b);
-        *blake3::hash(bytes).as_bytes()
-    }
-}
-
 /// Execute a multi-layer deterministic INT8 compute job on the active GPU/CPU backend.
-/// Returns `(output_hash, final_output_i32)`.
+/// Returns `(output_hash, final_output_i32, per_layer_roots)`.
 pub fn execute_compute_job(
     backend: &ComputeBackend,
     payload: &ComputeJobPayload,
-) -> (Hash, Vec<i32>) {
+) -> (Hash, Vec<i32>, Vec<Hash>) {
     let mut current_b = payload.input_b.clone();
+    let mut layer_roots = Vec::with_capacity(payload.layers as usize);
     let mut last_c = Vec::new();
     let layers = payload.layers.max(1);
 
     for _ in 0..layers {
         last_c = backend.gemm_int8(&payload.weights_a, &current_b, payload.dim);
+        layer_roots.push(hash_i32_output(&last_c));
         current_b = last_c.iter().map(|&v| (v >> 8) as i8).collect();
     }
 
-    let mut h = blake3::Hasher::new();
-    for v in &last_c {
-        h.update(&v.to_le_bytes());
-    }
-    (*h.finalize().as_bytes(), last_c)
+    let output_hash = *layer_roots.last().expect("layers > 0");
+    (output_hash, last_c, layer_roots)
 }
 
 #[cfg(test)]
@@ -580,9 +552,12 @@ mod tests {
             weights_a: a,
             input_b: b,
         };
-        let (gpu_hash, gpu_out) = execute_compute_job(&backend, &payload);
-        let (cpu_hash, cpu_out) = execute_compute_job(&ComputeBackend::CpuFallback, &payload);
+        let (gpu_hash, gpu_out, gpu_roots) = execute_compute_job(&backend, &payload);
+        let (cpu_hash, cpu_out, cpu_roots) =
+            execute_compute_job(&ComputeBackend::CpuFallback, &payload);
         assert_eq!(gpu_hash, cpu_hash);
         assert_eq!(gpu_out, cpu_out);
+        assert_eq!(gpu_roots, cpu_roots);
+        assert_eq!(gpu_hash, *gpu_roots.last().unwrap());
     }
 }

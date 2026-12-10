@@ -233,6 +233,26 @@ fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> R
                 "total_work": total_work,
                 "utxo_count": utxo_count,
                 "peer_count": peers,
+                "mempool_txs": state.mempool.lock().unwrap().len(),
+                "mempool_bytes": state.mempool_bytes(),
+            }))
+        }
+        "getnetworkhashps" => {
+            let Some((height, _, _)) = state.store.tip()? else {
+                return Ok(json!({ "hashps": "0", "unit": "PRLT H/s" }));
+            };
+            let block = state
+                .store
+                .get_block(height)?
+                .ok_or_else(|| anyhow::anyhow!("tip block missing"))?;
+            let expected_attempts = consensus::target_to_work(&block.header.difficulty_target);
+            let secs = state.store.target_block_time()?.max(1) as u128;
+            let hashps = expected_attempts / secs;
+            Ok(json!({
+                "hashps": hashps.to_string(),
+                "unit": "PRLT H/s",
+                "height": height,
+                "target_block_time_secs": secs,
             }))
         }
         "getblock" => {
@@ -312,6 +332,8 @@ fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> R
                 "decimals": consensus::DECIMALS,
                 "peer_count": *state.peer_count.lock().unwrap(),
                 "mempool_size": state.mempool.lock().unwrap().len(),
+                "mempool_bytes": state.mempool_bytes(),
+                "hashrate_unit": "PRLT H/s",
             }))
         }
         "getbalance" => {

@@ -1,6 +1,9 @@
 use anyhow::{ensure, Result};
+use primitive_types::{U256, U512};
 use serde::{Deserialize, Serialize};
-use utxo::{Hash, Transaction};
+use utxo::{canonical_tx_bytes, Hash, Transaction};
+
+pub use utxo::CHALLENGE_WINDOW;
 
 pub const SPOT_CHECK_COUNT: usize = 8;
 
@@ -8,8 +11,32 @@ pub const SPOT_CHECK_COUNT: usize = 8;
 pub const DECIMALS: u32 = 6;
 /// Base units ("nacre") per whole PRLT (`10^DECIMALS`). 1 PRLT = 1,000,000 nacre.
 pub const BASE_UNITS_PER_PRLT: u64 = 1_000_000;
-/// Initial block reward: 50 PRLT in nacre.
-pub const INITIAL_BLOCK_REWARD: u64 = 50 * BASE_UNITS_PER_PRLT;
+/// Initial block reward after the launch ramp: ~347 PRLT in nacre.
+pub const INITIAL_BLOCK_REWARD: u64 = 347 * BASE_UNITS_PER_PRLT;
+/// Permanent tail emission: 10 PRLT per block.
+pub const TAIL_BLOCK_REWARD: u64 = 10 * BASE_UNITS_PER_PRLT;
+/// Reward halves every 2,000,000 blocks (same shape as the original schedule).
+pub const HALVING_INTERVAL_BLOCKS: u64 = 2_000_000;
+/// Linear launch ramp: 0 -> full reward over the first 30,000 blocks.
+pub const LAUNCH_RAMP_BLOCKS: u64 = 30_000;
+
+/// Fixed-point scale for the per-block decay factor.
+const DECAY_SCALE: u128 = 1 << 32;
+/// `round(2^(-1/2,000,000) * 2^32)`, computed offline (no floating point in consensus).
+const DECAY_PER_BLOCK: u128 = 4_294_965_807;
+
+/// Consensus block-size ceiling (canonical encoding, bytes).
+pub const MAX_BLOCK_BYTES: usize = 2_000_000;
+/// Maximum job-related transactions per block.
+pub const MAX_JOB_TXS_PER_BLOCK: usize = 100;
+/// Node policy: minimum relay fee in nacre per canonical byte.
+pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
+/// Reject timestamps more than two hours ahead of local wall clock.
+pub const MAX_FUTURE_DRIFT_SECS: u64 = 2 * 60 * 60;
+/// Median-time-past window (11 headers, Bitcoin-style).
+pub const MEDIAN_TIME_PAST_WINDOW: usize = 11;
+/// Consensus-fixed mining working-set ceiling (two INT8 matrices + INT32 output).
+pub const MAX_MINING_WORKING_SET_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PouwMode {
@@ -50,30 +77,133 @@ pub struct Block {
     pub txs: Vec<Transaction>,
 }
 
-impl BlockHeader {
-    /// Hash of header fields excluding `pouw_cert`, used to seed the deterministic GEMM workload.
-    pub fn work_seed(&self) -> Hash {
-        let mut h = blake3::Hasher::new();
-        h.update(&self.height.to_le_bytes());
-        h.update(&self.prev_hash);
-        h.update(&self.merkle_root);
-        h.update(&self.timestamp.to_le_bytes());
-        h.update(&self.difficulty_target);
-        h.update(&self.nonce.to_le_bytes());
-        *h.finalize().as_bytes()
-    }
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
 
-    pub fn block_hash(&self) -> Hash {
-        let bytes = serde_json::to_vec(self).expect("header serialization cannot fail");
-        *blake3::hash(&bytes).as_bytes()
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_hash(out: &mut Vec<u8>, hash: &Hash) {
+    out.extend_from_slice(hash);
+}
+
+fn encode_mode(out: &mut Vec<u8>, mode: &PouwMode) {
+    match mode {
+        PouwMode::FallbackGemm => out.push(0),
+        PouwMode::PaidJob {
+            job_txid,
+            output_hash,
+        } => {
+            out.push(1);
+            put_hash(out, job_txid);
+            put_hash(out, output_hash);
+        }
     }
 }
 
-/// Smooth per-block decay emission (no discrete halving cliffs).
+impl BlockHeader {
+    /// Hash of the header fields and the work-defining certificate fields
+    /// (`mode`, `matrix_dim`) that select the deterministic GEMM workload.
+    ///
+    /// Committing to `mode` prevents relabelling a mined `FallbackGemm` header as
+    /// `PaidJob`; the certificate's output-derived fields cannot be part of the
+    /// seed because they are computed from it.
+    pub fn work_seed(&self) -> Hash {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PRLT-WORK-SEED-V1");
+        put_u64(&mut out, self.height);
+        put_hash(&mut out, &self.prev_hash);
+        put_hash(&mut out, &self.merkle_root);
+        put_u64(&mut out, self.timestamp);
+        put_hash(&mut out, &self.difficulty_target);
+        put_u64(&mut out, self.nonce);
+        encode_mode(&mut out, &self.pouw_cert.mode);
+        put_u32(&mut out, self.pouw_cert.matrix_dim);
+        *blake3::hash(&out).as_bytes()
+    }
+
+    /// Canonical, versioned binary encoding of the complete header.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let cert = &self.pouw_cert;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PRLT-HEADER-V1");
+        put_u64(&mut out, self.height);
+        put_hash(&mut out, &self.prev_hash);
+        put_hash(&mut out, &self.merkle_root);
+        put_u64(&mut out, self.timestamp);
+        put_hash(&mut out, &self.difficulty_target);
+        put_u64(&mut out, self.nonce);
+        encode_mode(&mut out, &cert.mode);
+        put_u32(&mut out, cert.matrix_dim);
+        put_hash(&mut out, &cert.output_commitment);
+        put_u32(&mut out, cert.spot_checks.len() as u32);
+        for check in &cert.spot_checks {
+            put_u32(&mut out, check.row);
+            put_u32(&mut out, check.col);
+            out.extend_from_slice(&check.value.to_le_bytes());
+        }
+        put_hash(&mut out, &cert.work_hash);
+        out
+    }
+
+    pub fn block_hash(&self) -> Hash {
+        *blake3::hash(&self.canonical_bytes()).as_bytes()
+    }
+}
+
+/// Canonical encoded size of a full block (header + transactions).
+pub fn block_size_bytes(block: &Block) -> usize {
+    block.header.canonical_bytes().len()
+        + 4
+        + block
+            .txs
+            .iter()
+            .map(|tx| canonical_tx_bytes(tx).len())
+            .sum::<usize>()
+}
+
+fn fixed_mul(a: u128, b: u128) -> u128 {
+    (a * b) >> 32
+}
+
+fn fixed_pow(mut base: u128, mut exp: u64) -> u128 {
+    let mut acc = DECAY_SCALE;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = fixed_mul(acc, base);
+        }
+        base = fixed_mul(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Integer-only smooth emission: fixed-point per-block decay, a 30k-block
+/// linear launch ramp, and a permanent 10 PRLT tail. No floating point, so every
+/// architecture computes the same reward.
 pub fn block_reward(height: u64) -> u64 {
-    // Decays ~50% over 2,000,000 blocks smoothly.
-    let decay = (height as f64) / 2_000_000.0;
-    ((INITIAL_BLOCK_REWARD as f64) * 0.5_f64.powf(decay)).max(1.0) as u64
+    let factor = fixed_pow(DECAY_PER_BLOCK, height);
+    let decayed = ((INITIAL_BLOCK_REWARD as u128 * factor) >> 32) as u64;
+    let reward = decayed.max(TAIL_BLOCK_REWARD);
+    if height < LAUNCH_RAMP_BLOCKS {
+        ((reward as u128 * height as u128) / LAUNCH_RAMP_BLOCKS as u128) as u64
+    } else {
+        reward
+    }
+}
+
+/// Analytic integer upper bound for cumulative decay emission before the tail:
+/// `initial * scale / (scale - decay)`. Used by the supply test.
+pub fn decay_curve_total() -> u128 {
+    (INITIAL_BLOCK_REWARD as u128 * DECAY_SCALE) / (DECAY_SCALE - DECAY_PER_BLOCK)
+}
+
+/// Sum of the decayed (non-tail) curve over `blocks` blocks, using the closed form.
+pub fn decayed_emission_sum(blocks: u64) -> u128 {
+    let factor = fixed_pow(DECAY_PER_BLOCK, blocks);
+    ((INITIAL_BLOCK_REWARD as u128) * (DECAY_SCALE - factor)) / (DECAY_SCALE - DECAY_PER_BLOCK)
 }
 
 /// Simple Merkle-style root over transaction IDs.
@@ -225,6 +355,19 @@ pub fn gemm_full_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
     c
 }
 
+pub fn hash_i32_output(values: &[i32]) -> Hash {
+    let mut h = blake3::Hasher::new();
+    h.update(b"PRLT-I32-OUTPUT-V1");
+    for v in values {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+fn hash_i32s(values: &[i32]) -> Hash {
+    hash_i32_output(values)
+}
+
 /// Returns `Ok(true)` when the header's claimed commitment does not match the
 /// GEMM output re-executed from its seed — i.e. the miner forged the commitment.
 ///
@@ -238,19 +381,23 @@ pub fn commitment_is_forged(header: &BlockHeader) -> Result<bool> {
     );
     let (a, b) = generate_matrices(&seed, dim);
     let output = gemm_full_cpu(&a, &b, dim);
-    let mut h = blake3::Hasher::new();
-    for v in &output {
-        h.update(&v.to_le_bytes());
-    }
-    let commitment = *h.finalize().as_bytes();
-    Ok(commitment != header.pouw_cert.output_commitment)
+    Ok(hash_i32s(&output) != header.pouw_cert.output_commitment)
+}
+
+/// Full work verification without the network difficulty check. Used by pools:
+/// a share must be a genuine full GEMM under the easier share target.
+pub fn verify_pouw_full_work(header: &BlockHeader) -> Result<Hash> {
+    let work_hash = verify_pouw_work(header)?;
+    ensure!(
+        !commitment_is_forged(header)?,
+        "full GEMM commitment mismatch at height {}",
+        header.height
+    );
+    Ok(work_hash)
 }
 
 /// Full consensus verification: re-execute the entire GEMM and compare the output
 /// commitment, then apply the normal certificate and difficulty checks.
-///
-/// At `POUW_MATRIX_DIM = 64` this costs ~262k MACs, which is affordable for every
-/// node per block, and it removes the forgery gap in the O(N) spot-check path.
 pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
     verify_pouw_certificate(header)?;
     ensure!(
@@ -262,7 +409,7 @@ pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
 }
 
 pub const TARGET_BLOCK_TIME_SECS: u64 = 60;
-pub const LWMA_WINDOW: usize = 10;
+pub const LWMA_WINDOW: usize = 60;
 
 /// Consensus-fixed GEMM dimension for block certificates.
 ///
@@ -270,20 +417,38 @@ pub const LWMA_WINDOW: usize = 10;
 /// while still earning full work credit, and a larger one would inflate credit.
 pub const POUW_MATRIX_DIM: u32 = 64;
 
-/// Approximate cumulative chain work for a given 256-bit target (using top 64 bits).
+/// Cumulative chain work for a 256-bit target: `floor(2^256 / (target + 1))`,
+/// saturating at `u128::MAX` for targets harder than the representable range.
 pub fn target_to_work(target: &Hash) -> u128 {
-    let prefix = u64::from_be_bytes(target[..8].try_into().unwrap()).max(1);
-    u128::MAX / (prefix as u128)
+    let target = U256::from_big_endian(target);
+    let divisor = if target == U256::MAX {
+        U256::MAX
+    } else {
+        target + U256::one()
+    };
+    let work = U256::MAX / divisor;
+    if work > U256::from(u128::MAX) {
+        u128::MAX
+    } else {
+        work.low_u128()
+    }
 }
 
-/// Effective chain work for a block header.
-/// `PaidJob` blocks receive a 2x work-credit bonus to incentivize real AI compute over fallback GEMM.
+/// Effective chain work for a block header. Chain weight is PoW-only: the
+/// `PaidJob` label never earns extra fork-choice weight.
 pub fn block_work(header: &BlockHeader) -> u128 {
-    let base = target_to_work(&header.difficulty_target);
-    match header.pouw_cert.mode {
-        PouwMode::PaidJob { .. } => base.saturating_mul(2),
-        PouwMode::FallbackGemm => base,
+    target_to_work(&header.difficulty_target)
+}
+
+/// Median timestamp of the last 11 headers (median-time-past).
+pub fn median_time_past(headers: &[BlockHeader]) -> Option<u64> {
+    if headers.is_empty() {
+        return None;
     }
+    let start = headers.len().saturating_sub(MEDIAN_TIME_PAST_WINDOW);
+    let mut times: Vec<u64> = headers[start..].iter().map(|h| h.timestamp).collect();
+    times.sort_unstable();
+    Some(times[times.len() / 2])
 }
 
 /// Linearly Weighted Moving Average (LWMA) difficulty retargeting.
@@ -320,131 +485,230 @@ pub fn retarget_difficulty_target(
     }
 
     let expected = (target_block_time_secs.max(1) as u128) * weight_sum;
-    let ratio = ((weighted_solve as f64) / (expected as f64)).clamp(0.5, 2.0);
+    let (num, den) = if weighted_solve.saturating_mul(2) < expected {
+        (1u64, 2u64)
+    } else if weighted_solve > expected.saturating_mul(2) {
+        (2u64, 1u64)
+    } else {
+        (weighted_solve.max(1) as u64, expected.max(1) as u64)
+    };
 
-    let prefix = u64::from_be_bytes(last.difficulty_target[..8].try_into().unwrap()).max(1);
-    let new_prefix = ((prefix as f64) * ratio).clamp(1.0, u64::MAX as f64) as u64;
+    let target = U256::from_big_endian(&last.difficulty_target);
+    let product = U512::from(target) * U512::from(num);
+    let next = product / U512::from(den);
+    let clamped = if next > U512::from(U256::MAX) {
+        U256::MAX
+    } else if next.is_zero() {
+        U256::one()
+    } else {
+        let mut buf = [0u8; 64];
+        next.to_big_endian(&mut buf);
+        U256::from_big_endian(&buf[32..])
+    };
 
-    let mut next = [0xffu8; 32];
-    next[..8].copy_from_slice(&new_prefix.to_be_bytes());
-    next
+    let mut out = [0u8; 32];
+    clamped.to_big_endian(&mut out);
+    out
+}
+
+/// A deterministic multi-layer INT8 compute job payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeJobPayload {
+    pub dim: u32,
+    pub layers: u32,
+    pub weights_a: Vec<i8>,
+    pub input_b: Vec<i8>,
+}
+
+impl ComputeJobPayload {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.dim > 0, "job dimension must be non-zero");
+        ensure!(self.layers > 0, "job must have at least one layer");
+        let expected = (self.dim as usize)
+            .checked_mul(self.dim as usize)
+            .ok_or_else(|| anyhow::anyhow!("job dimension overflow"))?;
+        ensure!(
+            self.weights_a.len() == expected,
+            "weights_a length {} != {}",
+            self.weights_a.len(),
+            expected
+        );
+        ensure!(
+            self.input_b.len() == expected,
+            "input_b length {} != {}",
+            self.input_b.len(),
+            expected
+        );
+        Ok(())
+    }
+
+    pub fn model_hash(&self) -> Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"PRLT-JOB-MODEL-V1");
+        h.update(&self.dim.to_le_bytes());
+        h.update(&self.layers.to_le_bytes());
+        let bytes: Vec<u8> = self.weights_a.iter().map(|&v| v as u8).collect();
+        h.update(&bytes);
+        *h.finalize().as_bytes()
+    }
+
+    pub fn input_hash(&self) -> Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"PRLT-JOB-INPUT-V1");
+        let bytes: Vec<u8> = self.input_b.iter().map(|&v| v as u8).collect();
+        h.update(&bytes);
+        *h.finalize().as_bytes()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobExecution {
+    pub output_hash: Hash,
+    pub output: Vec<i32>,
+    /// One commitment per layer, oldest first.
+    pub layer_roots: Vec<Hash>,
+}
+
+/// Deterministic CPU reference execution of a multi-layer job. Consensus uses
+/// this to prove claims and challenges; GPU miners must match it bit-for-bit.
+pub fn execute_compute_job_cpu(payload: &ComputeJobPayload) -> Result<JobExecution> {
+    payload.validate()?;
+    let mut current_b = payload.input_b.clone();
+    let mut layer_roots = Vec::with_capacity(payload.layers as usize);
+    let mut last_c = Vec::new();
+
+    for _ in 0..payload.layers {
+        last_c = gemm_full_cpu(&payload.weights_a, &current_b, payload.dim);
+        layer_roots.push(hash_i32s(&last_c));
+        current_b = last_c.iter().map(|&v| (v >> 8) as i8).collect();
+    }
+
+    let output_hash = *layer_roots.last().expect("layers > 0");
+    Ok(JobExecution {
+        output_hash,
+        output: last_c,
+        layer_roots,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_wrong_matrix_dim_is_rejected() {
-        let dim = 8u32; // smaller than the consensus dimension: trivial work
-        let mut header = BlockHeader {
-            height: 1,
-            prev_hash: [0u8; 32],
-            merkle_root: [1u8; 32],
-            timestamp: 100,
-            difficulty_target: [0xff; 32],
-            nonce: 0,
-            pouw_cert: PouwCertificate {
-                mode: PouwMode::FallbackGemm,
-                matrix_dim: dim,
-                output_commitment: [0u8; 32],
-                spot_checks: vec![],
-                work_hash: [0u8; 32],
-            },
-        };
-        let err = verify_pouw_certificate(&header).unwrap_err().to_string();
-        assert!(err.contains("matrix_dim"), "unexpected error: {err}");
-        header.pouw_cert.matrix_dim = POUW_MATRIX_DIM;
-        // Now it fails for a different reason (no spot checks), not the dimension.
-        let err = verify_pouw_certificate(&header).unwrap_err().to_string();
-        assert!(!err.contains("matrix_dim"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn test_emission_schedule_totals() {
-        // Current curve: 50 PRLT/block, 60 s blocks, halving every 2,000,000 blocks.
-        assert_eq!(block_reward(0), INITIAL_BLOCK_REWARD);
-        assert_eq!(block_reward(0), 50 * BASE_UNITS_PER_PRLT);
-
-        // Sum the first 10 years (~5,256,000 blocks at 60 s) of base units.
-        // Analytic value is ~120.9M PRLT; keep a 2% band.
-        let mut total: u128 = 0;
-        for height in 0..5_256_000u64 {
-            total += block_reward(height) as u128;
-        }
-        let tokens = total as f64 / BASE_UNITS_PER_PRLT as f64;
-        assert!(
-            (118_000_000.0..123_000_000.0).contains(&tokens),
-            "10-year emission {tokens:.1}M outside expected band"
-        );
-    }
-
-    #[test]
-    fn test_pouw_spot_check_verification() {
+    fn mined_header(height: u64, timestamp: u64, target: Hash, mode: PouwMode) -> BlockHeader {
         let dim = POUW_MATRIX_DIM;
         let mut header = BlockHeader {
-            height: 1,
+            height,
             prev_hash: [0u8; 32],
             merkle_root: [1u8; 32],
-            timestamp: 100,
-            difficulty_target: [0xff; 32],
+            timestamp,
+            difficulty_target: target,
             nonce: 42,
             pouw_cert: PouwCertificate {
-                mode: PouwMode::FallbackGemm,
+                mode,
                 matrix_dim: dim,
                 output_commitment: [0u8; 32],
                 spot_checks: vec![],
                 work_hash: [0u8; 32],
             },
         };
-
         let seed = header.work_seed();
         let (a, b) = generate_matrices(&seed, dim);
-        let n = dim as usize;
-        let mut c = vec![0i32; n * n];
-        for r in 0..n {
-            for col in 0..n {
-                c[r * n + col] = compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
-            }
-        }
-        let mut h = blake3::Hasher::new();
-        for v in &c {
-            h.update(&v.to_le_bytes());
-        }
-        let commitment = *h.finalize().as_bytes();
+        let output = gemm_full_cpu(&a, &b, dim);
+        let commitment = hash_i32s(&output);
         let indices = derive_spot_check_indices(&seed, &commitment, dim, SPOT_CHECK_COUNT);
-        let spot_checks = indices
+        let n = dim as usize;
+        header.pouw_cert.spot_checks = indices
             .into_iter()
             .map(|(row, col)| SpotCheck {
                 row,
                 col,
-                value: c[(row as usize) * n + (col as usize)],
+                value: output[(row as usize) * n + (col as usize)],
             })
             .collect();
-
         header.pouw_cert.output_commitment = commitment;
-        header.pouw_cert.spot_checks = spot_checks;
         header.pouw_cert.work_hash = compute_work_hash(&seed, &commitment);
-
-        verify_pouw_certificate(&header).unwrap();
+        header
     }
 
-    fn dummy_header(height: u64, timestamp: u64, target: Hash) -> BlockHeader {
-        BlockHeader {
-            height,
-            prev_hash: [0u8; 32],
-            merkle_root: [0u8; 32],
-            timestamp,
-            difficulty_target: target,
-            nonce: 0,
-            pouw_cert: PouwCertificate {
-                mode: PouwMode::FallbackGemm,
-                matrix_dim: 8,
-                output_commitment: [0u8; 32],
-                spot_checks: vec![],
-                work_hash: [0u8; 32],
+    #[test]
+    fn test_wrong_matrix_dim_is_rejected() {
+        let mut header = mined_header(1, 100, [0xff; 32], PouwMode::FallbackGemm);
+        header.pouw_cert.matrix_dim = 8;
+        let err = verify_pouw_certificate(&header).unwrap_err().to_string();
+        assert!(err.contains("matrix_dim"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_emission_schedule_is_integer_and_hits_1b() {
+        assert_eq!(block_reward(0), 0, "launch ramp starts at zero");
+        assert_eq!(
+            block_reward(LAUNCH_RAMP_BLOCKS),
+            ((INITIAL_BLOCK_REWARD as u128 * fixed_pow(DECAY_PER_BLOCK, LAUNCH_RAMP_BLOCKS)) >> 32)
+                as u64,
+            "after the ramp the decayed schedule is paid in full"
+        );
+        assert_eq!(block_reward(u64::MAX), TAIL_BLOCK_REWARD);
+
+        // The decay curve alone sums to ~1.001B PRLT; the permanent tail is
+        // intentionally uncapped and stacks on top (documented in ARCHITECTURE §5).
+        let total = decay_curve_total() / BASE_UNITS_PER_PRLT as u128;
+        assert!(
+            (1_000_000_000..1_010_000_000).contains(&total),
+            "decay curve total {total} outside 1B band"
+        );
+
+        // Ten-year emission (5,256,000 blocks) is ~839M PRLT with the 347 start.
+        let ten_year = decayed_emission_sum(5_256_000) / BASE_UNITS_PER_PRLT as u128;
+        assert!(
+            (820_000_000..860_000_000).contains(&ten_year),
+            "10-year emission {ten_year} outside expected band"
+        );
+
+        // Integer determinism spot checks.
+        let a = block_reward(1_234_567);
+        let b = block_reward(1_234_567);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_pouw_spot_check_verification() {
+        let header = mined_header(1, 100, [0xff; 32], PouwMode::FallbackGemm);
+        verify_pouw_certificate(&header).unwrap();
+        verify_pouw_full(&header).unwrap();
+    }
+
+    #[test]
+    fn test_work_seed_binds_mode_and_dimension() {
+        let fallback = mined_header(1, 100, [0xff; 32], PouwMode::FallbackGemm);
+        let mut paid = fallback.clone();
+        paid.pouw_cert.mode = PouwMode::PaidJob {
+            job_txid: [1u8; 32],
+            output_hash: [2u8; 32],
+        };
+        assert_ne!(fallback.work_seed(), paid.work_seed());
+        assert!(verify_pouw_certificate(&paid).is_err());
+
+        let mut resized = fallback.clone();
+        resized.pouw_cert.matrix_dim = 32;
+        assert_ne!(fallback.work_seed(), resized.work_seed());
+    }
+
+    #[test]
+    fn test_block_work_has_no_mode_bonus() {
+        let mut target = [0xffu8; 32];
+        target[0] = 0x10;
+        let fallback = mined_header(1, 1000, target, PouwMode::FallbackGemm);
+        let paid = mined_header(
+            1,
+            1000,
+            target,
+            PouwMode::PaidJob {
+                job_txid: [1u8; 32],
+                output_hash: [2u8; 32],
             },
-        }
+        );
+        assert_eq!(block_work(&paid), block_work(&fallback));
     }
 
     #[test]
@@ -452,31 +716,77 @@ mod tests {
         let mut target = [0xffu8; 32];
         target[0] = 0x10;
 
-        // Fast blocks (10s vs 60s target) -> target should decrease (harder)
         let fast: Vec<BlockHeader> = (0..=5)
-            .map(|i| dummy_header(i, 1000 + i * 10, target))
+            .map(|i| mined_header(i, 1000 + i * 10, target, PouwMode::FallbackGemm))
             .collect();
         let harder = retarget_difficulty_target(&fast, 60);
         assert!(harder < target);
 
-        // Slow blocks (180s vs 60s target) -> target should increase (easier)
         let slow: Vec<BlockHeader> = (0..=5)
-            .map(|i| dummy_header(i, 1000 + i * 180, target))
+            .map(|i| mined_header(i, 1000 + i * 180, target, PouwMode::FallbackGemm))
             .collect();
         let easier = retarget_difficulty_target(&slow, 60);
         assert!(easier > target);
     }
 
     #[test]
-    fn test_paid_job_block_work_priority() {
-        let mut target = [0xffu8; 32];
-        target[0] = 0x10;
-        let fallback = dummy_header(1, 1000, target);
-        let mut paid = fallback.clone();
-        paid.pouw_cert.mode = PouwMode::PaidJob {
-            job_txid: [1u8; 32],
-            output_hash: [2u8; 32],
+    fn test_lwma_handles_full_256_bit_targets() {
+        // A target whose low 192 bits are non-0xff; the old implementation only
+        // kept the top 64 bits and would have lost this precision.
+        let mut target = [0x11u8; 32];
+        target[0] = 0x00;
+        target[1] = 0x00;
+        target[2] = 0x7f;
+        let headers: Vec<BlockHeader> = (0..=LWMA_WINDOW)
+            .map(|i| {
+                mined_header(
+                    i as u64,
+                    1_000 + i as u64 * 30,
+                    target,
+                    PouwMode::FallbackGemm,
+                )
+            })
+            .collect();
+        let next = retarget_difficulty_target(&headers, 60);
+        assert_ne!(next, target);
+        assert!(next < target, "fast blocks must make the target harder");
+        // The low bytes participate: the new target is not just a top-8-byte edit.
+        assert!(next[8..].iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn test_median_time_past() {
+        let headers: Vec<BlockHeader> = (0..=12)
+            .map(|i| mined_header(i, 1_000 + i * 10, [0xff; 32], PouwMode::FallbackGemm))
+            .collect();
+        assert_eq!(median_time_past(&headers), Some(1_070));
+        assert_eq!(median_time_past(&[]), None);
+    }
+
+    #[test]
+    fn test_working_set_is_below_512mb() {
+        let n = POUW_MATRIX_DIM as usize;
+        let working_set = n * n * 2 // two INT8 matrices
+            + n * n * 4; // INT32 output
+        assert!(working_set <= MAX_MINING_WORKING_SET_BYTES);
+    }
+
+    #[test]
+    fn test_job_execution_matches_gpu_reference_shape() {
+        let dim = 16u32;
+        let (a, b) = generate_matrices(&[7u8; 32], dim);
+        let payload = ComputeJobPayload {
+            dim,
+            layers: 3,
+            weights_a: a,
+            input_b: b,
         };
-        assert_eq!(block_work(&paid), block_work(&fallback).saturating_mul(2));
+        let execution = execute_compute_job_cpu(&payload).unwrap();
+        assert_eq!(execution.layer_roots.len(), 3);
+        assert_eq!(
+            execution.output_hash,
+            *execution.layer_roots.last().unwrap()
+        );
+        assert_eq!(execution.output.len(), (dim * dim) as usize);
     }
 }

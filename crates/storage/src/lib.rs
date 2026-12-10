@@ -2,12 +2,16 @@ pub mod blobs;
 
 use anyhow::{ensure, Result};
 use consensus::{
-    block_reward, block_work, compute_merkle_root, retarget_difficulty_target, verify_pouw_full,
-    Block, BlockHeader, TARGET_BLOCK_TIME_SECS,
+    block_reward, block_size_bytes, block_work, compute_merkle_root, execute_compute_job_cpu,
+    median_time_past, retarget_difficulty_target, verify_pouw_full, Block, BlockHeader,
+    ComputeJobPayload, PouwMode, MAX_BLOCK_BYTES, MAX_FUTURE_DRIFT_SECS, MAX_JOB_TXS_PER_BLOCK,
+    MEDIAN_TIME_PAST_WINDOW, TARGET_BLOCK_TIME_SECS,
 };
 use redb::{Database, ReadableTable, TableDefinition};
+use std::collections::HashSet;
 use std::path::Path;
-use utxo::{Hash, OutPoint, TxKind, TxOutput, UtxoSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet};
 
 const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const HASH_TO_HEIGHT_TABLE: TableDefinition<&[u8; 32], u64> =
@@ -17,6 +21,9 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Maps `model_hash || input_hash` to the BLAKE3 blob hash holding the serialized job payload.
 const JOB_INDEX_TABLE: TableDefinition<&[u8], &[u8; 32]> =
     TableDefinition::new("job_payload_index");
+/// Serialized `ComputeJobPayload` by `model_hash || input_hash`, so consensus can
+/// re-execute claims even when the original blob store is unavailable.
+const JOB_PAYLOADS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("job_payloads");
 /// Maps a coinbase txid to the height of the block that included it.
 const COINBASE_INDEX_TABLE: TableDefinition<&[u8; 32], u64> =
     TableDefinition::new("coinbase_index");
@@ -56,6 +63,7 @@ impl ChainStore {
             let _ = write_txn.open_table(UTXOS_TABLE)?;
             let _ = write_txn.open_table(META_TABLE)?;
             let _ = write_txn.open_table(JOB_INDEX_TABLE)?;
+            let _ = write_txn.open_table(JOB_PAYLOADS_TABLE)?;
             let _ = write_txn.open_table(COINBASE_INDEX_TABLE)?;
             let _ = write_txn.open_table(TX_LOCATION_TABLE)?;
             let _ = write_txn.open_table(ADDRESS_HISTORY_TABLE)?;
@@ -253,6 +261,40 @@ impl ChainStore {
         Ok(out)
     }
 
+    /// Persist a complete job payload on-chain (data availability for claim proofs).
+    /// Returns the BLAKE3 blob hash of the serialized payload.
+    pub fn put_job_payload(&self, payload: &ComputeJobPayload) -> Result<Hash> {
+        payload.validate()?;
+        let bytes = serde_json::to_vec(payload)?;
+        let blob_hash = *blake3::hash(&bytes).as_bytes();
+        let model_hash = payload.model_hash();
+        let input_hash = payload.input_hash();
+        let key = Self::job_key(&model_hash, &input_hash);
+        let w = self.db.begin_write()?;
+        {
+            let mut payloads = w.open_table(JOB_PAYLOADS_TABLE)?;
+            payloads.insert(key.as_slice(), bytes.as_slice())?;
+            let mut index = w.open_table(JOB_INDEX_TABLE)?;
+            index.insert(key.as_slice(), &blob_hash)?;
+        }
+        w.commit()?;
+        Ok(blob_hash)
+    }
+
+    pub fn get_job_payload(
+        &self,
+        model_hash: &Hash,
+        input_hash: &Hash,
+    ) -> Result<Option<ComputeJobPayload>> {
+        let key = Self::job_key(model_hash, input_hash);
+        let r = self.db.begin_read()?;
+        let table = r.open_table(JOB_PAYLOADS_TABLE)?;
+        Ok(table
+            .get(key.as_slice())?
+            .map(|v| serde_json::from_slice(v.value()))
+            .transpose()?)
+    }
+
     /// Cached `(circulating supply, UTXO count)` maintained incrementally per block.
     pub fn utxo_totals(&self) -> Result<(u64, u64)> {
         let r = self.db.begin_read()?;
@@ -312,7 +354,7 @@ impl ChainStore {
     /// Owner address of an output lock, if it has one.
     fn lock_address(lock: &utxo::OutputLock) -> Option<Hash> {
         match lock {
-            utxo::OutputLock::PubKeyHash(h) => Some(*h),
+            utxo::OutputLock::PubKeyHash(h) | utxo::OutputLock::PqcHash(h) => Some(*h),
             utxo::OutputLock::BlockReward {
                 miner_pubkey_hash, ..
             } => Some(*miner_pubkey_hash),
@@ -385,7 +427,7 @@ impl ChainStore {
         let mut out = Vec::new();
         for o in &tx.outputs {
             let addr = match &o.lock {
-                utxo::OutputLock::PubKeyHash(h) => Some(*h),
+                utxo::OutputLock::PubKeyHash(h) | utxo::OutputLock::PqcHash(h) => Some(*h),
                 utxo::OutputLock::BlockReward {
                     miner_pubkey_hash, ..
                 } => Some(*miner_pubkey_hash),
@@ -403,6 +445,171 @@ impl ChainStore {
             }
         }
         out
+    }
+
+    /// Re-execute every job claim in `block` and prove every job challenge
+    /// against the claim it names. Returns the set of challenge txids that were
+    /// cryptographically proved fraudulent (and may therefore slash a bond).
+    fn validate_job_txs<F>(
+        &self,
+        block: &Block,
+        utxos: &UtxoSet,
+        lookup: F,
+        verify_claims: bool,
+    ) -> Result<HashSet<Hash>>
+    where
+        F: Fn(&Hash) -> Option<Transaction>,
+    {
+        let claims: Vec<&Transaction> = block
+            .txs
+            .iter()
+            .filter(|tx| matches!(tx.kind, TxKind::JobClaim { .. }))
+            .collect();
+
+        for claim in claims.iter().filter(|_| verify_claims) {
+            let TxKind::JobClaim {
+                output_hash,
+                layer_roots,
+            } = &claim.kind
+            else {
+                unreachable!()
+            };
+            ensure!(
+                claim.inputs.len() == 1,
+                "job claim must spend exactly one escrow"
+            );
+            let escrow = utxos
+                .entries
+                .get(&claim.inputs[0].prev_out)
+                .ok_or_else(|| anyhow::anyhow!("job claim references a missing escrow"))?;
+            let OutputLock::JobEscrow {
+                model_hash,
+                input_hash,
+                ..
+            } = &escrow.lock
+            else {
+                anyhow::bail!("job claim input is not a JobEscrow");
+            };
+            let payload = self
+                .get_job_payload(model_hash, input_hash)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "job payload unavailable for model {} input {} (data availability)",
+                        hex::encode(model_hash),
+                        hex::encode(input_hash)
+                    )
+                })?;
+            let execution = execute_compute_job_cpu(&payload)?;
+            ensure!(
+                execution.output_hash == *output_hash,
+                "job claim output hash does not match re-execution"
+            );
+            ensure!(
+                execution.layer_roots == *layer_roots,
+                "job claim layer commitments do not match re-execution"
+            );
+        }
+
+        let mut verified = HashSet::new();
+        for tx in &block.txs {
+            let TxKind::Challenge {
+                layer,
+                actual_output_hash,
+            } = &tx.kind
+            else {
+                continue;
+            };
+            ensure!(
+                tx.inputs.len() == 2,
+                "job challenge must spend the claim and a challenger bond"
+            );
+            let claim = lookup(&tx.inputs[0].prev_out.txid)
+                .ok_or_else(|| anyhow::anyhow!("challenge references a missing claim"))?;
+            let TxKind::JobClaim {
+                output_hash,
+                layer_roots,
+            } = &claim.kind
+            else {
+                anyhow::bail!("challenge input does not reference a JobClaim");
+            };
+            ensure!(claim.inputs.len() == 1, "referenced job claim is malformed");
+            let escrow_txid = claim.inputs[0].prev_out.txid;
+            let escrow_tx = lookup(&escrow_txid)
+                .ok_or_else(|| anyhow::anyhow!("referenced job escrow is unavailable"))?;
+            let escrow_out = escrow_tx
+                .outputs
+                .get(claim.inputs[0].prev_out.vout as usize)
+                .ok_or_else(|| anyhow::anyhow!("referenced job escrow output is missing"))?;
+            let OutputLock::JobEscrow {
+                model_hash,
+                input_hash,
+                ..
+            } = &escrow_out.lock
+            else {
+                anyhow::bail!("referenced job escrow output has the wrong lock");
+            };
+            let payload = self
+                .get_job_payload(model_hash, input_hash)?
+                .ok_or_else(|| anyhow::anyhow!("challenged job payload unavailable"))?;
+            let execution = execute_compute_job_cpu(&payload)?;
+            let idx = *layer as usize;
+            ensure!(
+                idx < execution.layer_roots.len(),
+                "challenge layer {layer} is out of range"
+            );
+            let claimed = if idx == execution.layer_roots.len() - 1 {
+                *output_hash
+            } else {
+                *layer_roots
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("claim is missing layer commitment {idx}"))?
+            };
+            let computed = execution.layer_roots[idx];
+            ensure!(
+                computed != claimed,
+                "job challenge is invalid: re-execution matches the claim"
+            );
+            ensure!(
+                *actual_output_hash != claimed,
+                "job challenge must submit a different actual output"
+            );
+            verified.insert(tx.txid());
+        }
+
+        if let PouwMode::PaidJob {
+            job_txid,
+            output_hash,
+        } = &block.header.pouw_cert.mode
+        {
+            let matching = claims
+                .iter()
+                .filter(|claim| {
+                    matches!(
+                        &claim.kind,
+                        TxKind::JobClaim {
+                            output_hash: claimed,
+                            ..
+                        } if claimed == output_hash
+                    ) && claim.inputs.len() == 1
+                        && claim.inputs[0].prev_out.txid == *job_txid
+                })
+                .count();
+            ensure!(
+                matching == 1,
+                "PaidJob header requires exactly one matching JobClaim, found {matching}"
+            );
+        }
+
+        Ok(verified)
+    }
+
+    fn lookup_tx_in_or_chain(&self, block: &Block, txid: &Hash) -> Option<Transaction> {
+        block
+            .txs
+            .iter()
+            .find(|tx| tx.txid() == *txid)
+            .cloned()
+            .or_else(|| self.get_transaction(txid).ok().flatten().map(|(_, tx)| tx))
     }
 
     /// Validate and atomically commit a new tip block.
@@ -426,12 +633,61 @@ impl ChainStore {
             block.header.merkle_root == compute_merkle_root(&block.txs),
             "merkle_root mismatch"
         );
+        ensure!(
+            block_size_bytes(block) <= MAX_BLOCK_BYTES,
+            "block exceeds {MAX_BLOCK_BYTES} consensus bytes"
+        );
+        ensure!(
+            matches!(
+                block.txs.first().map(|tx| &tx.kind),
+                Some(TxKind::Coinbase { .. })
+            ),
+            "block must start with a coinbase"
+        );
+        ensure!(
+            !block
+                .txs
+                .iter()
+                .skip(1)
+                .any(|tx| matches!(tx.kind, TxKind::Coinbase { .. })),
+            "only the first transaction may be a coinbase"
+        );
+        let job_txs = block
+            .txs
+            .iter()
+            .filter(|tx| {
+                matches!(
+                    tx.kind,
+                    TxKind::JobEscrow
+                        | TxKind::JobClaim { .. }
+                        | TxKind::JobRefund
+                        | TxKind::Challenge { .. }
+                )
+            })
+            .count();
+        ensure!(
+            job_txs <= MAX_JOB_TXS_PER_BLOCK,
+            "block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
+        );
         if expected_height > 0 {
             if self.full_verification_enabled()? {
                 verify_pouw_full(&block.header)?;
             } else {
                 consensus::verify_pouw_certificate(&block.header)?;
             }
+            // Median-time-past lower bound and +2h future-drift ceiling.
+            let recent = self.recent_headers(MEDIAN_TIME_PAST_WINDOW)?;
+            let mtp = median_time_past(&recent).unwrap_or(0);
+            ensure!(
+                block.header.timestamp > mtp,
+                "timestamp {} is not greater than median-time-past {mtp}",
+                block.header.timestamp
+            );
+            ensure!(
+                block.header.timestamp <= now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS),
+                "timestamp {} is more than {MAX_FUTURE_DRIFT_SECS}s in the future",
+                block.header.timestamp
+            );
             // The claimed target must equal the LWMA-retargeted value for this height.
             let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
             let expected = retarget_difficulty_target(&recent, self.target_block_time()?);
@@ -440,6 +696,20 @@ impl ChainStore {
                 "difficulty target mismatch at height {expected_height}"
             );
         }
+
+        let mut utxos = self.load_utxo_set()?;
+
+        // Re-execute every job claim and prove every job challenge before any tx
+        // is applied. Claims are data-available by construction; a missing
+        // payload is a consensus error, not a soft failure.
+        // Full nodes prove job claims on entry. Light nodes rely on the bonded
+        // challenge game, exactly as they do for block GEMM commitments.
+        let verified_job_challenges = self.validate_job_txs(
+            block,
+            &utxos,
+            |txid| self.lookup_tx_in_or_chain(block, txid),
+            self.full_verification_enabled()?,
+        )?;
 
         // Prove every block challenge in this block against the stored chain.
         let verified_challenges = {
@@ -459,7 +729,6 @@ impl ChainStore {
             verified
         };
 
-        let mut utxos = self.load_utxo_set()?;
         let reward = block_reward(block.header.height);
         // Totals before applying, for incremental meta counters.
         let spent_outputs: Vec<(OutPoint, TxOutput)> = block
@@ -482,7 +751,13 @@ impl ChainStore {
             .sum();
         let created_count: i64 = block.txs.iter().map(|tx| tx.outputs.len() as i64).sum();
         let spent_count: i64 = block.txs.iter().map(|tx| tx.inputs.len() as i64).sum();
-        apply_block_txs(&mut utxos, block, reward, &verified_challenges)?;
+        apply_block_txs(
+            &mut utxos,
+            block,
+            reward,
+            &verified_challenges,
+            &verified_job_challenges,
+        )?;
 
         let (old_supply, old_count) = self.utxo_totals()?;
         let new_supply = old_supply
@@ -585,18 +860,78 @@ impl ChainStore {
                 blk.header.merkle_root == compute_merkle_root(&blk.txs),
                 "merkle_root mismatch in reorg"
             );
+            ensure!(
+                block_size_bytes(blk) <= MAX_BLOCK_BYTES,
+                "reorg block exceeds {MAX_BLOCK_BYTES} consensus bytes"
+            );
+            ensure!(
+                matches!(
+                    blk.txs.first().map(|tx| &tx.kind),
+                    Some(TxKind::Coinbase { .. })
+                ),
+                "reorg block must start with a coinbase"
+            );
+            ensure!(
+                !blk.txs
+                    .iter()
+                    .skip(1)
+                    .any(|tx| matches!(tx.kind, TxKind::Coinbase { .. })),
+                "only the first transaction may be a coinbase"
+            );
+            let job_txs = blk
+                .txs
+                .iter()
+                .filter(|tx| {
+                    matches!(
+                        tx.kind,
+                        TxKind::JobEscrow
+                            | TxKind::JobClaim { .. }
+                            | TxKind::JobRefund
+                            | TxKind::Challenge { .. }
+                    )
+                })
+                .count();
+            ensure!(
+                job_txs <= MAX_JOB_TXS_PER_BLOCK,
+                "reorg block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
+            );
             if i > 0 {
                 if self.full_verification_enabled()? {
                     verify_pouw_full(&blk.header)?;
                 } else {
                     consensus::verify_pouw_certificate(&blk.header)?;
                 }
+                let mtp = median_time_past(&headers).unwrap_or(0);
+                ensure!(
+                    blk.header.timestamp > mtp,
+                    "timestamp {} is not greater than median-time-past {mtp} in reorg",
+                    blk.header.timestamp
+                );
+                ensure!(
+                    blk.header.timestamp <= now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS),
+                    "timestamp {} is too far in the future in reorg",
+                    blk.header.timestamp
+                );
                 let expected = retarget_difficulty_target(&headers, target_time);
                 ensure!(
                     blk.header.difficulty_target == expected,
                     "difficulty target mismatch in reorg at height {i}"
                 );
             }
+            let verified_job_challenges = self.validate_job_txs(
+                blk,
+                &utxos,
+                |txid| {
+                    blocks
+                        .iter()
+                        .take(i + 1)
+                        .flat_map(|b| b.txs.iter())
+                        .find(|tx| tx.txid() == *txid)
+                        .cloned()
+                        .or_else(|| self.get_transaction(txid).ok().flatten().map(|(_, tx)| tx))
+                },
+                self.full_verification_enabled()?,
+            )?;
             let verified_challenges = {
                 let mut verified = std::collections::HashSet::new();
                 for tx in &blk.txs {
@@ -621,6 +956,7 @@ impl ChainStore {
                 blk,
                 block_reward(blk.header.height),
                 &verified_challenges,
+                &verified_job_challenges,
             )?;
             prev = blk.header.block_hash();
         }
@@ -696,16 +1032,33 @@ fn apply_block_txs(
     utxos: &mut UtxoSet,
     block: &Block,
     reward: u64,
-    verified_challenges: &std::collections::HashSet<Hash>,
+    verified_challenges: &HashSet<Hash>,
+    verified_job_challenges: &HashSet<Hash>,
 ) -> Result<()> {
     ensure!(!block.txs.is_empty(), "block must contain coinbase tx");
+    ensure!(
+        matches!(block.txs[0].kind, TxKind::Coinbase { .. }),
+        "block must start with a coinbase"
+    );
     let mut fees = 0u64;
     for tx in block.txs.iter().skip(1) {
-        let verified = verified_challenges.contains(&tx.txid());
-        fees += utxos.apply_tx_verified(tx, block.header.height, 0, verified)?;
+        let block_verified = verified_challenges.contains(&tx.txid());
+        let job_verified = verified_job_challenges.contains(&tx.txid());
+        let outcome =
+            utxos.apply_tx_with_fraud(tx, block.header.height, 0, block_verified, job_verified)?;
+        fees = fees
+            .checked_add(outcome.fee)
+            .ok_or_else(|| anyhow::anyhow!("block fee overflow"))?;
     }
     utxos.apply_tx(&block.txs[0], block.header.height, reward + fees)?;
     Ok(())
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn clear_table(tbl: &mut redb::Table<&[u8], &[u8]>) -> Result<()> {
@@ -768,9 +1121,9 @@ mod tests {
     use super::*;
     use consensus::{
         compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
-        BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
+        hash_i32_output, BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
     };
-    use utxo::{OutputLock, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW};
+    use utxo::{OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW};
 
     #[test]
     fn test_indexed_balances_match_full_scan() {
@@ -780,38 +1133,49 @@ mod tests {
         let store = ChainStore::open(&path).unwrap();
         store.set_target_block_time(60).unwrap();
 
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let addr_a = utxo::pubkey_hash(&key.verifying_key().to_bytes());
+        let key = SigningKey::generate();
+        let addr_a = key.address();
         let addr_b = [0xccu8; 32];
         let easy = [0xffu8; 32];
 
         let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a);
         store.commit_block(&genesis).unwrap();
+        let target1 = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let funding = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            target1,
+            1_700_000_001,
+            addr_a,
+        );
+        store.commit_block(&funding).unwrap();
 
         let mut transfer = Transaction {
             kind: TxKind::Transfer,
             inputs: vec![TxInput {
                 prev_out: OutPoint {
-                    txid: genesis.txs[0].txid(),
+                    txid: funding.txs[0].txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: 2_000,
-                lock: OutputLock::PubKeyHash(addr_b),
+                lock: OutputLock::PqcHash(addr_b),
             }],
         };
         transfer.sign_all(&key);
-        let b1 = build_block_with_txs(
-            1,
-            genesis.header.block_hash(),
-            easy,
-            1_700_000_001,
+        let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let b2 = build_block_with_txs(
+            2,
+            funding.header.block_hash(),
+            target2,
+            1_700_000_002,
             vec![transfer],
         );
-        store.commit_block(&b1).unwrap();
+        store.commit_block(&b2).unwrap();
 
         // Indexed lookups must equal a full scan of the UTXO set.
         let full = store.load_utxo_set().unwrap();
@@ -825,7 +1189,7 @@ mod tests {
             indexed.len(),
             full.entries
                 .values()
-                .filter(|o| matches!(&o.lock, OutputLock::PubKeyHash(h) if *h == addr_b))
+                .filter(|o| matches!(&o.lock, OutputLock::PqcHash(h) if *h == addr_b))
                 .count()
         );
 
@@ -845,55 +1209,69 @@ mod tests {
         let store = ChainStore::open(&path).unwrap();
         store.set_target_block_time(60).unwrap();
 
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let addr_a = utxo::pubkey_hash(&key.verifying_key().to_bytes());
+        let key = SigningKey::generate();
+        let addr_a = key.address();
         let addr_b = [0xbbu8; 32];
         let easy = [0xffu8; 32];
 
         let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a);
         store.commit_block(&genesis).unwrap();
         let genesis_txid = genesis.txs[0].txid();
+        let target1 = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let funding = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            target1,
+            1_700_000_001,
+            addr_a,
+        );
+        store.commit_block(&funding).unwrap();
+        let funding_txid = funding.txs[0].txid();
 
-        // A transfer from A to B in block 1.
+        // A transfer from A to B in block 2.
         let mut transfer = Transaction {
             kind: TxKind::Transfer,
             inputs: vec![TxInput {
                 prev_out: OutPoint {
-                    txid: genesis_txid,
+                    txid: funding_txid,
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: 1_000,
-                lock: OutputLock::PubKeyHash(addr_b),
+                lock: OutputLock::PqcHash(addr_b),
             }],
         };
         transfer.sign_all(&key);
         let transfer_txid = transfer.txid();
 
-        let b1 = build_block_with_txs(
-            1,
-            genesis.header.block_hash(),
-            easy,
-            1_700_000_001,
+        let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let b2 = build_block_with_txs(
+            2,
+            funding.header.block_hash(),
+            target2,
+            1_700_000_002,
             vec![transfer],
         );
-        store.commit_block(&b1).unwrap();
+        store.commit_block(&b2).unwrap();
 
         // txid -> height for every transaction.
         assert_eq!(store.tx_height(&genesis_txid).unwrap(), Some(0));
-        assert_eq!(store.tx_height(&transfer_txid).unwrap(), Some(1));
+        assert_eq!(store.tx_height(&funding_txid).unwrap(), Some(1));
+        assert_eq!(store.tx_height(&transfer_txid).unwrap(), Some(2));
         let (h, tx) = store.get_transaction(&transfer_txid).unwrap().unwrap();
-        assert_eq!(h, 1);
+        assert_eq!(h, 2);
         assert_eq!(tx.txid(), transfer_txid);
 
-        // Address history: A is credited at height 0, B at height 1.
+        // Address history: A is credited at heights 0 and 1, B at height 2.
         let hist_a = store.address_history(&addr_a, 100).unwrap();
         assert!(hist_a.iter().any(|(h, t)| *h == 0 && *t == genesis_txid));
+        assert!(hist_a.iter().any(|(h, t)| *h == 1 && *t == funding_txid));
         let hist_b = store.address_history(&addr_b, 100).unwrap();
-        assert!(hist_b.iter().any(|(h, t)| *h == 1 && *t == transfer_txid));
+        assert!(hist_b.iter().any(|(h, t)| *h == 2 && *t == transfer_txid));
 
         // Unrelated address has no history.
         assert!(store
@@ -913,8 +1291,8 @@ mod tests {
             kind: TxKind::Coinbase { height: 0 },
             inputs: vec![],
             outputs: vec![TxOutput {
-                amount: 1000,
-                lock: OutputLock::PubKeyHash([1u8; 32]),
+                amount: block_reward(0),
+                lock: OutputLock::PqcHash([1u8; 32]),
             }],
         };
         let genesis = Block {
@@ -946,7 +1324,10 @@ mod tests {
         let store = ChainStore::open(&path).unwrap();
         let loaded = store.get_block(0).unwrap().unwrap();
         assert_eq!(loaded, genesis);
-        assert_eq!(store.load_utxo_set().unwrap().balance_of(&[1u8; 32]), 1000);
+        assert_eq!(
+            store.load_utxo_set().unwrap().balance_of(&[1u8; 32]),
+            block_reward(0)
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -967,7 +1348,7 @@ mod tests {
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(height),
-                lock: OutputLock::PubKeyHash(miner_addr),
+                lock: OutputLock::PqcHash(miner_addr),
             }],
         };
         let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));
@@ -1000,11 +1381,7 @@ mod tests {
                         c[r * n + col] = compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
                     }
                 }
-                let mut h = blake3::Hasher::new();
-                for v in &c {
-                    h.update(&v.to_le_bytes());
-                }
-                let commitment = *h.finalize().as_bytes();
+                let commitment = hash_i32_output(&c);
                 let work_hash = compute_work_hash(&seed, &commitment);
                 if work_hash > difficulty_target {
                     nonce += 1;
@@ -1053,6 +1430,40 @@ mod tests {
         store.commit_block(&good).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().0, 1);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_paid_job_relabel_is_rejected_at_commit() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_relabel_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let mut target = [0xffu8; 32];
+        target[0] = 0x1f;
+        let genesis = build_block(0, [0u8; 32], target, 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+        let expected = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let block = build_block(1, genesis.header.block_hash(), expected, 1_700_000_001);
+
+        // A valid FallbackGemm header cannot be relabelled after the fact: `mode`
+        // is bound into work_seed, so the certificate no longer verifies.
+        let mut relabelled = block.clone();
+        relabelled.header.pouw_cert.mode = PouwMode::PaidJob {
+            job_txid: [1u8; 32],
+            output_hash: [2u8; 32],
+        };
+        let err = store.commit_block(&relabelled).unwrap_err().to_string();
+        assert!(
+            err.contains("work_hash") || err.contains("PaidJob"),
+            "relabelled header must be rejected, got: {err}"
+        );
+
+        // The original block still commits normally.
+        store.commit_block(&block).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().0, 1);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1122,11 +1533,7 @@ mod tests {
                                 compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
                         }
                     }
-                    let mut h = blake3::Hasher::new();
-                    for v in &c {
-                        h.update(&v.to_le_bytes());
-                    }
-                    *h.finalize().as_bytes()
+                    hash_i32_output(&c)
                 };
                 let work_hash = compute_work_hash(&seed, &commitment);
                 if work_hash > difficulty_target {
@@ -1192,8 +1599,8 @@ mod tests {
         );
 
         // A challenge against an honest block is rejected regardless of signatures.
-        let challenger = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
-        let challenger_addr = utxo::pubkey_hash(&challenger.verifying_key().to_bytes());
+        let challenger = SigningKey::generate();
+        let challenger_addr = challenger.address();
         let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let honest = build_bonded_block(
             2,
@@ -1212,12 +1619,13 @@ mod tests {
                     txid: honest.txs[0].txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: honest.txs[0].outputs[0].amount,
-                lock: OutputLock::PubKeyHash(challenger_addr),
+                lock: OutputLock::PqcHash(challenger_addr),
             }],
         };
         bogus.sign_all(&challenger);
@@ -1243,12 +1651,13 @@ mod tests {
                     txid: forged.txs[0].txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: forged.txs[0].outputs[0].amount,
-                lock: OutputLock::PubKeyHash(challenger_addr),
+                lock: OutputLock::PqcHash(challenger_addr),
             }],
         };
         slash.sign_all(&challenger);
@@ -1289,7 +1698,7 @@ mod tests {
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(height),
-                lock: OutputLock::PubKeyHash([3u8; 32]),
+                lock: OutputLock::PqcHash([3u8; 32]),
             }],
         };
         let mut all = vec![coinbase];
@@ -1323,11 +1732,7 @@ mod tests {
                     c[r * n + col] = compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
                 }
             }
-            let mut h = blake3::Hasher::new();
-            for v in &c {
-                h.update(&v.to_le_bytes());
-            }
-            let commitment = *h.finalize().as_bytes();
+            let commitment = hash_i32_output(&c);
             let work_hash = compute_work_hash(&seed, &commitment);
             if work_hash > difficulty_target {
                 nonce += 1;
@@ -1367,7 +1772,7 @@ mod tests {
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(1),
-                lock: OutputLock::PubKeyHash([1u8; 32]),
+                lock: OutputLock::PqcHash([1u8; 32]),
             }],
         };
         let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));

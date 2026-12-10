@@ -37,8 +37,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Build with locked dependencies
+        run: cargo build --locked --workspace
+
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run unit tests (CPU fallback)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace

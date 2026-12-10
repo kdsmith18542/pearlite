@@ -1,42 +1,69 @@
-# Pearlite (`PRLT`) — Hardware Compatibility & Kernel Strategy
+# Pearlite Hardware Compatibility & Hashing Unit
 
-A primary goal of this project is **avoiding Pearl v4's hardware lock-in** (where strict FP8 tensor profiles exclude consumer GPUs).
+Status: **measured where stated, expected otherwise**. Nothing in this table is
+a promise until it is reproduced on the named card with `node bench`.
 
-## Target Hardware Matrix
+## 1. Consensus floor: GTX 1080 (Pascal, `sm_61`)
 
-| Vendor / Architecture | Baseline Backend (`wgpu`) | Optional High-Throughput Backend | Status |
-| :--- | :--- | :--- | :--- |
-| **NVIDIA Pascal (GTX 1060 / 1070 / 1080 / 1080 Ti)** | Vulkan (`wgpu`, tested on GTX 1080) | CUDA (`__dp4a`, feature `cuda`) | **Verified** |
-| **NVIDIA RTX 20 / 30 / 40 / 50-series** | Vulkan (`wgpu`) | CUDA (`__dp4a`, feature `cuda`) | Supported |
-| **NVIDIA Data Center (Hopper / Blackwell / Ampere)** | Vulkan (`wgpu`) | CUDA (`__dp4a`, feature `cuda`) | Supported |
-| **AMD Radeon RX 6000 / 7000 / 8000 (RDNA 2/3/4)** | Vulkan (`wgpu`) | ROCm / HIP (planned) | Supported |
-| **Intel Arc (Alchemist / Battlemage)** | Vulkan (`wgpu`) | — | Supported |
-| **Apple Silicon (M1 / M2 / M3 / M4)** | Metal (`wgpu`) | — | Supported |
-| **Headless / CI / Verifier Nodes** | CPU Fallback (`gemm_cpu`) | — | Supported |
+Pearlite consensus only requires `INT8 × INT8 → INT32`. That keeps Pascal-class
+consumer cards eligible; no FP8, tensor-core, or vendor-specific instruction is
+allowed in consensus (AGENTS.md #2).
 
-## Pascal (`GTX 10-series`) Compatibility Review
-* **Recommended Backend:** `wgpu` over **Vulkan** (no CUDA toolkit required; standard NVIDIA driver works out of the box).
-* **Kernel Fit:** The 16×16 shared-memory tiled WGSL kernel (`256` threads/workgroup, `2 KB` workgroup shared memory) fits comfortably within Pascal's `1024`-thread workgroup limit and `48 KB` SM shared memory.
-* **Observed Baseline (`GTX 1080`, Vulkan):** `113.544 GOPS` at `256×256` (100 iters), `269.638 GOPS` at `512×512` (20 iters), **100% bit-exact CPU match**. Reusable GPU buffers (allocated once per matrix dimension) removed per-nonce allocation overhead; 4×4 register blocking per thread (64×64 output block) cut shared-memory traffic. Together that is a ~29× improvement over the initial `9.204 GOPS` kernel.
-* **Block Certificate Dimension:** fixed by consensus at `POUW_MATRIX_DIM = 64` (`consensus::POUW_MATRIX_DIM`), so miners cannot lower their work by choosing a smaller matrix. `--dim` remains available for `bench` only.
-* **Optional CUDA Backend (`--features cuda`):** Requires the CUDA toolkit at build time (`PEARLITE_CUDA_ARCH` selects the target, default `sm_61` for Pascal). The `__dp4a` kernel measured `246.837 GOPS` at `256×256` and `559.270 GOPS` at `512×512` on the GTX 1080, still 100% bit-exact against the CPU reference.
+Measured on a Pascal GTX 1080 (existing benchmark run, bit-exact CPU match):
 
-## Mining Throughput vs. "Hash Rate"
-Hash rate (`H/s`, `TH/s`) is only meaningful within one proof-of-work algorithm. Pearlite's PoW is a deterministic `INT8 × INT8 → INT32` GEMM followed by a BLAKE3 output commitment, so the honest metric is **INT8 GEMM throughput (GOPS)**, not SHA-style hashes per second.
-
-Each mining nonce costs one `dim³` GEMM (`2 · dim³` integer ops), so nonce rate ≈ `GOPS · 10⁹ / (2 · dim³)`:
-
-| Matrix dim | GEMM throughput | Approx. nonces/s |
+| Backend | Shape | Result |
 | :--- | :--- | :--- |
-| `64` | `~5.1 GOPS` | `~5,900` (measured end-to-end on GTX 1080) |
-| `128` | `~30 GOPS` | `~7,200` |
-| `256` | `~114 GOPS` | `~3,400` |
-| `512` | `~270 GOPS` | `~1,000` |
+| wgpu/WGSL tiled shared-memory kernel | 256×256 | 113.544 GOPS |
+| wgpu/WGSL tiled shared-memory kernel | 512×512 | 269.638 GOPS |
+| CUDA `__dp4a` | 512×512 | 559–576 GOPS |
+| CPU reference | any | bit-exact oracle |
 
-A comparison with Pearl's `13-14 TH/s` on the same card is **not apples-to-apples**: that figure is denominated in Pearl's own PoW unit, while ours is denominated in INT8 tensor work. The GTX 1080's Pascal `dp4a` INT8 hardware can reach tens of TOPS with a specialized kernel, so the portable WGSL baseline still has large headroom (dot4 packed math, register blocking, larger tiles).
+`1 GOPS = 10^9 INT8 MAC/s = 10^9 PRLT H/s`. Pearlite reports **PRLT H/s**
+(1 H = one INT8 multiply-accumulate); it never quotes Pearl's H/s or an
+"equivalent ops" number that hides the MAC definition.
 
-## Why `wgpu` + `INT8`?
+The Pascal peak is far above the measured kernel (~35 TOPS theoretical vs
+~0.56 TOPS measured). The gap is the optimization backlog: larger register
+tiles, `dp4a` scheduling, and a WGSL `dot4I8Packed` path if the toolchain
+exposes it.
 
-1. **Zero Proprietary SDK Requirement:** Anyone with standard Vulkan/Metal/DX12 graphics drivers can mine or run benchmarks out of the box—no multi-gigabyte CUDA toolkit installation required for baseline participation.
-2. **Consistent Consensus Across Silicon:** Because WGSL `i32` multiplication and addition are deterministic across all compliant Vulkan/Metal/DX12 drivers, an AMD RX 7800 XT, an NVIDIA RTX 4070, and a CPU verifier produce **100% bit-identical** matrix outputs.
-3. **Future-Proof Optimization:** Optional CUDA/ROCm kernels in Phase 3 can use hardware `dp4a` (`__dp4a`) integer dot-product instructions for higher hashrate while still producing the exact same `INT32` matrix commitment.
+## 2. Driver/toolkit pinning (Pascal)
+
+- NVIDIA **R580 legacy** is the last driver branch with Pascal support; pin it
+  for reproducible GTX 1080 benchmarks.
+- Use a CUDA toolkit that still targets `sm_61` (12.x has kept `sm_61`; verify
+  before publishing a binary).
+- The WGSL/Vulkan path has no CUDA dependency and is the portability fallback.
+
+## 3. VRAM policy
+
+- Consensus mining working set: **≤ 512 MB** (`MAX_MINING_WORKING_SET_BYTES`),
+  enforced by a unit test at the fixed 64×64 dimension.
+- Paid jobs declare `min_vram_mb`; miners skip jobs above their budget
+  (`node run --vram-mb`, default 6000 MB). This leaves roughly 2 GB headroom on
+  an 8 GB card.
+- 4–6 GB cards remain eligible for fallback mining regardless of job size.
+
+## 4. Cross-vendor status
+
+| Vendor / API | Status | Evidence |
+| :--- | :--- | :--- |
+| NVIDIA Vulkan (wgpu) | measured | GTX 1080 table above |
+| NVIDIA CUDA `dp4a` | measured | GTX 1080 table above |
+| AMD ROCm/HIP | **not verified** | no AMD GPU on the build host; feature-gated backend still open |
+| AMD Vulkan (wgpu) | expected | same WGSL kernel, not benchmarked here |
+| Intel Arc (Vulkan) | expected | same WGSL kernel, not benchmarked here |
+| Apple Metal (wgpu) | expected | same WGSL kernel, not benchmarked here |
+| CPU fallback | measured | bit-exact reference on every test run |
+
+The hardware table in `README.md` must keep the word **Expected** for rows that
+have not been reproduced. A benchmark claim without a card, driver, shape, and
+bit-exact result is not evidence.
+
+## 5. Tensor-path evaluation
+
+Vulkan cooperative-matrix / tensor-core paths are **not** consensus
+requirements. They may be added as optional fast paths only if they produce
+bit-identical `i32` output to `gemm_cpu`; otherwise they are rejected. wgpu 22
+does not expose a portable cooperative-matrix API, so the near-term work is
+Pascal `dp4a` and WGSL tiling, not a vendor tensor path.

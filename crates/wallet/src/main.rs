@@ -1,15 +1,16 @@
 use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
 use consensus::generate_matrices;
-use ed25519_dalek::SigningKey;
 use pouw_miner::ComputeJobPayload;
-use rand::rngs::OsRng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use utxo::{pubkey_hash, OutPoint, OutputLock, Transaction, TxInput, TxKind, TxOutput};
+use utxo::{
+    OutPoint, OutputLock, SigType, SigningKey, Transaction, TxInput, TxKind, TxOutput,
+    DEFAULT_MIN_VRAM_MB,
+};
 
 #[derive(Parser)]
 #[command(name = "wallet", about = "Pearlite (PRLT) CLI Wallet")]
@@ -42,7 +43,7 @@ enum Commands {
         to: String,
         #[arg(long)]
         amount: u64,
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 10_000)]
         fee: u64,
     },
     /// Submit a deterministic INT8 AI compute job + JobEscrow transaction.
@@ -57,8 +58,11 @@ enum Commands {
         dim: u32,
         #[arg(long, default_value_t = 2)]
         layers: u32,
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 10_000)]
         fee: u64,
+        /// Minimum worker VRAM the job requires (MB).
+        #[arg(long, default_value_t = DEFAULT_MIN_VRAM_MB)]
+        min_vram_mb: u64,
     },
     /// List open JobEscrow tasks on the node.
     Jobs {
@@ -77,7 +81,7 @@ enum Commands {
         vout: u32,
         #[arg(long)]
         amount: u64,
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 10_000)]
         fee: u64,
     },
 }
@@ -122,8 +126,8 @@ fn load_key(key_or_path: &str) -> Result<SigningKey> {
     };
     let bytes: [u8; 32] = hex::decode(hex_str)?
         .try_into()
-        .map_err(|_| anyhow::anyhow!("secret key must be 32 bytes hex"))?;
-    Ok(SigningKey::from_bytes(&bytes))
+        .map_err(|_| anyhow::anyhow!("secret key must be a 32-byte ML-DSA seed"))?;
+    Ok(SigningKey::from_seed(&bytes))
 }
 
 fn select_utxos(
@@ -139,7 +143,7 @@ fn select_utxos(
 
     for e in entries {
         let spendable = match e.output.lock {
-            OutputLock::PubKeyHash(_) => true,
+            OutputLock::PqcHash(_) | OutputLock::PubKeyHash(_) => true,
             OutputLock::ChallengeLocked { unlock_height, .. } => current_height >= unlock_height,
             OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
             _ => false,
@@ -149,7 +153,8 @@ fn select_utxos(
         }
         inputs.push(TxInput {
             prev_out: e.outpoint,
-            pubkey: [0; 32],
+            sig_type: SigType::MlDsa44,
+            pubkey: Vec::new(),
             signature: vec![],
         });
         total += e.output.amount;
@@ -168,10 +173,10 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Keygen { out } => {
-            let key = SigningKey::generate(&mut OsRng);
-            let pk = key.verifying_key().to_bytes();
-            let addr = pubkey_hash(&pk);
-            let sk_hex = hex::encode(key.to_bytes());
+            let key = SigningKey::generate();
+            let pk = key.public_key();
+            let addr = key.address();
+            let sk_hex = hex::encode(key.to_seed());
             if let Some(path) = out {
                 std::fs::write(&path, &sk_hex)?;
                 println!("Saved secret key to {}", path.display());
@@ -193,7 +198,7 @@ fn main() -> Result<()> {
             fee,
         } => {
             let sk = load_key(&key)?;
-            let my_addr = pubkey_hash(&sk.verifying_key().to_bytes());
+            let my_addr = sk.address();
             let my_hex = hex::encode(my_addr);
             let to_bytes: [u8; 32] = hex::decode(to)?
                 .try_into()
@@ -205,12 +210,12 @@ fn main() -> Result<()> {
             let (inputs, total_in) = select_utxos(&rpc, &my_hex, needed, height)?;
             let mut outputs = vec![TxOutput {
                 amount,
-                lock: OutputLock::PubKeyHash(to_bytes),
+                lock: OutputLock::PqcHash(to_bytes),
             }];
             if total_in > needed {
                 outputs.push(TxOutput {
                     amount: total_in - needed,
-                    lock: OutputLock::PubKeyHash(my_addr),
+                    lock: OutputLock::PqcHash(my_addr),
                 });
             }
 
@@ -230,9 +235,10 @@ fn main() -> Result<()> {
             dim,
             layers,
             fee,
+            min_vram_mb,
         } => {
             let sk = load_key(&key)?;
-            let my_addr = pubkey_hash(&sk.verifying_key().to_bytes());
+            let my_addr = sk.address();
             let my_hex = hex::encode(my_addr);
             let info = rpc_call(&rpc, "getinfo", json!([]))?;
             let height = info["height"].as_u64().unwrap_or(0) + 1;
@@ -259,12 +265,13 @@ fn main() -> Result<()> {
                     work_units: 2 * (dim as u64).pow(3) * (layers as u64),
                     expiry_height: height + 100,
                     buyer_pubkey_hash: my_addr,
+                    min_vram_mb,
                 },
             }];
             if total_in > needed {
                 outputs.push(TxOutput {
                     amount: total_in - needed,
-                    lock: OutputLock::PubKeyHash(my_addr),
+                    lock: OutputLock::PqcHash(my_addr),
                 });
             }
 
@@ -290,7 +297,7 @@ fn main() -> Result<()> {
             fee,
         } => {
             let sk = load_key(&key)?;
-            let my_addr = pubkey_hash(&sk.verifying_key().to_bytes());
+            let my_addr = sk.address();
             let txid_bytes: [u8; 32] = hex::decode(txid)?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("txid must be 32 bytes hex"))?;
@@ -302,12 +309,13 @@ fn main() -> Result<()> {
                         txid: txid_bytes,
                         vout,
                     },
-                    pubkey: [0; 32],
+                    sig_type: SigType::MlDsa44,
+                    pubkey: Vec::new(),
                     signature: vec![],
                 }],
                 outputs: vec![TxOutput {
                     amount: amount - fee,
-                    lock: OutputLock::PubKeyHash(my_addr),
+                    lock: OutputLock::PqcHash(my_addr),
                 }],
             };
             tx.sign_all(&sk);

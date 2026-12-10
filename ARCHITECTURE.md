@@ -22,7 +22,7 @@ pearltypeproj/
 ├── Cargo.toml              # Workspace root
 ├── ARCHITECTURE.md         # This specification
 ├── crates/
-│   ├── utxo/               # UTXO types, transactions, native JobEscrow covenants, Ed25519 signatures
+│   ├── utxo/               # UTXO types, transactions, native JobEscrow covenants, ML-DSA-44 signatures
 │   ├── consensus/          # Block headers, PoUW certificate validation, difficulty retargeting, emission
 │   ├── pouw-miner/         # Cross-vendor wgpu (Vulkan/Metal/DX12) INT8 GEMM engine, optional CUDA dp4a backend, job runner, benchmark
 │   ├── storage/            # Persistent redb chain/UTXO store + content-addressed BLAKE3 blob store
@@ -45,7 +45,7 @@ staying cross-vendor `INT8` instead of Hopper/Blackwell-only FP8 (AGENTS.md #2).
 | `cuPOW` / `NoisyGEMM` | `FallbackGemm` / `PaidJob` GEMM (`gemm_int8`, `verify_pouw_full`) |
 | Jackpot policy/checks | Sensitivity rule + `BlockChallenge` / `Challenge` game (P0.2) |
 | `grain` (1e-8 PRL) | **nacre** (1e-6 `PRLT`) — 1 PRLT = 1,000,000 nacre |
-| `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address (Ed25519 today → ML-DSA-44, P0.5) |
+| `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address + `PqcHash` ML-DSA-44 lock (FIPS 204) |
 | `pearld`, `oyster`, cert versions | `node`, `wallet`, `PouwCertificate` + `pouw_meta`-style binding |
 | FP8-only mining (v4/PIP-3) | **Not ported by design** — consensus requires only `INT8×INT8→INT32` |
 | pool protocol (generic Stratum) | **Stratum-PRLT** (`pool` / `pool-mine` / `pool-payout`; a share is a valid `PouwCertificate` under the network target) |
@@ -61,16 +61,17 @@ Pearlite-native names.
 
 Rather than adding a full EVM/smart-contract VM, the ledger uses a **parallelizable UTXO model** with **5 native transaction types**:
 
-1. **`Transfer`**: Standard UTXO spend (inputs signed with `Ed25519` today; PQC migration to ML-DSA-44 planned pre-mainnet — see IMPROVEMENT_PLAN P0.5, addresses stay `BLAKE3(pubkey)`).
+1. **`Transfer`**: Standard UTXO spend. Consensus uses **ML-DSA-44 (FIPS 204)** via `PqcHash` locks and `TxInput.sig_type`; Ed25519 is legacy-only and sunset at height 1. Addresses stay `BLAKE3(pubkey)` (32 B).
 2. **`JobEscrow`**: Buyer locks `amount` tokens for a compute job:
    * `model_hash` (`[u8; 32]`): Content hash of the quantized model / weights.
    * `input_hash` (`[u8; 32]`): Hash of the prompt / input tensor batch.
    * `work_units` (`u64`): Estimated deterministic MACs/ops required.
    * `expiry_height` (`u64`): Block height after which the buyer can reclaim funds if unfulfilled.
-   * `buyer_pubkey` (`[u8; 32]`): Refund recipient.
-3. **`JobClaim`**: Miner (or block producer) references an unspent `JobEscrow` UTXO, provides `output_hash` + `spot_check_proof`, and routes the escrowed fee to `miner_pubkey` (subject to a `CHALLENGE_WINDOW` lock before spendability).
+   * `buyer_pubkey_hash` (`[u8; 32]`): Refund recipient.
+   * `min_vram_mb` (`u64`): Worker VRAM budget the buyer requires (default 6 GB).
+3. **`JobClaim`**: Miner references an unspent `JobEscrow` UTXO and commits `output_hash` plus `layer_roots` (one BLAKE3 root per layer). The chain re-executes the on-chain payload and checks every root; the escrowed amount becomes a `ChallengeLocked` miner bond for `CHALLENGE_WINDOW`, minus the 5% burn.
 4. **`JobRefund`**: Buyer reclaims an unfulfilled `JobEscrow` UTXO once `chain_height > expiry_height`.
-5. **`Challenge`**: Any verifier who re-runs the job and finds `actual_output_hash != claimed_output_hash` submits a fraud proof within `CHALLENGE_WINDOW` blocks, slashing the miner's locked job reward/bond and claiming a bounty.
+5. **`Challenge { layer, actual_output_hash }`**: A verifier names one layer, adds a `MIN_CHALLENGE_BOND`, and consensus accepts the challenge only after re-executing the payload and proving the committed layer root is wrong. A random/differing hash is not proof; an invalid challenge is rejected. The challenger receives the claim plus the bond.
 
 ---
 
@@ -85,23 +86,29 @@ Each block header commits to:
 * `nonce` (`u64`)
 * `pouw_cert`:
   * `mode`: `PaidJob { job_tx_id, output_hash }` or `FallbackGemm`
-  * `matrix_dim` (`u32`): Dimension $N$ of the deterministic $N \times N$ `INT8 × INT8 → INT32` GEMM workload seeded from `prev_hash || merkle_root || nonce`.
+  * `matrix_dim` (`u32`): Dimension $N$ of the deterministic $N \times N$ `INT8 × INT8 → INT32` GEMM workload. The seed is canonical and binds `prev_hash`, `merkle_root`, `timestamp`, target, nonce, `mode`, and `matrix_dim`.
   * `spot_check_indices` & `spot_check_values`: Deterministic row/column dot-product proofs (derived via Fiat-Shamir `BLAKE3` over the output commitment) that any full node can verify in $O(N)$ time in microseconds.
   * `work_hash` (`[u8; 32]`): `BLAKE3(header_prefix || output_commitment)` which must satisfy `work_hash <= difficulty_target`.
 
-### 4.2 Why `INT8 × INT8 → INT32`?
+### 4.2 Chain Weight and Validation
+* Chain weight is **PoW-only**: `block_work` has no `mode` branch.
+* `PaidJob` is a validated label: the header must contain exactly one `JobClaim` spending the named `job_txid` with the same `output_hash`, and the label is part of `work_seed` so a mined header cannot be relabelled.
+* Full nodes re-execute every block commitment and every job claim; light nodes (`--light-verify`) rely on the bonded `BlockChallenge` / `Challenge` games, which are proved by re-execution before a slash is applied.
+* Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`), not JSON hashing.
+
+### 4.3 Why `INT8 × INT8 → INT32`?
 * **Bit-Exact Cross-Vendor Determinism:** Integer accumulation (`i8 * i8 -> i32`) produces identical results across NVIDIA, AMD, Intel, and CPU verifiers—avoiding floating-point rounding drift that forces hardware whitelists.
 * **AI-Aligned:** Modern quantized LLM inference (GGUF/GPTQ/AWQ `INT8`) relies heavily on `INT8` matrix multiplication.
 
 ---
 
-## 5. Tokenomics (Decided — code pending)
+## 5. Tokenomics
 * **Target Block Time:** `60s` (devnet configurable down to `1–5s`).
-* **Difficulty Retarget:** LWMA over `60` blocks (code still at `10`; see T4).
+* **Difficulty Retarget:** LWMA over `60` blocks, full 256-bit targets, median-time-past lower bound, and a +2 h future-drift limit.
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
-* **Max Supply:** `1,000,000,000` target. Start at **~347 PRLT/block**, halving every 2,000,000 blocks, plus a **10 PRLT/block permanent tail** (~0.5%/yr). Current code still uses 50 PRLT with no tail — see T1/T2.
-* **Job Fees:** 95% to miner, **5% burned** (after the P0.1 `PaidJob` fix).
-* **Fee Market:** 2 MB max block, 100 jobs/block max, 1 base-unit/byte minimum relay, fee-rate ordering (T5, not yet enforced).
-* **Challenge Window:** `720` blocks / 12h (code still at 10; see T7).
+* **Max Supply:** `1,000,000,000` target for the decaying curve. Start at **347 PRLT/block**, halve smoothly every 2,000,000 blocks (integer fixed-point), plus a **10 PRLT/block permanent tail** (~0.5%/yr, intentionally uncapped). The decay-curve sum is pinned by `test_emission_schedule_is_integer_and_hits_1b`.
+* **Job Fees:** 95% to miner, **5% burned** in `JobClaim` (enforced in the UTXO layer).
+* **Fee Market:** 2 MB max canonical block, 100 job txs/block, 1 nacre/byte minimum relay, fee-rate ordering, mempool count/byte caps with eviction.
+* **Challenge Window:** `720` blocks / 12 h for block rewards and job claims; pools pay only matured outputs.
 * **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 **nacre** (the minor unit; never "grain", "satoshi", or any Pearl name).
-* **Funding:** no treasury, no premine; opt-in **1% pool fee** (default-on, operator-overridable).
+* **Funding:** no treasury, no premine; opt-in **1% pool fee** (`--pool-fee-bps`, default 100, operator-overridable).

@@ -10,9 +10,7 @@ use consensus::{
     block_reward, compute_merkle_root, retarget_difficulty_target, verify_pouw_certificate, Block,
     PouwMode, POUW_MATRIX_DIM, TARGET_BLOCK_TIME_SECS,
 };
-use ed25519_dalek::SigningKey;
 use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
-use rand::rngs::OsRng;
 use state::{NodeState, P2pMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use storage::blobs::BlobStore;
 use storage::ChainStore;
 use utxo::{
-    pubkey_hash, OutPoint, OutputLock, Transaction, TxInput, TxKind, TxOutput, UtxoSet,
-    CHALLENGE_WINDOW,
+    OutPoint, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, UtxoSet,
+    CHALLENGE_WINDOW, DEFAULT_MIN_VRAM_MB,
 };
 
 #[derive(Parser)]
@@ -76,6 +74,9 @@ enum Commands {
         /// bonded block-reward challenge game instead (for large matrix dimensions).
         #[arg(long, default_value_t = false)]
         light_verify: bool,
+        /// Worker VRAM budget in MB; paid jobs declaring more are skipped.
+        #[arg(long, default_value_t = utxo::DEFAULT_MIN_VRAM_MB)]
+        vram_mb: u64,
     },
     /// Run a Stratum-PoUW pool server that hands out work templates and tracks worker shares.
     Pool {
@@ -112,10 +113,13 @@ enum Commands {
         data_dir: PathBuf,
         #[arg(long)]
         pool_key: Option<String>,
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 10_000)]
         fee: u64,
         #[arg(long, default_value_t = 1)]
         min_payout: u64,
+        /// Opt-in pool fee in basis points (default 1%).
+        #[arg(long, default_value_t = 100)]
+        pool_fee_bps: u64,
     },
 }
 
@@ -126,23 +130,23 @@ fn load_or_create_key_at(
     if let Some(h) = hex_override {
         let bytes: [u8; 32] = hex::decode(h)?
             .try_into()
-            .map_err(|_| anyhow::anyhow!("miner_key must be 32 bytes hex"))?;
-        return Ok(SigningKey::from_bytes(&bytes));
+            .map_err(|_| anyhow::anyhow!("key must be a 32-byte ML-DSA seed in hex"))?;
+        return Ok(SigningKey::from_seed(&bytes));
     }
     if key_path.exists() {
         let content = std::fs::read_to_string(key_path)?;
         let bytes: [u8; 32] = hex::decode(content.trim())?
             .try_into()
-            .map_err(|_| anyhow::anyhow!("corrupt keyfile"))?;
-        return Ok(SigningKey::from_bytes(&bytes));
+            .map_err(|_| anyhow::anyhow!("corrupt keyfile (expected a 32-byte ML-DSA seed)"))?;
+        return Ok(SigningKey::from_seed(&bytes));
     }
     if let Some(parent) = key_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let key = SigningKey::generate(&mut OsRng);
-    std::fs::write(key_path, hex::encode(key.to_bytes()))?;
+    let key = SigningKey::generate();
+    std::fs::write(key_path, hex::encode(key.to_seed()))?;
     Ok(key)
 }
 
@@ -169,8 +173,14 @@ fn main() -> Result<()> {
             println!("Backend: {}", backend.description());
             let r = run_benchmark(&backend, dim, iters);
             println!(
-                "INT8 GEMM ({}x{}, {} iters): {:.4}s | {:.3} GOPS | Bit-exact CPU match: {}",
-                r.dim, r.dim, r.iters, r.total_secs, r.gops, r.bit_exact_cpu_match
+                "INT8 GEMM ({}x{}, {} iters): {:.4}s | {:.3} GOPS | {:.0} PRLT H/s (1 H = 1 INT8 MAC) | Bit-exact CPU match: {}",
+                r.dim,
+                r.dim,
+                r.iters,
+                r.total_secs,
+                r.gops,
+                r.gops * 1e9,
+                r.bit_exact_cpu_match
             );
         }
         Commands::Verify { data_dir, limit } => {
@@ -202,10 +212,10 @@ fn main() -> Result<()> {
             println!("=== Starting Local PoUW Devnet ===");
             println!("Compute Backend: {}", backend.description());
 
-            let miner_key = SigningKey::generate(&mut OsRng);
-            let buyer_key = SigningKey::generate(&mut OsRng);
-            let miner_addr = pubkey_hash(&miner_key.verifying_key().to_bytes());
-            let buyer_addr = pubkey_hash(&buyer_key.verifying_key().to_bytes());
+            let miner_key = SigningKey::generate();
+            let buyer_key = SigningKey::generate();
+            let miner_addr = miner_key.address();
+            let buyer_addr = buyer_key.address();
 
             // Devnet follows the same LWMA retarget rule as a real node.
             let mut headers: Vec<consensus::BlockHeader> = Vec::new();
@@ -228,11 +238,11 @@ fn main() -> Result<()> {
                         outputs: vec![
                             TxOutput {
                                 amount: reward / 2,
-                                lock: OutputLock::PubKeyHash(miner_addr),
+                                lock: OutputLock::PqcHash(miner_addr),
                             },
                             TxOutput {
                                 amount: reward - reward / 2,
-                                lock: OutputLock::PubKeyHash(buyer_addr),
+                                lock: OutputLock::PqcHash(buyer_addr),
                             },
                         ],
                     };
@@ -247,19 +257,20 @@ fn main() -> Result<()> {
                         inputs: vec![],
                         outputs: vec![TxOutput {
                             amount: reward,
-                            lock: OutputLock::PubKeyHash(miner_addr),
+                            lock: OutputLock::PqcHash(miner_addr),
                         }],
                     };
                     txs.push(cb);
 
                     if let Some(prev_out) = buyer_utxo.take() {
                         let available = utxos.entries[&prev_out].amount;
-                        let job_fee = 1_000_000;
+                        let job_fee = (available / 2).max(1);
                         let mut escrow_tx = Transaction {
                             kind: TxKind::JobEscrow,
                             inputs: vec![TxInput {
                                 prev_out,
-                                pubkey: [0; 32],
+                                sig_type: utxo::SigType::MlDsa44,
+                                pubkey: Vec::new(),
                                 signature: vec![],
                             }],
                             outputs: vec![
@@ -271,11 +282,12 @@ fn main() -> Result<()> {
                                         work_units: 50_000,
                                         expiry_height: height + 50,
                                         buyer_pubkey_hash: buyer_addr,
+                                        min_vram_mb: DEFAULT_MIN_VRAM_MB,
                                     },
                                 },
                                 TxOutput {
-                                    amount: available - job_fee - 1000,
-                                    lock: OutputLock::PubKeyHash(buyer_addr),
+                                    amount: available.saturating_sub(job_fee + 1000),
+                                    lock: OutputLock::PqcHash(buyer_addr),
                                 },
                             ],
                         };
@@ -295,7 +307,7 @@ fn main() -> Result<()> {
                         inputs: vec![],
                         outputs: vec![TxOutput {
                             amount: reward,
-                            lock: OutputLock::PubKeyHash(miner_addr),
+                            lock: OutputLock::PqcHash(miner_addr),
                         }],
                     };
                     txs.push(cb);
@@ -306,14 +318,16 @@ fn main() -> Result<()> {
                         let mut claim_tx = Transaction {
                             kind: TxKind::JobClaim {
                                 output_hash: out_hash,
+                                layer_roots: vec![out_hash],
                             },
                             inputs: vec![TxInput {
                                 prev_out,
-                                pubkey: [0; 32],
+                                sig_type: utxo::SigType::MlDsa44,
+                                pubkey: Vec::new(),
                                 signature: vec![],
                             }],
                             outputs: vec![TxOutput {
-                                amount,
+                                amount: amount - amount * 500 / 10_000,
                                 lock: OutputLock::ChallengeLocked {
                                     miner_pubkey_hash: miner_addr,
                                     unlock_height: height + CHALLENGE_WINDOW,
@@ -384,13 +398,15 @@ fn main() -> Result<()> {
             block_time,
             miner_key,
             light_verify,
+            vram_mb,
         } => {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let node_key =
                 load_or_create_key_at(&data_dir.with_extension("key"), miner_key.as_deref())?;
-            let miner_addr = pubkey_hash(&node_key.verifying_key().to_bytes());
+            let miner_addr = node_key.address();
             let state = NodeState::new(store, blobs, block_time);
+            state.set_miner_vram_mb(vram_mb);
             state.ensure_genesis(miner_addr)?;
             if light_verify {
                 state.store.set_full_verification(false)?;
@@ -436,7 +452,7 @@ fn main() -> Result<()> {
                         };
                         let mut fees = 0u64;
                         let mut included: Vec<Transaction> = Vec::new();
-                        for tx in st.mempool_snapshot() {
+                        for tx in st.mempool_snapshot_by_fee_rate() {
                             if let Ok(fee) = utxos.apply_tx(&tx, height, 0) {
                                 fees = fees.saturating_add(fee);
                                 included.push(tx);
@@ -445,16 +461,21 @@ fn main() -> Result<()> {
 
                         let mut mode = PouwMode::FallbackGemm;
                         if let Some((op, amount, payload)) = st.find_claimable_job() {
-                            let (output_hash, _) = execute_compute_job(&backend, &payload);
+                            let (output_hash, _, layer_roots) =
+                                execute_compute_job(&backend, &payload);
                             let mut claim_tx = Transaction {
-                                kind: TxKind::JobClaim { output_hash },
+                                kind: TxKind::JobClaim {
+                                    output_hash,
+                                    layer_roots,
+                                },
                                 inputs: vec![TxInput {
                                     prev_out: op,
-                                    pubkey: [0; 32],
-                                    signature: vec![],
+                                    sig_type: utxo::SigType::MlDsa44,
+                                    pubkey: Vec::new(),
+                                    signature: Vec::new(),
                                 }],
                                 outputs: vec![TxOutput {
-                                    amount,
+                                    amount: amount - amount * 500 / 10_000,
                                     lock: OutputLock::ChallengeLocked {
                                         miner_pubkey_hash: miner_addr,
                                         unlock_height: height + CHALLENGE_WINDOW,
@@ -537,7 +558,7 @@ fn main() -> Result<()> {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let key = load_or_create_key_at(&pool_key_path(&data_dir), pool_key.as_deref())?;
-            let pool_addr = pubkey_hash(&key.verifying_key().to_bytes());
+            let pool_addr = key.address();
             let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis(pool_addr)?;
 
@@ -560,7 +581,7 @@ fn main() -> Result<()> {
             worker_key_file,
         } => {
             let worker_key = load_or_create_key_at(&worker_key_file, None)?;
-            let worker_addr = pubkey_hash(&worker_key.verifying_key().to_bytes());
+            let worker_addr = worker_key.address();
             println!("Pool worker addr: {}", hex::encode(worker_addr));
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
@@ -573,6 +594,7 @@ fn main() -> Result<()> {
             pool_key,
             fee,
             min_payout,
+            pool_fee_bps,
         } => {
             let key_path = pool_key_path(&data_dir);
             anyhow::ensure!(
@@ -582,7 +604,7 @@ fn main() -> Result<()> {
             );
             let key = load_or_create_key_at(&key_path, pool_key.as_deref())?;
             let shares_path = data_dir.with_extension("pool.shares.json");
-            pool::run_pool_payout(&rpc, &key, &shares_path, fee, min_payout)?;
+            pool::run_pool_payout(&rpc, &key, &shares_path, fee, min_payout, pool_fee_bps)?;
         }
     }
 

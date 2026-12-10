@@ -5,6 +5,7 @@ use consensus::{
 };
 use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::blobs::BlobStore;
@@ -22,14 +23,41 @@ pub enum P2pMessage {
     NewJobPayload(ComputeJobPayload),
 }
 
+/// Maximum canonical size of one relayed transaction.
+pub const MAX_TX_BYTES: usize = 100_000;
+/// Mempool count ceiling.
+pub const MAX_MEMPOOL_TXS: usize = 10_000;
+/// Mempool byte ceiling (canonical encoding).
+pub const MAX_MEMPOOL_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct MempoolMeta {
+    size: u64,
+    fee: u64,
+}
+
+impl MempoolMeta {
+    fn fee_rate(&self) -> u128 {
+        if self.size == 0 {
+            0
+        } else {
+            self.fee as u128 * 1_000_000 / self.size as u128
+        }
+    }
+}
+
 pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
     pub mempool: Mutex<Vec<Transaction>>,
+    mempool_meta: Mutex<HashMap<Hash, MempoolMeta>>,
+    mempool_bytes: AtomicU64,
     mempool_revision: AtomicU64,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
     pub target_block_time_secs: u64,
+    /// Worker VRAM budget in MB; jobs declaring more are not claimed.
+    pub miner_vram_mb: AtomicU64,
 }
 
 impl NodeState {
@@ -39,10 +67,13 @@ impl NodeState {
             store,
             blobs,
             mempool: Mutex::new(Vec::new()),
+            mempool_meta: Mutex::new(HashMap::new()),
+            mempool_bytes: AtomicU64::new(0),
             mempool_revision: AtomicU64::new(0),
             gossip_tx,
             peer_count: Mutex::new(0),
             target_block_time_secs,
+            miner_vram_mb: AtomicU64::new(utxo::DEFAULT_MIN_VRAM_MB),
         })
     }
 
@@ -59,7 +90,7 @@ impl NodeState {
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(0),
-                lock: OutputLock::PubKeyHash(genesis_addr),
+                lock: OutputLock::PqcHash(genesis_addr),
             }],
         };
         let genesis = Block {
@@ -93,7 +124,25 @@ impl NodeState {
     }
 
     pub fn add_to_mempool(&self, tx: Transaction) -> Result<Hash> {
+        self.insert_mempool_tx(tx, false)
+    }
+
+    /// Insert a job-fraud challenge that the watcher has already proved by
+    /// re-executing the claim. Ordinary mempool validation cannot prove fraud
+    /// without the job payload, so this is the only path that accepts one.
+    pub fn add_verified_job_challenge(&self, tx: Transaction) -> Result<Hash> {
+        self.insert_mempool_tx(tx, true)
+    }
+
+    fn insert_mempool_tx(&self, tx: Transaction, job_fraud_verified: bool) -> Result<Hash> {
         let txid = tx.txid();
+        let size = tx.canonical_size() as u64;
+        anyhow::ensure!(size > 0, "empty transaction");
+        anyhow::ensure!(
+            size <= MAX_TX_BYTES as u64,
+            "transaction {size} bytes exceeds relay limit {MAX_TX_BYTES}"
+        );
+
         let mut utxos = self.store.load_utxo_set()?;
         let height = self.store.tip()?.map(|(h, _, _)| h + 1).unwrap_or(1);
 
@@ -104,11 +153,48 @@ impl NodeState {
         // Validate against the chain plus every mempool tx, so conflicting
         // spends of the same outpoint cannot both enter the pool.
         for existing in pool.iter() {
-            utxos.apply_tx(existing, height, 0)?;
+            let existing_job = matches!(existing.kind, TxKind::Challenge { .. });
+            utxos.apply_tx_with_fraud(existing, height, 0, false, existing_job)?;
         }
-        utxos.apply_tx(&tx, height, 0)?;
+        let outcome = utxos.apply_tx_with_fraud(&tx, height, 0, false, job_fraud_verified)?;
+        let paid = outcome.fee.saturating_add(outcome.burned);
+        let min_fee = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+        anyhow::ensure!(
+            paid >= min_fee,
+            "relay fee {paid} below {min_fee} (1 nacre/byte)"
+        );
+
+        let mut meta = self.mempool_meta.lock().unwrap();
+        let mut bytes = self.mempool_bytes.load(Ordering::Relaxed);
+        let new_meta = MempoolMeta { size, fee: paid };
+        if pool.len() >= MAX_MEMPOOL_TXS || bytes.saturating_add(size) > MAX_MEMPOOL_BYTES {
+            let worst = pool
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, existing)| {
+                    meta.get(&existing.txid())
+                        .copied()
+                        .map(|m| (idx, m.fee_rate()))
+                })
+                .min_by_key(|(_, rate)| *rate);
+            let Some((idx, worst_rate)) = worst else {
+                anyhow::bail!("mempool is full");
+            };
+            anyhow::ensure!(
+                new_meta.fee_rate() > worst_rate,
+                "mempool full: new fee rate is not better than the eviction floor"
+            );
+            let removed = pool.remove(idx);
+            if let Some(old) = meta.remove(&removed.txid()) {
+                bytes = bytes.saturating_sub(old.size);
+            }
+        }
 
         pool.push(tx.clone());
+        meta.insert(txid, new_meta);
+        bytes = bytes.saturating_add(size);
+        self.mempool_bytes.store(bytes, Ordering::Relaxed);
+        drop(meta);
         drop(pool);
         self.bump_mempool_revision();
         let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
@@ -124,23 +210,56 @@ impl NodeState {
             .flat_map(|tx| tx.inputs.iter().map(|input| input.prev_out))
             .collect();
         let mut pool = self.mempool.lock().unwrap();
+        let mut meta = self.mempool_meta.lock().unwrap();
         let before = pool.len();
+        let mut removed_bytes = 0u64;
         pool.retain(|tx| {
-            !included.contains(&tx.txid())
+            let keep = !included.contains(&tx.txid())
                 && !tx
                     .inputs
                     .iter()
-                    .any(|input| spent.contains(&input.prev_out))
+                    .any(|input| spent.contains(&input.prev_out));
+            if !keep {
+                if let Some(old) = meta.remove(&tx.txid()) {
+                    removed_bytes = removed_bytes.saturating_add(old.size);
+                }
+            }
+            keep
         });
         let changed = pool.len() != before;
+        if removed_bytes > 0 {
+            self.mempool_bytes
+                .fetch_sub(removed_bytes, Ordering::Relaxed);
+        }
+        drop(meta);
         drop(pool);
         if changed {
             self.bump_mempool_revision();
         }
     }
 
+    #[allow(dead_code)]
     pub fn mempool_snapshot(&self) -> Vec<Transaction> {
         self.mempool.lock().unwrap().clone()
+    }
+
+    /// Mempool snapshot ordered by fee rate (highest first) for block templates.
+    pub fn mempool_snapshot_by_fee_rate(&self) -> Vec<Transaction> {
+        let pool = self.mempool.lock().unwrap();
+        let meta = self.mempool_meta.lock().unwrap();
+        let mut txs: Vec<(u128, Transaction)> = pool
+            .iter()
+            .map(|tx| {
+                let rate = meta.get(&tx.txid()).map(|m| m.fee_rate()).unwrap_or(0);
+                (rate, tx.clone())
+            })
+            .collect();
+        txs.sort_by_key(|a| std::cmp::Reverse(a.0));
+        txs.into_iter().map(|(_, tx)| tx).collect()
+    }
+
+    pub fn mempool_bytes(&self) -> u64 {
+        self.mempool_bytes.load(Ordering::Relaxed)
     }
 
     /// Monotonic revision counter; changes whenever the mempool contents change.
@@ -161,9 +280,10 @@ impl NodeState {
         let model_hash = payload.model_hash();
         let input_hash = payload.input_hash();
         let bytes = serde_json::to_vec(&payload)?;
-        let blob_hash = self.blobs.put(&bytes)?;
-        self.store
-            .put_job_index(&model_hash, &input_hash, &blob_hash)?;
+        // Keep the content-addressed blob for large model distribution, and the
+        // redb copy so consensus can prove claims without the blob directory.
+        let _ = self.blobs.put(&bytes)?;
+        self.store.put_job_payload(&payload)?;
         if gossip {
             let _ = self.gossip_tx.send(P2pMessage::NewJobPayload(payload));
         }
@@ -175,20 +295,30 @@ impl NodeState {
         model_hash: &Hash,
         input_hash: &Hash,
     ) -> Option<ComputeJobPayload> {
-        let blob_hash = self.store.get_job_index(model_hash, input_hash).ok()??;
-        let bytes = self.blobs.get(&blob_hash).ok()??;
-        serde_json::from_slice(&bytes).ok()
+        self.store
+            .get_job_payload(model_hash, input_hash)
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_miner_vram_mb(&self, mb: u64) {
+        self.miner_vram_mb.store(mb, Ordering::Relaxed);
     }
 
     pub fn find_claimable_job(&self) -> Option<(OutPoint, u64, ComputeJobPayload)> {
         let utxos = self.store.load_utxo_set().ok()?;
+        let budget = self.miner_vram_mb.load(Ordering::Relaxed);
         for (op, out) in &utxos.entries {
             if let OutputLock::JobEscrow {
                 model_hash,
                 input_hash,
+                min_vram_mb,
                 ..
             } = out.lock
             {
+                if min_vram_mb > budget {
+                    continue;
+                }
                 if let Some(payload) = self.get_job_payload(&model_hash, &input_hash) {
                     return Some((*op, out.amount, payload));
                 }
@@ -201,21 +331,20 @@ impl NodeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
-    use utxo::{pubkey_hash, TxInput};
+    use utxo::{SigType, SigningKey, TxInput};
 
     fn transfer(from: OutPoint, amount: u64, key: &SigningKey, to: Hash) -> Transaction {
         let mut tx = Transaction {
             kind: TxKind::Transfer,
             inputs: vec![TxInput {
                 prev_out: from,
-                pubkey: [0; 32],
+                sig_type: SigType::MlDsa44,
+                pubkey: Vec::new(),
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount,
-                lock: OutputLock::PubKeyHash(to),
+                lock: OutputLock::PqcHash(to),
             }],
         };
         tx.sign_all(key);
@@ -229,23 +358,59 @@ mod tests {
         let store = ChainStore::open(dir.join("chain.redb")).unwrap();
         let blobs = BlobStore::open(dir.join("blobs")).unwrap();
 
-        let key = SigningKey::generate(&mut OsRng);
-        let addr = pubkey_hash(&key.verifying_key().to_bytes());
-        let other = pubkey_hash(&SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
+        let key = SigningKey::generate();
+        let addr = key.address();
+        let other = SigningKey::generate().address();
 
         let state = NodeState::new(store, blobs, 60);
         state.ensure_genesis(addr).unwrap();
+
+        // Genesis carries no subsidy (launch ramp starts at zero), so mine block 1
+        // to the test address before exercising the mempool.
+        let genesis = state.store.get_block(0).unwrap().unwrap();
+        let height = 1u64;
+        let target = state.next_difficulty_target().unwrap();
+        let cb = Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: consensus::block_reward(height),
+                lock: OutputLock::PqcHash(addr),
+            }],
+        };
+        let header = pouw_miner::mine_header(
+            &pouw_miner::ComputeBackend::new_auto(),
+            pouw_miner::MineParams {
+                height,
+                prev_hash: genesis.header.block_hash(),
+                merkle_root: consensus::compute_merkle_root(std::slice::from_ref(&cb)),
+                timestamp: genesis.header.timestamp + 1,
+                difficulty_target: target,
+                mode: consensus::PouwMode::FallbackGemm,
+                matrix_dim: consensus::POUW_MATRIX_DIM,
+                accept_target: None,
+                nonce_start: 0,
+            },
+        );
+        state
+            .store
+            .commit_block(&consensus::Block {
+                header,
+                txs: vec![cb],
+            })
+            .unwrap();
 
         let utxos = state.store.load_utxo_set().unwrap();
         let (outpoint, output) = utxos
             .entries
             .iter()
+            .filter(|(_, v)| v.amount > 1)
             .map(|(k, v)| (*k, v.clone()))
             .next()
             .unwrap();
 
-        let tx1 = transfer(outpoint, output.amount - 1, &key, other);
-        let tx2 = transfer(outpoint, output.amount - 2, &key, addr);
+        let tx1 = transfer(outpoint, output.amount / 2, &key, other);
+        let tx2 = transfer(outpoint, output.amount / 2 + 1, &key, addr);
 
         // First spend enters the pool; the conflicting second spend must be rejected.
         state.add_to_mempool(tx1.clone()).unwrap();

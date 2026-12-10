@@ -1,16 +1,89 @@
 use anyhow::{bail, ensure, Result};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{
+    Signature as Ed25519Signature, SigningKey as Ed25519SigningKey, Verifier, VerifyingKey,
+};
+use ml_dsa::{
+    EncodedVerifyingKey, Generate, Keypair, MlDsa44, Signature as MlDsaSignature, Signer,
+    SigningKey as MlDsaSigningKey, Verifier as MlDsaVerifier, VerifyingKey as MlDsaVerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub type Hash = [u8; 32];
 
-/// Challenge window (in blocks) before a claimed job reward becomes spendable.
-pub const CHALLENGE_WINDOW: u64 = 10;
+/// Challenge window (in blocks) before a claimed job reward or block reward becomes spendable.
+/// 720 blocks at the 60 s target is 12 hours.
+pub const CHALLENGE_WINDOW: u64 = 720;
 
-/// Compute BLAKE3 hash of an Ed25519 public key.
-pub fn pubkey_hash(pubkey: &[u8; 32]) -> Hash {
+/// Minimum value a challenger must put at risk on a job-fraud challenge.
+pub const MIN_CHALLENGE_BOND: u64 = 10_000;
+
+/// Fraction of a job fee burned, in basis points (5%).
+pub const JOB_FEE_BURN_BPS: u64 = 500;
+
+/// Ed25519 spends are disabled from the first post-genesis block. Keep the
+/// verifier only for legacy test vectors and pre-genesis tooling; ML-DSA-44 is
+/// the consensus signature.
+pub const ED25519_SUNSET_HEIGHT: u64 = 1;
+
+/// ML-DSA-44 encoded key and signature sizes (FIPS 204).
+pub const ML_DSA_44_PUBKEY_BYTES: usize = 1312;
+pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2420;
+
+/// Default minimum VRAM a paid job advertises (GB).
+pub const DEFAULT_MIN_VRAM_MB: u64 = 6_000;
+
+/// Compute BLAKE3 hash of a public key (32-byte Ed25519 or 1312-byte ML-DSA-44).
+pub fn pubkey_hash(pubkey: &[u8]) -> Hash {
     *blake3::hash(pubkey).as_bytes()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SigType {
+    /// Legacy Ed25519; rejected at consensus heights at or above the sunset height.
+    #[default]
+    Ed25519,
+    /// ML-DSA-44 (FIPS 204), the Pearlite consensus signature.
+    MlDsa44,
+}
+
+/// A Pearlite signing key. The 32-byte key file format is the ML-DSA seed.
+#[derive(Clone)]
+pub struct SigningKey {
+    inner: MlDsaSigningKey<MlDsa44>,
+}
+
+impl SigningKey {
+    pub fn generate() -> Self {
+        Self {
+            inner: MlDsaSigningKey::<MlDsa44>::generate(),
+        }
+    }
+
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let seed = ml_dsa::Seed::from(*seed);
+        Self {
+            inner: MlDsaSigningKey::<MlDsa44>::from_seed(&seed),
+        }
+    }
+
+    pub fn to_seed(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(self.inner.to_seed().as_slice());
+        out
+    }
+
+    pub fn public_key(&self) -> Vec<u8> {
+        self.inner.verifying_key().encode().as_slice().to_vec()
+    }
+
+    pub fn address(&self) -> Hash {
+        pubkey_hash(&self.public_key())
+    }
+
+    pub fn sign(&self, digest: &Hash) -> Vec<u8> {
+        self.inner.sign(digest).encode().as_slice().to_vec()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -22,14 +95,20 @@ pub struct OutPoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxInput {
     pub prev_out: OutPoint,
-    pub pubkey: [u8; 32],
+    #[serde(default)]
+    pub sig_type: SigType,
+    #[serde(default)]
+    pub pubkey: Vec<u8>,
+    #[serde(default)]
     pub signature: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputLock {
-    /// Standard single-signature P2PKH-style lock.
+    /// Legacy single-signature Ed25519 lock (unspendable at/after the sunset height).
     PubKeyHash(Hash),
+    /// Native post-quantum lock verified with ML-DSA-44 (FIPS 204).
+    PqcHash(Hash),
     /// Native compute job escrow locked until claimed by a miner or refunded after expiry.
     JobEscrow {
         model_hash: Hash,
@@ -37,6 +116,9 @@ pub enum OutputLock {
         work_units: u64,
         expiry_height: u64,
         buyer_pubkey_hash: Hash,
+        /// Minimum worker VRAM the buyer expects for this job (MB).
+        #[serde(default = "default_min_vram_mb")]
+        min_vram_mb: u64,
     },
     /// Job reward locked for `CHALLENGE_WINDOW` blocks so fraud proofs can slash invalid work.
     ChallengeLocked {
@@ -55,6 +137,10 @@ pub enum OutputLock {
     },
 }
 
+fn default_min_vram_mb() -> u64 {
+    DEFAULT_MIN_VRAM_MB
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxOutput {
     pub amount: u64,
@@ -70,9 +156,17 @@ pub enum TxKind {
     JobEscrow,
     JobClaim {
         output_hash: Hash,
+        /// BLAKE3 commitment to each layer's output, oldest first. The chain
+        /// re-executes the payload and requires every root to match, so a claim
+        /// is proved rather than asserted.
+        #[serde(default)]
+        layer_roots: Vec<Hash>,
     },
     JobRefund,
     Challenge {
+        /// Layer whose committed output is disputed; `layers - 1` is the final output.
+        #[serde(default)]
+        layer: u32,
         actual_output_hash: Hash,
     },
     /// Slash a bonded block reward when the referenced block's full PoUW output
@@ -90,37 +184,211 @@ pub struct Transaction {
     pub outputs: Vec<TxOutput>,
 }
 
-impl Transaction {
-    /// Deterministic transaction ID (BLAKE3 over JSON-serialized tx).
-    pub fn txid(&self) -> Hash {
-        let bytes = serde_json::to_vec(self).expect("tx serialization cannot fail");
-        *blake3::hash(&bytes).as_bytes()
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// Value paid to the block producer (coinbase may claim this).
+    pub fee: u64,
+    /// Value destroyed by consensus (job-fee burn).
+    pub burned: u64,
+}
 
-    /// Canonical signing message covering `kind`, `inputs[*].prev_out`, and `outputs`.
-    pub fn signing_digest(&self) -> Hash {
-        #[derive(Serialize)]
-        struct SigningView<'a> {
-            kind: &'a TxKind,
-            prev_outs: Vec<&'a OutPoint>,
-            outputs: &'a [TxOutput],
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_hash(out: &mut Vec<u8>, hash: &Hash) {
+    out.extend_from_slice(hash);
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+fn put_hashes(out: &mut Vec<u8>, hashes: &[Hash]) {
+    put_u32(out, hashes.len() as u32);
+    for hash in hashes {
+        put_hash(out, hash);
+    }
+}
+
+fn encode_sig_type(out: &mut Vec<u8>, sig_type: SigType) {
+    out.push(match sig_type {
+        SigType::Ed25519 => 0,
+        SigType::MlDsa44 => 1,
+    });
+}
+
+fn encode_lock(out: &mut Vec<u8>, lock: &OutputLock) {
+    match lock {
+        OutputLock::PubKeyHash(hash) => {
+            out.push(0);
+            put_hash(out, hash);
         }
-        let view = SigningView {
-            kind: &self.kind,
-            prev_outs: self.inputs.iter().map(|i| &i.prev_out).collect(),
-            outputs: &self.outputs,
-        };
-        let bytes = serde_json::to_vec(&view).expect("signing view serialization cannot fail");
-        *blake3::hash(&bytes).as_bytes()
+        OutputLock::PqcHash(hash) => {
+            out.push(1);
+            put_hash(out, hash);
+        }
+        OutputLock::JobEscrow {
+            model_hash,
+            input_hash,
+            work_units,
+            expiry_height,
+            buyer_pubkey_hash,
+            min_vram_mb,
+        } => {
+            out.push(2);
+            put_hash(out, model_hash);
+            put_hash(out, input_hash);
+            put_u64(out, *work_units);
+            put_u64(out, *expiry_height);
+            put_hash(out, buyer_pubkey_hash);
+            put_u64(out, *min_vram_mb);
+        }
+        OutputLock::ChallengeLocked {
+            miner_pubkey_hash,
+            unlock_height,
+            job_txid,
+            claimed_output_hash,
+        } => {
+            out.push(3);
+            put_hash(out, miner_pubkey_hash);
+            put_u64(out, *unlock_height);
+            put_hash(out, job_txid);
+            put_hash(out, claimed_output_hash);
+        }
+        OutputLock::BlockReward {
+            miner_pubkey_hash,
+            unlock_height,
+            block_height,
+        } => {
+            out.push(4);
+            put_hash(out, miner_pubkey_hash);
+            put_u64(out, *unlock_height);
+            put_u64(out, *block_height);
+        }
+    }
+}
+
+fn encode_kind(out: &mut Vec<u8>, kind: &TxKind) {
+    match kind {
+        TxKind::Coinbase { height } => {
+            out.push(0);
+            put_u64(out, *height);
+        }
+        TxKind::Transfer => out.push(1),
+        TxKind::JobEscrow => out.push(2),
+        TxKind::JobClaim {
+            output_hash,
+            layer_roots,
+        } => {
+            out.push(3);
+            put_hash(out, output_hash);
+            put_hashes(out, layer_roots);
+        }
+        TxKind::JobRefund => out.push(4),
+        TxKind::Challenge {
+            layer,
+            actual_output_hash,
+        } => {
+            out.push(5);
+            put_u32(out, *layer);
+            put_hash(out, actual_output_hash);
+        }
+        TxKind::BlockChallenge { block_height } => {
+            out.push(6);
+            put_u64(out, *block_height);
+        }
+    }
+}
+
+fn encode_output(out: &mut Vec<u8>, output: &TxOutput) {
+    put_u64(out, output.amount);
+    encode_lock(out, &output.lock);
+}
+
+/// Canonical, versioned binary encoding of a transaction (including signatures).
+pub fn canonical_tx_bytes(tx: &Transaction) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PRLT-TX-V1");
+    encode_kind(&mut out, &tx.kind);
+    put_u32(&mut out, tx.inputs.len() as u32);
+    for input in &tx.inputs {
+        put_hash(&mut out, &input.prev_out.txid);
+        put_u32(&mut out, input.prev_out.vout);
+        encode_sig_type(&mut out, input.sig_type);
+        put_bytes(&mut out, &input.pubkey);
+        put_bytes(&mut out, &input.signature);
+    }
+    put_u32(&mut out, tx.outputs.len() as u32);
+    for output in &tx.outputs {
+        encode_output(&mut out, output);
+    }
+    out
+}
+
+/// Canonical signing view: kind, previous outpoints, signature types and outputs.
+/// Public keys and signatures are intentionally excluded (they are attached later).
+pub fn canonical_signing_bytes(tx: &Transaction) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PRLT-SIGN-V1");
+    encode_kind(&mut out, &tx.kind);
+    put_u32(&mut out, tx.inputs.len() as u32);
+    for input in &tx.inputs {
+        put_hash(&mut out, &input.prev_out.txid);
+        put_u32(&mut out, input.prev_out.vout);
+        encode_sig_type(&mut out, input.sig_type);
+    }
+    put_u32(&mut out, tx.outputs.len() as u32);
+    for output in &tx.outputs {
+        encode_output(&mut out, output);
+    }
+    out
+}
+
+impl Transaction {
+    /// Deterministic transaction ID over the canonical binary encoding.
+    pub fn txid(&self) -> Hash {
+        *blake3::hash(&canonical_tx_bytes(self)).as_bytes()
     }
 
-    /// Sign all inputs with the given Ed25519 signing key.
+    /// Canonical signing message covering `kind`, `inputs[*].prev_out`,
+    /// `inputs[*].sig_type`, and `outputs`.
+    pub fn signing_digest(&self) -> Hash {
+        *blake3::hash(&canonical_signing_bytes(self)).as_bytes()
+    }
+
+    /// Number of bytes in the canonical wire representation.
+    pub fn canonical_size(&self) -> usize {
+        canonical_tx_bytes(self).len()
+    }
+
+    /// Sign all inputs with an ML-DSA-44 key (the Pearlite consensus signature).
     pub fn sign_all(&mut self, key: &SigningKey) {
         let digest = self.signing_digest();
-        let sig = key.sign(&digest).to_bytes().to_vec();
-        let pk = key.verifying_key().to_bytes();
+        let sig = key.sign(&digest);
+        let pk = key.public_key();
         for input in &mut self.inputs {
-            input.pubkey = pk;
+            input.sig_type = SigType::MlDsa44;
+            input.pubkey = pk.clone();
+            input.signature = sig.clone();
+        }
+    }
+
+    /// Sign all inputs with the legacy Ed25519 scheme. Kept for test vectors and
+    /// pre-genesis tooling only; consensus rejects these at/after the sunset height.
+    pub fn sign_all_ed25519(&mut self, key: &Ed25519SigningKey) {
+        use ed25519_dalek::Signer as _;
+        let digest = self.signing_digest();
+        let sig = key.sign(&digest).to_bytes().to_vec();
+        let pk = key.verifying_key().to_bytes().to_vec();
+        for input in &mut self.inputs {
+            input.sig_type = SigType::Ed25519;
+            input.pubkey = pk.clone();
             input.signature = sig.clone();
         }
     }
@@ -140,7 +408,7 @@ impl UtxoSet {
         self.entries
             .values()
             .filter_map(|out| match &out.lock {
-                OutputLock::PubKeyHash(h) if h == addr => Some(out.amount),
+                OutputLock::PubKeyHash(h) | OutputLock::PqcHash(h) if h == addr => Some(out.amount),
                 OutputLock::ChallengeLocked {
                     miner_pubkey_hash, ..
                 } if miner_pubkey_hash == addr => Some(out.amount),
@@ -152,22 +420,25 @@ impl UtxoSet {
             .sum()
     }
 
-    /// Validate and apply a transaction at `block_height`. Returns total fees paid (0 for Coinbase).
+    /// Validate and apply a transaction at `block_height`. Returns the fee paid to
+    /// the block producer (0 for Coinbase).
     ///
-    /// `BlockChallenge` transactions are rejected here because a standalone UTXO set
-    /// cannot prove that the referenced block is fraudulent; the chain layer calls
-    /// [`Self::apply_tx_verified`] after re-executing the block.
+    /// `BlockChallenge` and `Challenge` transactions are rejected here because a
+    /// standalone UTXO set cannot prove fraud; the chain layer calls
+    /// [`Self::apply_tx_with_fraud`] after re-executing the referenced work.
     pub fn apply_tx(
         &mut self,
         tx: &Transaction,
         block_height: u64,
         max_coinbase: u64,
     ) -> Result<u64> {
-        self.apply_tx_verified(tx, block_height, max_coinbase, false)
+        Ok(self
+            .apply_tx_with_fraud(tx, block_height, max_coinbase, false, false)?
+            .fee)
     }
 
-    /// Like [`Self::apply_tx`], but `block_fraud_verified` asserts that the chain layer
-    /// has already re-executed the challenged block and confirmed its commitment is forged.
+    /// Like [`Self::apply_tx`], but `block_fraud_verified` asserts that the chain
+    /// layer has already re-executed the challenged block and confirmed forgery.
     pub fn apply_tx_verified(
         &mut self,
         tx: &Transaction,
@@ -175,6 +446,22 @@ impl UtxoSet {
         max_coinbase: u64,
         block_fraud_verified: bool,
     ) -> Result<u64> {
+        Ok(self
+            .apply_tx_with_fraud(tx, block_height, max_coinbase, block_fraud_verified, false)?
+            .fee)
+    }
+
+    /// Full validation path used by the chain layer. Both flags are claims made
+    /// by the caller after cryptographic re-execution; the UTXO layer enforces
+    /// their consequences (a challenge is only valid when fraud was proved).
+    pub fn apply_tx_with_fraud(
+        &mut self,
+        tx: &Transaction,
+        block_height: u64,
+        max_coinbase: u64,
+        block_fraud_verified: bool,
+        job_fraud_verified: bool,
+    ) -> Result<ApplyOutcome> {
         let txid = tx.txid();
 
         if let TxKind::Coinbase { height } = tx.kind {
@@ -211,28 +498,58 @@ impl UtxoSet {
                     out.clone(),
                 );
             }
-            return Ok(0);
+            return Ok(ApplyOutcome { fee: 0, burned: 0 });
         }
 
         ensure!(!tx.inputs.is_empty(), "non-coinbase tx must have inputs");
         ensure!(!tx.outputs.is_empty(), "tx must have outputs");
+        if let TxKind::JobClaim { layer_roots, .. } = &tx.kind {
+            ensure!(!layer_roots.is_empty(), "job claim must commit to layers");
+            ensure!(
+                tx.inputs.len() == 1,
+                "job claim must spend exactly one escrow input"
+            );
+        }
+        if matches!(tx.kind, TxKind::Challenge { .. }) {
+            ensure!(
+                tx.inputs.len() == 2,
+                "job challenge requires the claim plus a challenger bond"
+            );
+        }
 
         let digest = tx.signing_digest();
         let mut total_in: u64 = 0;
+        let mut burned: u64 = 0;
 
         for input in &tx.inputs {
             let prev = self
                 .entries
                 .get(&input.prev_out)
-                .ok_or_else(|| anyhow::anyhow!("missing UTXO {:?}", input.prev_out))?;
+                .ok_or_else(|| anyhow::anyhow!("missing UTXO {:?}", input.prev_out))?
+                .clone();
 
             match (&tx.kind, &prev.lock) {
                 (TxKind::Transfer | TxKind::JobEscrow, OutputLock::PubKeyHash(expected)) => {
                     ensure!(
+                        input.sig_type == SigType::Ed25519,
+                        "P2PKH requires an Ed25519 input"
+                    );
+                    ensure!(
                         pubkey_hash(&input.pubkey) == *expected,
                         "pubkey hash mismatch"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
+                }
+                (TxKind::Transfer | TxKind::JobEscrow, OutputLock::PqcHash(expected)) => {
+                    ensure!(
+                        input.sig_type == SigType::MlDsa44,
+                        "PQC lock requires an ML-DSA-44 input"
+                    );
+                    ensure!(
+                        pubkey_hash(&input.pubkey) == *expected,
+                        "pubkey hash mismatch"
+                    );
+                    verify_sig(input, &digest, block_height)?;
                 }
                 (
                     TxKind::Transfer | TxKind::JobEscrow,
@@ -250,19 +567,26 @@ impl UtxoSet {
                         pubkey_hash(&input.pubkey) == *miner_pubkey_hash,
                         "miner pubkey hash mismatch"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
                 }
-                (TxKind::JobClaim { output_hash }, OutputLock::JobEscrow { .. }) => {
-                    // Miner claims job into a ChallengeLocked output.
+                (TxKind::JobClaim { output_hash, .. }, OutputLock::JobEscrow { .. }) => {
+                    // Miner claims the job into a ChallengeLocked output that names
+                    // the escrow txid and the committed final output.
                     ensure!(
                         tx.outputs.iter().all(|o| matches!(
                             o.lock,
-                            OutputLock::ChallengeLocked { claimed_output_hash, .. }
-                            if claimed_output_hash == *output_hash
+                            OutputLock::ChallengeLocked {
+                                miner_pubkey_hash,
+                                job_txid,
+                                claimed_output_hash,
+                                ..
+                            } if claimed_output_hash == *output_hash
+                                && job_txid == input.prev_out.txid
+                                && miner_pubkey_hash == pubkey_hash(&input.pubkey)
                         )),
                         "JobClaim outputs must be ChallengeLocked with matching output_hash"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
                 }
                 (
                     TxKind::JobRefund,
@@ -280,7 +604,7 @@ impl UtxoSet {
                         pubkey_hash(&input.pubkey) == *buyer_pubkey_hash,
                         "only buyer can refund expired job"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
                 }
                 (
                     TxKind::Transfer | TxKind::JobEscrow,
@@ -298,7 +622,7 @@ impl UtxoSet {
                         pubkey_hash(&input.pubkey) == *miner_pubkey_hash,
                         "miner pubkey hash mismatch"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
                 }
                 (
                     TxKind::BlockChallenge {
@@ -322,10 +646,10 @@ impl UtxoSet {
                         challenged == reward_height,
                         "challenge height does not match bonded block"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
                 }
                 (
-                    TxKind::Challenge { actual_output_hash },
+                    TxKind::Challenge { .. },
                     OutputLock::ChallengeLocked {
                         unlock_height,
                         claimed_output_hash,
@@ -333,16 +657,45 @@ impl UtxoSet {
                     },
                 ) => {
                     ensure!(
+                        job_fraud_verified,
+                        "job challenge requires a verified re-execution mismatch"
+                    );
+                    ensure!(
                         block_height < *unlock_height,
                         "challenge window already closed"
                     );
+                    let TxKind::Challenge {
+                        actual_output_hash, ..
+                    } = &tx.kind
+                    else {
+                        unreachable!()
+                    };
                     ensure!(
                         actual_output_hash != claimed_output_hash,
                         "cannot challenge valid output"
                     );
-                    verify_sig(&input.pubkey, &digest, &input.signature)?;
+                    verify_sig(input, &digest, block_height)?;
+                }
+                (TxKind::Challenge { .. }, OutputLock::PubKeyHash(expected))
+                | (TxKind::Challenge { .. }, OutputLock::PqcHash(expected)) => {
+                    ensure!(
+                        prev.amount >= MIN_CHALLENGE_BOND,
+                        "challenger bond {} below minimum {MIN_CHALLENGE_BOND}",
+                        prev.amount
+                    );
+                    ensure!(
+                        pubkey_hash(&input.pubkey) == *expected,
+                        "challenger pubkey hash mismatch"
+                    );
+                    verify_sig(input, &digest, block_height)?;
                 }
                 _ => bail!("invalid input lock type for tx kind {:?}", tx.kind),
+            }
+
+            if matches!(tx.kind, TxKind::JobClaim { .. })
+                && matches!(prev.lock, OutputLock::JobEscrow { .. })
+            {
+                burned = prev.amount.saturating_mul(JOB_FEE_BURN_BPS) / 10_000;
             }
 
             total_in = total_in
@@ -356,7 +709,10 @@ impl UtxoSet {
             .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
             .ok_or_else(|| anyhow::anyhow!("output overflow"))?;
 
-        ensure!(total_in >= total_out, "insufficient input amount");
+        ensure!(
+            total_in >= total_out.saturating_add(burned),
+            "insufficient input amount (burn {burned})"
+        );
 
         for input in &tx.inputs {
             self.entries.remove(&input.prev_out);
@@ -371,46 +727,84 @@ impl UtxoSet {
             );
         }
 
-        Ok(total_in - total_out)
+        Ok(ApplyOutcome {
+            fee: total_in - total_out - burned,
+            burned,
+        })
     }
 }
 
-fn verify_sig(pubkey_bytes: &[u8; 32], digest: &Hash, sig_bytes: &[u8]) -> Result<()> {
-    let vk = VerifyingKey::from_bytes(pubkey_bytes)?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid signature length"))?;
-    let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(digest, &sig)?;
+fn verify_sig(input: &TxInput, digest: &Hash, block_height: u64) -> Result<()> {
+    match input.sig_type {
+        SigType::Ed25519 => {
+            ensure!(
+                block_height < ED25519_SUNSET_HEIGHT,
+                "Ed25519 spends are disabled at/after height {ED25519_SUNSET_HEIGHT}"
+            );
+            let pubkey: [u8; 32] = input
+                .pubkey
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid Ed25519 public key length"))?;
+            let vk = VerifyingKey::from_bytes(&pubkey)?;
+            let sig_arr: [u8; 64] = input
+                .signature
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid Ed25519 signature length"))?;
+            let sig = Ed25519Signature::from_bytes(&sig_arr);
+            vk.verify(digest, &sig)?;
+        }
+        SigType::MlDsa44 => {
+            ensure!(
+                input.pubkey.len() == ML_DSA_44_PUBKEY_BYTES,
+                "invalid ML-DSA-44 public key length {}",
+                input.pubkey.len()
+            );
+            ensure!(
+                input.signature.len() == ML_DSA_44_SIGNATURE_BYTES,
+                "invalid ML-DSA-44 signature length {}",
+                input.signature.len()
+            );
+            let pk_enc = EncodedVerifyingKey::<MlDsa44>::try_from(input.pubkey.as_slice())
+                .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 public key encoding"))?;
+            let vk = MlDsaVerifyingKey::<MlDsa44>::decode(&pk_enc);
+            let sig = MlDsaSignature::<MlDsa44>::try_from(input.signature.as_slice())
+                .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 signature encoding"))?;
+            vk.verify(digest, &sig)
+                .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 signature"))?;
+        }
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
+
+    fn coinbase(height: u64, amount: u64, addr: Hash) -> Transaction {
+        Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount,
+                lock: OutputLock::PqcHash(addr),
+            }],
+        }
+    }
 
     #[test]
     fn test_transfer_and_job_escrow_claim_lifecycle() {
         let mut utxos = UtxoSet::new();
-        let buyer = SigningKey::generate(&mut OsRng);
-        let miner = SigningKey::generate(&mut OsRng);
-        let buyer_addr = pubkey_hash(&buyer.verifying_key().to_bytes());
-        let miner_addr = pubkey_hash(&miner.verifying_key().to_bytes());
+        let buyer = SigningKey::generate();
+        let miner = SigningKey::generate();
+        let buyer_addr = buyer.address();
+        let miner_addr = miner.address();
 
-        // 1. Coinbase to buyer
-        let cb = Transaction {
-            kind: TxKind::Coinbase { height: 1 },
-            inputs: vec![],
-            outputs: vec![TxOutput {
-                amount: 1000,
-                lock: OutputLock::PubKeyHash(buyer_addr),
-            }],
-        };
-        utxos.apply_tx(&cb, 1, 1000).unwrap();
-        assert_eq!(utxos.balance_of(&buyer_addr), 1000);
+        let cb = coinbase(1, 1_000_000, buyer_addr);
+        utxos.apply_tx(&cb, 1, 1_000_000).unwrap();
+        assert_eq!(utxos.balance_of(&buyer_addr), 1_000_000);
 
-        // 2. Buyer creates JobEscrow
         let mut escrow_tx = Transaction {
             kind: TxKind::JobEscrow,
             inputs: vec![TxInput {
@@ -418,46 +812,49 @@ mod tests {
                     txid: cb.txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
                 signature: vec![],
             }],
             outputs: vec![
                 TxOutput {
-                    amount: 300,
+                    amount: 100_000,
                     lock: OutputLock::JobEscrow {
                         model_hash: [1; 32],
                         input_hash: [2; 32],
                         work_units: 10_000,
                         expiry_height: 20,
                         buyer_pubkey_hash: buyer_addr,
+                        min_vram_mb: DEFAULT_MIN_VRAM_MB,
                     },
                 },
                 TxOutput {
-                    amount: 690,
-                    lock: OutputLock::PubKeyHash(buyer_addr),
+                    amount: 899_000,
+                    lock: OutputLock::PqcHash(buyer_addr),
                 },
             ],
         };
         escrow_tx.sign_all(&buyer);
-        let fee = utxos.apply_tx(&escrow_tx, 2, 1000).unwrap();
-        assert_eq!(fee, 10);
+        let fee = utxos.apply_tx(&escrow_tx, 2, 1_000_000).unwrap();
+        assert_eq!(fee, 1_000);
 
-        // 3. Miner claims JobEscrow
         let out_hash = [9; 32];
         let mut claim_tx = Transaction {
             kind: TxKind::JobClaim {
                 output_hash: out_hash,
+                layer_roots: vec![[3; 32], out_hash],
             },
             inputs: vec![TxInput {
                 prev_out: OutPoint {
                     txid: escrow_tx.txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
-                amount: 300,
+                amount: 95_000,
                 lock: OutputLock::ChallengeLocked {
                     miner_pubkey_hash: miner_addr,
                     unlock_height: 3 + CHALLENGE_WINDOW,
@@ -467,16 +864,78 @@ mod tests {
             }],
         };
         claim_tx.sign_all(&miner);
-        utxos.apply_tx(&claim_tx, 3, 1000).unwrap();
-        assert_eq!(utxos.balance_of(&miner_addr), 300);
+        let outcome = utxos
+            .apply_tx_with_fraud(&claim_tx, 3, 0, false, false)
+            .unwrap();
+        assert_eq!(outcome.burned, 5_000);
+        assert_eq!(outcome.fee, 0);
+        assert_eq!(utxos.balance_of(&miner_addr), 95_000);
+    }
+
+    #[test]
+    fn test_job_claim_burn_is_enforced() {
+        let mut utxos = UtxoSet::new();
+        let buyer = SigningKey::generate();
+        let miner = SigningKey::generate();
+        let buyer_addr = buyer.address();
+        let miner_addr = miner.address();
+        let escrow = Transaction {
+            kind: TxKind::Coinbase { height: 1 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 10_000,
+                lock: OutputLock::JobEscrow {
+                    model_hash: [1; 32],
+                    input_hash: [2; 32],
+                    work_units: 1,
+                    expiry_height: 10,
+                    buyer_pubkey_hash: buyer_addr,
+                    min_vram_mb: DEFAULT_MIN_VRAM_MB,
+                },
+            }],
+        };
+        utxos.apply_tx(&escrow, 1, 10_000).unwrap();
+
+        let make_claim = |amount: u64| {
+            let mut tx = Transaction {
+                kind: TxKind::JobClaim {
+                    output_hash: [7; 32],
+                    layer_roots: vec![[7; 32]],
+                },
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: escrow.txid(),
+                        vout: 0,
+                    },
+                    sig_type: SigType::MlDsa44,
+                    pubkey: vec![],
+                    signature: vec![],
+                }],
+                outputs: vec![TxOutput {
+                    amount,
+                    lock: OutputLock::ChallengeLocked {
+                        miner_pubkey_hash: miner_addr,
+                        unlock_height: 100,
+                        job_txid: escrow.txid(),
+                        claimed_output_hash: [7; 32],
+                    },
+                }],
+            };
+            tx.sign_all(&miner);
+            tx
+        };
+
+        let too_much = make_claim(9_600);
+        assert!(utxos.apply_tx(&too_much, 2, 0).is_err());
+        utxos.apply_tx(&make_claim(9_500), 2, 0).unwrap();
     }
 
     #[test]
     fn test_block_reward_bond_prevents_early_spend() {
         let mut utxos = UtxoSet::new();
-        let miner = SigningKey::generate(&mut OsRng);
-        let miner_addr = pubkey_hash(&miner.verifying_key().to_bytes());
-        let sink = pubkey_hash(&SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
+        let miner = SigningKey::generate();
+        let miner_addr = miner.address();
+        let sink = SigningKey::generate().address();
 
         let cb = Transaction {
             kind: TxKind::Coinbase { height: 3 },
@@ -500,12 +959,13 @@ mod tests {
                     txid: cb.txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: 1000,
-                lock: OutputLock::PubKeyHash(sink),
+                lock: OutputLock::PqcHash(sink),
             }],
         };
         spend.sign_all(&miner);
@@ -541,8 +1001,8 @@ mod tests {
     fn test_block_challenge_requires_verified_fraud() {
         let mut utxos = UtxoSet::new();
         let miner_addr = [1u8; 32];
-        let challenger = SigningKey::generate(&mut OsRng);
-        let challenger_addr = pubkey_hash(&challenger.verifying_key().to_bytes());
+        let challenger = SigningKey::generate();
+        let challenger_addr = challenger.address();
 
         let cb = Transaction {
             kind: TxKind::Coinbase { height: 2 },
@@ -565,12 +1025,13 @@ mod tests {
                     txid: cb.txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: 500,
-                lock: OutputLock::PubKeyHash(challenger_addr),
+                lock: OutputLock::PqcHash(challenger_addr),
             }],
         };
         challenge.sign_all(&challenger);
@@ -595,12 +1056,12 @@ mod tests {
     }
 
     #[test]
-    fn test_challenge_slashes_fraudulent_claim() {
+    fn test_challenge_slashes_fraudulent_claim_and_requires_bond() {
         let mut utxos = UtxoSet::new();
-        let miner = SigningKey::generate(&mut OsRng);
-        let verifier = SigningKey::generate(&mut OsRng);
-        let miner_addr = pubkey_hash(&miner.verifying_key().to_bytes());
-        let verifier_addr = pubkey_hash(&verifier.verifying_key().to_bytes());
+        let miner = SigningKey::generate();
+        let verifier = SigningKey::generate();
+        let miner_addr = miner.address();
+        let verifier_addr = verifier.address();
 
         let claim_tx = Transaction {
             kind: TxKind::Coinbase { height: 1 },
@@ -617,34 +1078,68 @@ mod tests {
         };
         utxos.apply_tx(&claim_tx, 1, 500).unwrap();
 
+        // Bond UTXO owned by the challenger.
+        let bond_cb = coinbase(2, MIN_CHALLENGE_BOND, verifier_addr);
+        utxos.apply_tx(&bond_cb, 2, MIN_CHALLENGE_BOND).unwrap();
+
         let mut challenge = Transaction {
             kind: TxKind::Challenge {
+                layer: 0,
                 actual_output_hash: [0x22; 32],
             },
-            inputs: vec![TxInput {
-                prev_out: OutPoint {
-                    txid: claim_tx.txid(),
-                    vout: 0,
+            inputs: vec![
+                TxInput {
+                    prev_out: OutPoint {
+                        txid: claim_tx.txid(),
+                        vout: 0,
+                    },
+                    sig_type: SigType::MlDsa44,
+                    pubkey: vec![],
+                    signature: vec![],
                 },
-                pubkey: [0; 32],
-                signature: vec![],
-            }],
+                TxInput {
+                    prev_out: OutPoint {
+                        txid: bond_cb.txid(),
+                        vout: 0,
+                    },
+                    sig_type: SigType::MlDsa44,
+                    pubkey: vec![],
+                    signature: vec![],
+                },
+            ],
             outputs: vec![TxOutput {
-                amount: 500,
-                lock: OutputLock::PubKeyHash(verifier_addr),
+                amount: 500 + MIN_CHALLENGE_BOND,
+                lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
         challenge.sign_all(&verifier);
-        utxos.apply_tx(&challenge, 5, 0).unwrap();
+
+        let err = utxos.apply_tx(&challenge, 5, 0).unwrap_err().to_string();
+        assert!(err.contains("verified"), "unexpected error: {err}");
+
+        utxos
+            .apply_tx_with_fraud(&challenge, 5, 0, false, true)
+            .unwrap();
         assert_eq!(utxos.balance_of(&miner_addr), 0);
-        assert_eq!(utxos.balance_of(&verifier_addr), 500);
+        assert_eq!(utxos.balance_of(&verifier_addr), 500 + MIN_CHALLENGE_BOND);
+
+        // A challenge without the bond input is rejected.
+        let mut unbonded = challenge.clone();
+        unbonded.inputs.pop();
+        unbonded.outputs[0].amount = 500;
+        unbonded.sign_all(&verifier);
+        let err = utxos
+            .apply_tx_with_fraud(&unbonded, 6, 0, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bond"), "unexpected error: {err}");
     }
 
     #[test]
     fn test_job_refund_after_expiry() {
         let mut utxos = UtxoSet::new();
-        let buyer = SigningKey::generate(&mut OsRng);
-        let buyer_addr = pubkey_hash(&buyer.verifying_key().to_bytes());
+        let buyer = SigningKey::generate();
+        let buyer_addr = buyer.address();
 
         let escrow = Transaction {
             kind: TxKind::Coinbase { height: 1 },
@@ -657,6 +1152,7 @@ mod tests {
                     work_units: 1000,
                     expiry_height: 10,
                     buyer_pubkey_hash: buyer_addr,
+                    min_vram_mb: DEFAULT_MIN_VRAM_MB,
                 },
             }],
         };
@@ -669,12 +1165,13 @@ mod tests {
                     txid: escrow.txid(),
                     vout: 0,
                 },
-                pubkey: [0; 32],
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
                 signature: vec![],
             }],
             outputs: vec![TxOutput {
                 amount: 250,
-                lock: OutputLock::PubKeyHash(buyer_addr),
+                lock: OutputLock::PqcHash(buyer_addr),
             }],
         };
         refund.sign_all(&buyer);
@@ -683,5 +1180,122 @@ mod tests {
         // After expiry succeeds
         utxos.apply_tx(&refund, 11, 0).unwrap();
         assert_eq!(utxos.balance_of(&buyer_addr), 250);
+    }
+
+    #[test]
+    fn test_pqc_spend_and_legacy_ed25519_rejection() {
+        let mut utxos = UtxoSet::new();
+        let key = SigningKey::generate();
+        let addr = key.address();
+        let cb = coinbase(1, 1000, addr);
+        utxos.apply_tx(&cb, 1, 1000).unwrap();
+
+        let mut spend = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: cb.txid(),
+                    vout: 0,
+                },
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 1000,
+                lock: OutputLock::PqcHash(addr),
+            }],
+        };
+        spend.sign_all(&key);
+        utxos.apply_tx(&spend, 2, 0).unwrap();
+
+        // Corrupt the ML-DSA signature on a fresh UTXO.
+        let cb2 = coinbase(3, 1000, addr);
+        utxos.apply_tx(&cb2, 3, 1000).unwrap();
+        let mut bad = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: cb2.txid(),
+                    vout: 0,
+                },
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 1000,
+                lock: OutputLock::PqcHash(addr),
+            }],
+        };
+        bad.sign_all(&key);
+        if let Some(input) = bad.inputs.first_mut() {
+            input.signature[0] ^= 1;
+        }
+        let err = utxos.apply_tx(&bad, 4, 0).unwrap_err().to_string();
+        assert!(err.contains("ML-DSA"), "unexpected error: {err}");
+
+        // Legacy Ed25519 is rejected from genesis (sunset height 0).
+        let legacy = Ed25519SigningKey::generate(&mut rand::rngs::OsRng);
+        let legacy_cb = Transaction {
+            kind: TxKind::Coinbase { height: 2 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 1000,
+                lock: OutputLock::PubKeyHash(pubkey_hash(&legacy.verifying_key().to_bytes())),
+            }],
+        };
+        utxos.apply_tx(&legacy_cb, 2, 1000).unwrap();
+        let mut legacy_spend = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: legacy_cb.txid(),
+                    vout: 0,
+                },
+                sig_type: SigType::Ed25519,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 1000,
+                lock: OutputLock::PqcHash(addr),
+            }],
+        };
+        legacy_spend.sign_all_ed25519(&legacy);
+        let err = utxos.apply_tx(&legacy_spend, 3, 0).unwrap_err().to_string();
+        assert!(err.contains("Ed25519"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_canonical_txid_and_signing_digest_are_stable() {
+        let key = SigningKey::generate();
+        let mut tx = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: [1; 32],
+                    vout: 3,
+                },
+                sig_type: SigType::MlDsa44,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 42,
+                lock: OutputLock::PqcHash(key.address()),
+            }],
+        };
+        let before_sign = tx.txid();
+        let digest = tx.signing_digest();
+        tx.sign_all(&key);
+        assert_ne!(before_sign, tx.txid());
+        assert_eq!(digest, tx.signing_digest());
+        assert_eq!(tx.txid(), tx.txid());
+
+        // Changing the mode/enum tag must change the txid.
+        let mut other = tx.clone();
+        other.kind = TxKind::JobRefund;
+        assert_ne!(tx.txid(), other.txid());
     }
 }

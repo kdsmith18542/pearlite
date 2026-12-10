@@ -1,4 +1,4 @@
-use crate::state::{NodeState, P2pMessage};
+use crate::state::{NodeState, P2pMessage, MAX_TX_BYTES};
 use anyhow::Result;
 use consensus::Block;
 use std::sync::Arc;
@@ -10,6 +10,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub const MAX_PEERS: usize = 64;
 /// Maximum accepted P2P line length; longer lines terminate the connection.
 pub const MAX_P2P_LINE: usize = 16 * 1024 * 1024;
+/// Per-peer message budget per second (burst included).
+pub const MAX_PEER_MSGS_PER_SEC: u32 = 64;
 
 /// Read one newline-delimited message, refusing to buffer more than `max` bytes.
 async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
@@ -75,6 +77,8 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
     let mut reader = BufReader::new(reader);
     let mut rx = state.gossip_tx.subscribe();
     let mut last_sync_request = Instant::now() - Duration::from_secs(60);
+    let mut rate_window = Instant::now();
+    let mut rate_count = 0u32;
 
     if let Ok(Some((height, tip_hash, _))) = state.store.tip() {
         let hello = P2pMessage::Hello { height, tip_hash };
@@ -88,6 +92,20 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
             line_res = read_bounded_line(&mut reader) => {
                 match line_res {
                     Ok(Some(line)) => {
+                        // Reject oversized NewTx before JSON deserialization.
+                        if line.contains("\"NewTx\"") && line.len() > MAX_TX_BYTES + 256 {
+                            continue;
+                        }
+                        if rate_window.elapsed() >= Duration::from_secs(1) {
+                            rate_window = Instant::now();
+                            rate_count = 0;
+                        }
+                        rate_count = rate_count.saturating_add(1);
+                        if rate_count > MAX_PEER_MSGS_PER_SEC {
+                            // Throttle, don't disconnect: a busy peer can catch up
+                            // on the next window without a reconnect storm.
+                            continue;
+                        }
                         if let Ok(msg) = serde_json::from_str::<P2pMessage>(&line) {
                             match msg {
                                 P2pMessage::Hello { height, .. } => {

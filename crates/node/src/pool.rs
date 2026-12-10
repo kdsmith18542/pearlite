@@ -1,10 +1,9 @@
 use crate::state::{NodeState, P2pMessage};
 use anyhow::{anyhow, ensure, Result};
 use consensus::{
-    block_reward, compute_merkle_root, verify_pouw_work, Block, BlockHeader, PouwMode,
+    block_reward, compute_merkle_root, verify_pouw_full_work, Block, BlockHeader, PouwMode,
     POUW_MATRIX_DIM,
 };
-use ed25519_dalek::SigningKey;
 use pouw_miner::{mine_header, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
 use utxo::{
-    pubkey_hash, Hash, OutputLock, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW,
+    Hash, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +105,17 @@ pub fn split_payouts(
         .collect();
     out.sort();
     out
+}
+
+/// Fully verify a submitted share: spot checks plus the complete GEMM
+/// commitment, then the easier share target. Spot checks alone are not proof.
+pub fn verify_share(header: &BlockHeader, share_target: &Hash) -> Result<Hash> {
+    let work_hash = verify_pouw_full_work(header)?;
+    ensure!(
+        work_hash <= *share_target,
+        "share does not meet share target"
+    );
+    Ok(work_hash)
 }
 
 pub fn make_share_target(network_target: &Hash) -> Hash {
@@ -198,7 +208,7 @@ async fn handle_worker(
         };
         let mut fees = 0u64;
         let mut included: Vec<Transaction> = Vec::new();
-        for tx in state.mempool_snapshot() {
+        for tx in state.mempool_snapshot_by_fee_rate() {
             if let Ok(fee) = utxos.apply_tx(&tx, height, 0) {
                 fees = fees.saturating_add(fee);
                 included.push(tx);
@@ -290,17 +300,9 @@ async fn handle_worker(
                     continue;
                 }
                 let share_target = make_share_target(&current_net_target);
-                let res = match verify_pouw_work(&header) {
+                let res = match verify_share(&header, &share_target) {
                     Ok(work_hash) => {
-                        if work_hash > share_target {
-                            let acc = accounting.lock().unwrap();
-                            PoolMessage::ShareResult {
-                                accepted: false,
-                                reason: "share does not meet share target".to_string(),
-                                worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
-                                total_shares: acc.total_shares,
-                            }
-                        } else if !is_new_share(&mut seen_shares, work_hash) {
+                        if !is_new_share(&mut seen_shares, work_hash) {
                             // Replaying an identical header must not earn extra credit.
                             let acc = accounting.lock().unwrap();
                             PoolMessage::ShareResult {
@@ -501,8 +503,10 @@ pub fn run_pool_payout(
     shares_path: &Path,
     fee: u64,
     min_payout: u64,
+    pool_fee_bps: u64,
 ) -> Result<()> {
-    let pool_addr = pubkey_hash(&pool_key.verifying_key().to_bytes());
+    ensure!(pool_fee_bps <= 10_000, "pool fee must be at most 100%");
+    let pool_addr = pool_key.address();
     let shares: PoolSharesFile = serde_json::from_slice(&std::fs::read(shares_path)?)?;
     ensure!(shares.total_shares > 0, "no shares recorded yet");
 
@@ -514,7 +518,7 @@ pub fn run_pool_payout(
     let mut balance = 0u64;
     for e in entries {
         let spendable = match e.output.lock {
-            OutputLock::PubKeyHash(_) => true,
+            OutputLock::PqcHash(_) | OutputLock::PubKeyHash(_) => true,
             OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
             _ => false,
         };
@@ -522,8 +526,9 @@ pub fn run_pool_payout(
             balance = balance.saturating_add(e.output.amount);
             inputs.push(TxInput {
                 prev_out: e.outpoint,
-                pubkey: [0; 32],
-                signature: vec![],
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
             });
         }
     }
@@ -532,10 +537,13 @@ pub fn run_pool_payout(
         "pool balance {balance} does not cover fee {fee}"
     );
 
+    let gross = balance - fee;
+    let pool_fee = gross.saturating_mul(pool_fee_bps) / 10_000;
+    let distributable = gross - pool_fee;
     let payouts = split_payouts(
         &shares.shares,
         shares.total_shares,
-        balance - fee,
+        distributable,
         min_payout,
     );
     ensure!(!payouts.is_empty(), "nothing to pay out");
@@ -548,15 +556,21 @@ pub fn run_pool_payout(
             .map_err(|_| anyhow!("worker address must be 32 bytes hex"))?;
         outputs.push(TxOutput {
             amount: *amount,
-            lock: OutputLock::PubKeyHash(addr),
+            lock: OutputLock::PqcHash(addr),
         });
         paid = paid.saturating_add(*amount);
     }
-    let change = balance - paid - fee;
+    if pool_fee > 0 {
+        outputs.push(TxOutput {
+            amount: pool_fee,
+            lock: OutputLock::PqcHash(pool_addr),
+        });
+    }
+    let change = balance - paid - fee - pool_fee;
     if change > 0 {
         outputs.push(TxOutput {
             amount: change,
-            lock: OutputLock::PubKeyHash(pool_addr),
+            lock: OutputLock::PqcHash(pool_addr),
         });
     }
 
@@ -574,6 +588,50 @@ pub fn run_pool_payout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_forged_share_is_rejected_by_full_verification() {
+        let dim = POUW_MATRIX_DIM;
+        let target = [0xffu8; 32];
+        let mut header = BlockHeader {
+            height: 1,
+            prev_hash: [0u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 1_700_000_000,
+            difficulty_target: target,
+            nonce: 0,
+            pouw_cert: consensus::PouwCertificate {
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: dim,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        };
+        let seed = header.work_seed();
+        let (a, b) = consensus::generate_matrices(&seed, dim);
+        let fake = [0x42u8; 32];
+        let indices =
+            consensus::derive_spot_check_indices(&seed, &fake, dim, consensus::SPOT_CHECK_COUNT);
+        header.pouw_cert.spot_checks = indices
+            .into_iter()
+            .map(|(row, col)| consensus::SpotCheck {
+                row,
+                col,
+                value: consensus::compute_spot_check_dot(&a, &b, dim, row, col),
+            })
+            .collect();
+        header.pouw_cert.output_commitment = fake;
+        header.pouw_cert.work_hash = consensus::compute_work_hash(&seed, &fake);
+
+        // The old spot-check-only path is fooled; full verification is not.
+        assert!(consensus::verify_pouw_work(&header).is_ok());
+        let err = verify_share(&header, &target).unwrap_err().to_string();
+        assert!(
+            err.contains("commitment mismatch"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
     fn test_share_target_is_easier_than_network_target() {

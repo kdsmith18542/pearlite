@@ -1,0 +1,65 @@
+# Phase 4 Audit & Testnet Scope
+
+Status: **external process — not complete**. This document records the entry
+criteria and the work that cannot be closed from the repository alone.
+
+## 1. Entry criteria (must all hold)
+
+- [x] P0.1 `PaidJob` weight removed and label bound into `work_seed`.
+- [x] P0.2 job claims re-executed; challenges proved; miner/challenger bonds.
+- [x] P0.3 integer emission and integer LWMA (no `f32`/`f64` in consensus).
+- [x] P0.4 canonical binary encoding, 256-bit targets, MTP/+2h timestamps,
+      720-block challenge window.
+- [x] P0.5 ML-DSA-44 signatures (`PqcHash`, `sig_type`, Ed25519 sunset).
+- [x] P1 pool shares fully verified; mempool byte/count caps, per-peer rate
+      limit, 2 MB block cap, 100-job cap, 1 nacre/byte relay floor.
+- [x] `Cargo.lock` tracked; CI builds/tests with `--locked`.
+- [ ] Independent cryptographic & consensus audit completed.
+- [ ] Public incentivized multi-vendor testnet completed.
+- [ ] Genesis parameters frozen and published before launch.
+
+## 2. Audit scope to agree
+
+1. UTXO covenant transitions: `JobEscrow` → `JobClaim` → `Challenge` /
+   `JobRefund`; `BlockReward` → `BlockChallenge`.
+2. ML-DSA-44 verification path, signature malleability, and the Ed25519 sunset
+   boundary.
+3. Canonical encoding and domain separation (`work_seed`, `txid`,
+   `signing_digest`, `block_hash`).
+4. Full vs light verification: can a light node be tricked into a permanent
+   invalid chain? Are job claims always data-available?
+5. LWMA 60 + timestamp rules under a >50% adversary; emission issuance bounds.
+6. Mempool/P2P DoS: byte caps, fee-rate eviction, per-peer throttle, oversized
+   message rejection.
+7. Pool share verification and payout accounting (no replay, no forgery).
+8. GPU kernel bit-exactness across Pascal/Ampere/Ada/RDNA/Metal, including
+   driver-version drift.
+
+## 3. Testnet matrix (external hardware)
+
+| Vendor | Cards | What is tested |
+| :--- | :--- | :--- |
+| NVIDIA Pascal | GTX 1060/1070/1080 | floor card, Vulkan + CUDA `dp4a` |
+| NVIDIA Turing/Ampere/Ada | RTX 2060/3060/4090 | wgpu + CUDA paths |
+| AMD | RX 6000/7000/8000 | wgpu Vulkan; HIP after audit |
+| Intel | Arc A/B | wgpu Vulkan |
+| Apple | M1/M2/M3 | Metal |
+| CPU | x86_64 / aarch64 | reference fallback |
+
+Drills: reorg at the tip, restart from disk, pool restart mid-share, challenge
+game with a forged block, ML-DSA key rotation, and a 24-hour mempool flood.
+
+## 4. Genesis freeze checklist
+
+- Supply schedule constants, `DECIMALS`, `CHALLENGE_WINDOW`,
+  `POUW_MATRIX_DIM`, `MAX_BLOCK_BYTES`, `MAX_JOB_TXS_PER_BLOCK`,
+  `MIN_RELAY_FEE_PER_BYTE`, and the launch timestamp/target.
+- Reproducible release binaries + checksums.
+- Seed nodes, DNS, TLS certificate, explorer link.
+- Announce launch time and publish source/genesis before it.
+
+## 5. Why this cannot be marked done here
+
+The audit, testnet, and mainnet need independent reviewers, external GPU
+hardware, and operators. The repository can only freeze scope, provide the
+regression tests, and publish the runbooks.
