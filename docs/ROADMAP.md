@@ -83,6 +83,14 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [ ] **TLS + domain:** certbot on the nginx site once a domain is pointed at the host.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
+
+**Entry criteria** (all must hold before opening the testnet):
+- [ ] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
+- [ ] **P1** closed, or each remaining item accepted in writing with rationale.
+- [ ] Genesis parameters frozen: supply, emission schedule, decimals, `CHALLENGE_WINDOW`, block time, `POUW_MATRIX_DIM`.
+- [ ] `node verify` passes on the full chain; reorg, restart and pool-restart drills documented.
+- [ ] Audit scope agreed and scheduled (code freeze date set).
+
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
 - [ ] **Public Incentivized Testnet:** Multi-vendor GPU stress test (GTX 10-series Pascal, RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc).
 - [ ] **Fair-Launch Mainnet Genesis:** 0% premine, 0% VC allocation, 100% mined via PoUW + real AI compute fees.
