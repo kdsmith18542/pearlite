@@ -40,6 +40,49 @@ impl Network {
             Network::Testnet | Network::Devnet => [0x7eu8; 32],
         }
     }
+
+    /// Lower-case name, as reported over RPC and shown by the explorer.
+    pub fn name(self) -> &'static str {
+        match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+            Network::Devnet => "devnet",
+        }
+    }
+}
+
+/// The fixed genesis block of `network`.
+pub fn genesis_block(network: Network) -> Block {
+    let mut easy = [0xffu8; 32];
+    easy[0] = 0x1f;
+    // Genesis is chain data, not node-local: the zero-value coinbase uses a
+    // fixed burn address so every node computes the same genesis hash.
+    let cb = Transaction {
+        kind: TxKind::Coinbase { height: 0 },
+        inputs: vec![],
+        outputs: vec![TxOutput {
+            amount: block_reward(0),
+            lock: OutputLock::PqcHash(network.genesis_address()),
+        }],
+    };
+    Block {
+        header: BlockHeader {
+            height: 0,
+            prev_hash: [0u8; 32],
+            merkle_root: compute_merkle_root(std::slice::from_ref(&cb)),
+            timestamp: network.genesis_timestamp(),
+            difficulty_target: easy,
+            nonce: 0,
+            pouw_cert: PouwCertificate {
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: consensus::POUW_MATRIX_DIM,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        },
+        txs: vec![cb],
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +157,8 @@ pub struct NodeState {
     open_escrows: Mutex<Option<(Hash, EscrowList)>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
+    /// Network this node serves, set once its genesis is checked.
+    pub network: std::sync::OnceLock<Network>,
     /// Inbound peer connections per remote address (see `p2p::PeerSlot`).
     pub inbound_peers: Mutex<HashMap<std::net::IpAddr, usize>>,
     pub target_block_time_secs: u64,
@@ -135,6 +180,7 @@ impl NodeState {
             open_escrows: Mutex::new(None),
             gossip_tx,
             peer_count: Mutex::new(0),
+            network: std::sync::OnceLock::new(),
             inbound_peers: Mutex::new(HashMap::new()),
             target_block_time_secs,
             miner_vram_mb: AtomicU64::new(utxo::DEFAULT_MIN_VRAM_MB),
@@ -146,43 +192,27 @@ impl NodeState {
         self.ensure_genesis_for(Network::Mainnet, genesis_addr)
     }
 
+    /// Create the network's genesis block on an empty store, or check that an
+    /// existing chain starts from it. A data directory from another network is
+    /// refused rather than silently served under the wrong name.
     pub fn ensure_genesis_for(&self, network: Network, _genesis_addr: Hash) -> Result<()> {
+        let genesis = genesis_block(network);
         if self.store.tip()?.is_some() {
-            return Ok(());
+            let stored = self
+                .store
+                .get_block(0)?
+                .ok_or_else(|| anyhow::anyhow!("chain has a tip but no genesis block"))?;
+            anyhow::ensure!(
+                stored.header.block_hash() == genesis.header.block_hash(),
+                "this data directory holds a different network's chain (expected the {} genesis); use the matching --network or a new --data-dir",
+                network.name()
+            );
+        } else {
+            self.store
+                .set_target_block_time(self.target_block_time_secs)?;
+            self.store.commit_block(&genesis)?;
         }
-        self.store
-            .set_target_block_time(self.target_block_time_secs)?;
-        let mut easy = [0xffu8; 32];
-        easy[0] = 0x1f;
-        // Genesis is chain data, not node-local: the zero-value coinbase uses a
-        // fixed burn address so every node computes the same genesis hash.
-        let cb = Transaction {
-            kind: TxKind::Coinbase { height: 0 },
-            inputs: vec![],
-            outputs: vec![TxOutput {
-                amount: block_reward(0),
-                lock: OutputLock::PqcHash(network.genesis_address()),
-            }],
-        };
-        let genesis = Block {
-            header: BlockHeader {
-                height: 0,
-                prev_hash: [0u8; 32],
-                merkle_root: compute_merkle_root(std::slice::from_ref(&cb)),
-                timestamp: network.genesis_timestamp(),
-                difficulty_target: easy,
-                nonce: 0,
-                pouw_cert: PouwCertificate {
-                    mode: PouwMode::FallbackGemm,
-                    matrix_dim: consensus::POUW_MATRIX_DIM,
-                    output_commitment: [0u8; 32],
-                    spot_checks: vec![],
-                    work_hash: [0u8; 32],
-                },
-            },
-            txs: vec![cb],
-        };
-        self.store.commit_block(&genesis)?;
+        let _ = self.network.set(network);
         Ok(())
     }
 
@@ -893,6 +923,23 @@ mod tests {
         let mainnet = make("mainnet", Network::Mainnet);
         let testnet = make("testnet", Network::Testnet);
         assert_ne!(mainnet, testnet, "testnet genesis must not replay mainnet");
+
+        // Reopening a chain under another network is refused; the same one is fine.
+        let reopen = |name: &str, network: Network| {
+            let dir = root.join(name);
+            let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+            let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+            let state = NodeState::new(store, blobs, 60);
+            state
+                .ensure_genesis_for(network, [9u8; 32])
+                .map(|()| *state.network.get().unwrap())
+        };
+        assert_eq!(
+            reopen("testnet", Network::Testnet).unwrap(),
+            Network::Testnet
+        );
+        let err = reopen("mainnet", Network::Testnet).unwrap_err().to_string();
+        assert!(err.contains("different network"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

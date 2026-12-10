@@ -82,6 +82,11 @@ const RPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 /// Most history entries or mempool txs one call may return.
 const MAX_RPC_LIST_ITEMS: usize = 1_000;
 
+/// Network the node serves (`null` before its genesis is checked).
+fn network_name(state: &NodeState) -> Option<&'static str> {
+    state.network.get().map(|n| n.name())
+}
+
 /// Self-contained explorer UI served at `GET /`.
 const EXPLORER_HTML: &str = include_str!("explorer.html");
 
@@ -279,6 +284,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 "peer_count": peers,
                 "mempool_txs": state.mempool.lock().unwrap().len(),
                 "mempool_bytes": state.mempool_bytes(),
+                "network": network_name(state),
             }))
         }
         "getnetworkhashps" => {
@@ -381,6 +387,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 "circulating_supply": supply,
                 "decimals": consensus::DECIMALS,
                 "peer_count": *state.peer_count.lock().unwrap(),
+                "network": network_name(state),
                 "mempool_size": state.mempool.lock().unwrap().len(),
                 "mempool_bytes": state.mempool_bytes(),
                 "hashrate_unit": "PRLT H/s",

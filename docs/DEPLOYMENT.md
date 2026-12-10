@@ -73,6 +73,7 @@ Wants=network-online.target
 User=pearlite
 WorkingDirectory=/opt/pearlite
 ExecStart=/opt/pearlite/target/release/node pool \
+  --network testnet \
   --data-dir /var/lib/pearlite/chain.redb \
   --p2p 0.0.0.0:9333 --rpc 127.0.0.1:9332 \
   --public-rpc 127.0.0.1:9334 --listen 0.0.0.0:9340
@@ -88,6 +89,10 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable --now pearlite-pool
 ```
+
+Until the mainnet launch, run `--network testnet`. The explorer then shows a
+testnet badge and an "unaudited and non-incentivized" notice on every page. A
+node refuses to start on a data directory created for a different network.
 
 Files the node writes next to `--data-dir`:
 

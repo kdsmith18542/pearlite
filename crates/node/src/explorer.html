@@ -30,16 +30,20 @@
   pre { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; overflow:auto; }
   .err { color:var(--warn); }
   .dim { color:var(--dim); }
+  .net { display:none; font-size:11px; font-weight:700; letter-spacing:1px; text-transform:uppercase; color:#1b1300; background:var(--warn); border-radius:4px; padding:2px 7px; }
+  .notice { display:none; background:#2a1f0a; color:var(--warn); border-bottom:1px solid #5a4214; padding:9px 20px; text-align:center; }
   .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
 </style>
 </head>
 <body>
 <header>
   <h1>Pearlite <span>PRLT</span></h1>
+  <span id="net" class="net"></span>
   <div class="grow"></div>
   <input id="q" placeholder="height, block hash, txid or address" size="42">
   <button onclick="doSearch()">Search</button>
 </header>
+<div id="notice" class="notice"></div>
 <main>
   <div id="stats" class="stats"></div>
   <div id="view"></div>
@@ -62,10 +66,22 @@ const fmt = (n) => Number(n).toLocaleString();
 let DECIMALS = 6; // overridden from getchainstats
 const prlt = (n) => (Number(n) / 10 ** DECIMALS).toFixed(4);
 
+// Anything other than mainnet is a test chain: say so on every page.
+function showNetwork(name) {
+  if (!name || name === 'mainnet') return;
+  const label = name.charAt(0).toUpperCase() + name.slice(1);
+  el('net').textContent = name;
+  el('net').style.display = 'inline-block';
+  el('notice').textContent = `${label}: unaudited and non-incentivized. PRLT on this chain has no value, and the chain may be reset at any time.`;
+  el('notice').style.display = 'block';
+  document.title = `Pearlite Explorer (${label})`;
+}
+
 async function loadOverview() {
   try {
     const s = await RPC('getchainstats');
     if (typeof s.decimals === 'number') DECIMALS = s.decimals;
+    showNetwork(s.network);
     el('stats').innerHTML = `
       <div class="stat"><b>${fmt(s.height)}</b><small>block height</small></div>
       <div class="stat"><b>${fmt(s.mempool_size)}</b><small>mempool txs</small></div>
