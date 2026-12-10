@@ -64,27 +64,30 @@ bit-exact result is not evidence.
 ### 4.1 Pool worker parallelism
 
 `pool-mine --threads N` searches nonces on N threads, each with its own backend
-and CUDA stream (default 1). At the 64x64 consensus dimension the per-attempt
-overhead used to dominate: one unbatched CUDA call cost ~200 us for ~17 us of
-real work, so the GPU sat idle. Mining now evaluates a batch of 64 nonces per
-launch (the shader and the CUDA kernel index the batch with their z
-workgroup/block dimension), the output hash is a single BLAKE3 pass, and
-matrices are generated into reused buffers.
+and CUDA stream (default 1). Mining runs the whole attempt on the card: matrix
+generation (BLAKE3 XOF), the `INT8` GEMM, the output commitment (BLAKE3 tree)
+and the work hash. The CPU only derives one header seed per nonce (~1 us) and
+verifies a candidate with the reference implementation before it is submitted,
+so a GPU bug can never publish an invalid share.
 
 Measured on a GTX 1080 (12-core host, 3 s runs):
 
-| Backend | attempts/s | effective PRLT GH/s at 64^3 |
-| :--- | :--- | :--- |
-| CUDA `dp4a`, 1 thread | 37,000 | 9.7 |
-| Vulkan/WGSL, 1 thread | 30,800 | 8.1 |
-| unbatched CUDA (before) | 3,600 | 0.95 |
+| Configuration | attempts/s | effective PRLT GH/s at 64^3 | CPU | GPU |
+| :--- | :--- | :--- | :--- | :--- |
+| CUDA, full pipeline on GPU | 310,000 | 81.5 | ~1 core | ~79% |
+| CUDA, hashing on CPU (batched) | 37,000 | 9.7 | 1 core | ~30% |
+| CUDA, unbatched | 3,600 | 0.95 | 1 core | ~30% |
+| Vulkan/WGSL (CPU hashing) | 30,800 | 8.1 | 1 core | - |
 
-`--threads` above 1 barely raises the share rate: steps 1, 2 and 4 of an attempt
-(header hash, BLAKE3 XOF matrix generation, output hash) are CPU work, so extra
-threads mostly burn CPU. On a 12-core Ryzen, `--threads 12` held the GPU at
-65-70% but pushed the package to 84 C; `--threads 1` is the default for that
-reason. For GPU-dominant mining the chain dimension would have to grow (a
-consensus change), not the thread count.
+Before GPU hashing, steps 1, 2 and 4 of an attempt (header hash, BLAKE3 XOF
+matrix generation, 16 KiB output hash) were CPU work and dominated the loop;
+extra `--threads` only burned CPU (12 threads: 84 C package, 65-70% GPU). With
+the full pipeline on the GPU the default single thread keeps the card at ~79%
+and the CPU near idle.
+
+Each BLAKE3 value is bit-identical to the `blake3` crate:
+`test_cuda_mine_batch_matches_cpu` compares the primitive compression, the
+matrix XOF, the 17-chunk commitment tree and the work hash.
 
 ## 5. Tensor-path evaluation
 

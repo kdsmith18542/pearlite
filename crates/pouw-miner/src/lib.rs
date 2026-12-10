@@ -163,6 +163,19 @@ impl ComputeBackend {
         }
     }
 
+    /// Full mining batch on the GPU: matrix XOF, GEMM, output commitment and
+    /// work hash. Returns `None` when the backend has no GPU batch path, in
+    /// which case the miner uses the CPU reference loop. The caller must verify
+    /// a winning item with the CPU reference before submitting it.
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn mine_batch_hashes(&self, seeds: &[Hash], dim: u32) -> Option<(Vec<Hash>, Vec<Hash>)> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda => cuda::mine_batch(seeds, dim),
+            _ => None,
+        }
+    }
+
     /// Compute C = A * B (N x N, INT8 -> INT32) using GPU (if available) or CPU fallback.
     pub fn gemm_int8(&self, a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
         match self {
@@ -312,6 +325,8 @@ impl ComputeBackend {
 
 #[cfg(feature = "cuda")]
 mod cuda {
+    use crate::Hash;
+
     extern "C" {
         fn pearlite_cuda_available() -> i32;
         fn pearlite_cuda_gemm(a: *const i8, b: *const i8, c: *mut i32, n: i32) -> i32;
@@ -322,10 +337,50 @@ mod cuda {
             n: i32,
             count: i32,
         ) -> i32;
+        fn pearlite_cuda_mine_batch(
+            seeds: *const u8,
+            n: i32,
+            count: i32,
+            commitments: *mut u8,
+            work: *mut u8,
+        ) -> i32;
     }
 
     pub fn available() -> bool {
         unsafe { pearlite_cuda_available() == 1 }
+    }
+
+    /// Matrix XOF + GEMM + output/work hashes for a whole batch of seeds.
+    pub fn mine_batch(seeds: &[Hash], dim: u32) -> Option<(Vec<Hash>, Vec<Hash>)> {
+        let count = seeds.len();
+        let mut flat = Vec::with_capacity(count * 32);
+        for s in seeds {
+            flat.extend_from_slice(s);
+        }
+        let mut commit = vec![0u8; count * 32];
+        let mut work = vec![0u8; count * 32];
+        let rc = unsafe {
+            pearlite_cuda_mine_batch(
+                flat.as_ptr(),
+                dim as i32,
+                count as i32,
+                commit.as_mut_ptr(),
+                work.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let to_hashes = |bytes: &[u8]| -> Vec<Hash> {
+            (0..count)
+                .map(|i| {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&bytes[i * 32..(i + 1) * 32]);
+                    h
+                })
+                .collect()
+        };
+        Some((to_hashes(&commit), to_hashes(&work)))
     }
 
     pub fn gemm(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
@@ -450,8 +505,8 @@ pub fn mine_header_until(
             return None;
         }
 
-        // Build the batch: one seed/matrix pair per nonce.
-        for i in 0..batch {
+        // Build the batch seeds: one header hash per nonce (cheap, 64-byte input).
+        for (i, seed) in seeds.iter_mut().enumerate() {
             let nonce_i = nonce.wrapping_add(i as u64);
             let header = BlockHeader {
                 height,
@@ -468,7 +523,64 @@ pub fn mine_header_until(
                     work_hash: [0u8; 32],
                 },
             };
-            seeds[i] = header.work_seed();
+            *seed = header.work_seed();
+        }
+
+        // GPU fast path: matrix XOF, GEMMs, output commitments and work hashes
+        // all run on the card. The CPU only derives the seeds.
+        if let Some((commitments, work_hashes)) = backend.mine_batch_hashes(&seeds, matrix_dim) {
+            MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
+            for i in 0..batch {
+                if work_hashes[i] <= accept {
+                    // Never submit unverified GPU output: re-derive the winning
+                    // attempt with the CPU reference and compare.
+                    let mut a = vec![0i8; mat];
+                    let mut b = vec![0i8; mat];
+                    generate_matrices_into(&seeds[i], matrix_dim, &mut a, &mut b);
+                    let c = gemm_cpu(&a, &b, matrix_dim);
+                    let commitment = hash_i32_output(&c);
+                    let work_hash = compute_work_hash(&seeds[i], &commitment);
+                    if commitment != commitments[i] || work_hash != work_hashes[i] {
+                        eprintln!("mining: GPU commitment mismatch, skipping attempt");
+                        continue;
+                    }
+                    let indices = derive_spot_check_indices(
+                        &seeds[i],
+                        &commitment,
+                        matrix_dim,
+                        SPOT_CHECK_COUNT,
+                    );
+                    let spot_checks = indices
+                        .into_iter()
+                        .map(|(row, col)| SpotCheck {
+                            row,
+                            col,
+                            value: c[(row as usize) * n + (col as usize)],
+                        })
+                        .collect();
+                    return Some(BlockHeader {
+                        height,
+                        prev_hash,
+                        merkle_root,
+                        timestamp,
+                        difficulty_target,
+                        nonce: nonce.wrapping_add(i as u64),
+                        pouw_cert: PouwCertificate {
+                            mode: mode.clone(),
+                            matrix_dim,
+                            output_commitment: commitment,
+                            spot_checks,
+                            work_hash,
+                        },
+                    });
+                }
+            }
+            nonce = nonce.wrapping_add(batch as u64);
+            continue;
+        }
+
+        // CPU reference path (non-CUDA backends).
+        for i in 0..batch {
             generate_matrices_into(
                 &seeds[i],
                 matrix_dim,
@@ -476,7 +588,6 @@ pub fn mine_header_until(
                 &mut b_all[i * mat..(i + 1) * mat],
             );
         }
-
         let all = backend.gemm_int8_batch(&a_all, &b_all, matrix_dim, batch);
         MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
         for i in 0..batch {
@@ -687,6 +798,102 @@ mod tests {
         let single = backend.gemm_int8(&a[..mat], &b[..mat], dim);
         let one = backend.gemm_int8_batch(&a[..mat], &b[..mat], dim, 1);
         assert_eq!(single, one);
+    }
+
+    /// The CUDA mining pipeline (XOF matrices, GEMM, output hash, work hash)
+    /// must match the CPU reference bit-for-bit, or the chain would reject
+    /// shares.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_cuda_mine_batch_matches_cpu() {
+        extern "C" {
+            fn pearlite_cuda_debug_xof(seed: *const u8, n: i32, out: *mut u8) -> i32;
+            fn pearlite_cuda_debug_hash(c: *const i32, out: *mut u8) -> i32;
+            fn pearlite_cuda_debug_blake3_64(input: *const u8, out: *mut u8) -> i32;
+            fn pearlite_cuda_debug_hash_bytes(input: *const u8, len: i32, out: *mut u8) -> i32;
+        }
+        // Bisect the generic hash across chunk/tree boundaries.
+        {
+            let input: Vec<u8> = (0..16402usize)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
+            let mut gpu = [0u8; 32];
+            let rc =
+                unsafe { pearlite_cuda_debug_hash_bytes(input.as_ptr(), 16402, gpu.as_mut_ptr()) };
+            assert_eq!(rc, 0, "b3 hash rc");
+            assert_eq!(gpu, *blake3::hash(&input).as_bytes(), "b3 hash bytes");
+        }
+        // Same generic kernel over the real commitment input (prefix + output).
+        {
+            let mut input = Vec::with_capacity(16402);
+            input.extend_from_slice(b"PRLT-I32-OUTPUT-V1");
+            for v in 0..4096i32 {
+                input.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut gpu = [0u8; 32];
+            let rc =
+                unsafe { pearlite_cuda_debug_hash_bytes(input.as_ptr(), 16402, gpu.as_mut_ptr()) };
+            assert_eq!(rc, 0);
+            let expect = {
+                let mut h = blake3::Hasher::new();
+                h.update(&input);
+                *h.finalize().as_bytes()
+            };
+            assert_eq!(gpu, expect, "b3 hash prefixed");
+        }
+        // Primitive check first: BLAKE3 of one 64-byte block.
+        let mut block = [0u8; 64];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let mut primitive = [0u8; 32];
+        assert_eq!(
+            unsafe { pearlite_cuda_debug_blake3_64(block.as_ptr(), primitive.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(primitive, *blake3::hash(&block).as_bytes(), "b3 primitive");
+        let backend = ComputeBackend::new_auto();
+        if !matches!(backend, ComputeBackend::Cuda) {
+            return;
+        }
+        let dim = consensus::POUW_MATRIX_DIM;
+        let seeds: Vec<Hash> = (0..3u64)
+            .map(|i| {
+                let mut s = [0u8; 32];
+                s[..8].copy_from_slice(&i.to_le_bytes());
+                s
+            })
+            .collect();
+
+        // Isolate the XOF: GPU bytes must equal the CPU matrix bytes.
+        let mut xof = vec![0u8; 2 * 64 * 64];
+        let rc =
+            unsafe { pearlite_cuda_debug_xof(seeds[0].as_ptr(), dim as i32, xof.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let (a, b) = generate_matrices(&seeds[0], dim);
+        assert_eq!(&xof[..4096], bytemuck::cast_slice::<i8, u8>(&a), "xof A");
+        assert_eq!(&xof[4096..], bytemuck::cast_slice::<i8, u8>(&b), "xof B");
+
+        // Isolate the output hash.
+        let c = gemm_cpu(&a, &b, dim);
+        let mut gpu_commit = [0u8; 32];
+        let rc = unsafe { pearlite_cuda_debug_hash(c.as_ptr(), gpu_commit.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        assert_eq!(gpu_commit, hash_i32_output(&c), "output hash");
+
+        let (commitments, work_hashes) =
+            backend.mine_batch_hashes(&seeds, dim).expect("cuda batch");
+        for i in 0..seeds.len() {
+            let (a, b) = generate_matrices(&seeds[i], dim);
+            let c = gemm_cpu(&a, &b, dim);
+            let commitment = hash_i32_output(&c);
+            assert_eq!(commitments[i], commitment, "commitment {i}");
+            assert_eq!(
+                work_hashes[i],
+                compute_work_hash(&seeds[i], &commitment),
+                "work hash {i}"
+            );
+        }
     }
 
     #[test]
