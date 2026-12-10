@@ -59,7 +59,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [ ] **Fee market:** consensus max block size and job count; minimum relay fee rate; fee-rate ordering in templates.
 - [ ] **Optional job fee burn** (5–10%), only after the `PaidJob` weight fix.
 - [ ] **Pool payouts vs longer reward lock:** document pool float needs.
-- [ ] **Pre-genesis decisions:** 8 decimals (6 is now explicit in code and RPC); project funding model (none, opt-in pool dev fee, or treasury).
+- [ ] **Pre-genesis decisions:** project funding model (none, opt-in pool dev fee, or treasury). Decimals are recorded as 6; 8 is a pre-genesis option only.
 
 **P2 — useful, GPU-bound work**
 - [ ] **INT8 Komargodski–Weinstein PoUW** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from the matmul transcript, consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
