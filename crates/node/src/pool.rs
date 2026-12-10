@@ -1,8 +1,8 @@
 use crate::state::{NodeState, P2pMessage};
 use anyhow::{anyhow, ensure, Result};
 use consensus::{
-    block_reward, compute_merkle_root, verify_pouw_full_work, Block, BlockHeader, PouwMode,
-    POUW_MATRIX_DIM,
+    block_reward, compute_merkle_root, median_time_past, verify_pouw_full_work, Block, BlockHeader,
+    PouwMode, MEDIAN_TIME_PAST_WINDOW, POUW_MATRIX_DIM,
 };
 use pouw_miner::{mine_header, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,7 @@ pub enum PoolMessage {
         height: u64,
         prev_hash: Hash,
         merkle_root: Hash,
+        timestamp: u64,
         difficulty_target: Hash,
         share_target: Hash,
         matrix_dim: u32,
@@ -126,6 +127,13 @@ pub fn make_share_target(network_target: &Hash) -> Hash {
     out
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub async fn start_pool_server(
     listen_addr: String,
     state: Arc<NodeState>,
@@ -163,7 +171,7 @@ async fn handle_worker(
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
-    let send_template = |cached: &mut Option<(u64, Hash, u64)>,
+    let send_template = |cached: &mut Option<(u64, Hash, u64, u64)>,
                          cached_txs: &mut Vec<Transaction>,
                          cached_target: &mut Hash|
      -> Option<(String, Vec<Transaction>, Hash, u64, Hash, Hash)> {
@@ -174,12 +182,13 @@ async fn handle_worker(
         let rev = state.mempool_revision();
 
         // Reuse the template while the tip and mempool are unchanged.
-        if let Some((h, hash, r)) = *cached {
+        if let Some((h, hash, r, timestamp)) = *cached {
             if h == height && hash == tip_hash && r == rev {
                 let msg = PoolMessage::WorkTemplate {
                     height,
                     prev_hash: tip_hash,
                     merkle_root: compute_merkle_root(cached_txs),
+                    timestamp,
                     difficulty_target: *cached_target,
                     share_target: make_share_target(cached_target),
                     matrix_dim: POUW_MATRIX_DIM,
@@ -231,7 +240,13 @@ async fn handle_worker(
         txs.extend(included);
         let merkle_root = compute_merkle_root(&txs);
 
-        *cached = Some((height, tip_hash, rev));
+        let recent = state
+            .store
+            .recent_headers(MEDIAN_TIME_PAST_WINDOW)
+            .unwrap_or_default();
+        let mtp = median_time_past(&recent).unwrap_or(0);
+        let timestamp = now_secs().max(mtp.saturating_add(1));
+        *cached = Some((height, tip_hash, rev, timestamp));
         *cached_txs = txs.clone();
         *cached_target = network_target;
 
@@ -239,6 +254,7 @@ async fn handle_worker(
             height,
             prev_hash: tip_hash,
             merkle_root,
+            timestamp,
             difficulty_target: network_target,
             share_target,
             matrix_dim: POUW_MATRIX_DIM,
@@ -255,7 +271,7 @@ async fn handle_worker(
     let mut seen_shares: HashSet<Hash> = HashSet::new();
     // Cache the last built template; rebuilding it per share re-reads the whole
     // UTXO set, which is the pool's hottest path at high share rates.
-    let mut cached: Option<(u64, Hash, u64)> = None;
+    let mut cached: Option<(u64, Hash, u64, u64)> = None;
     let mut cached_txs: Vec<Transaction> = Vec::new();
     let mut cached_target = [0x1fu8; 32];
 
@@ -407,6 +423,7 @@ pub async fn run_pool_miner(
                 height,
                 prev_hash,
                 merkle_root,
+                timestamp,
                 difficulty_target,
                 share_target,
                 matrix_dim: _,
@@ -414,19 +431,15 @@ pub async fn run_pool_miner(
             } => {
                 let b = Arc::clone(&backend);
                 let header = tokio::task::spawn_blocking(move || {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    // The header commits to the network target; the easier share
-                    // target only decides when to stop searching.
+                    // The pool supplies a timestamp strictly above median-time-past;
+                    // fast shares/blocks must not reuse the previous second.
                     mine_header(
                         &b,
                         MineParams {
                             height,
                             prev_hash,
                             merkle_root,
-                            timestamp: ts,
+                            timestamp,
                             difficulty_target,
                             mode,
                             matrix_dim: POUW_MATRIX_DIM,

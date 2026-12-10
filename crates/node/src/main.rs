@@ -7,8 +7,9 @@ mod watcher;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use consensus::{
-    block_reward, compute_merkle_root, retarget_difficulty_target, verify_pouw_certificate, Block,
-    PouwMode, POUW_MATRIX_DIM, TARGET_BLOCK_TIME_SECS,
+    block_reward, compute_merkle_root, median_time_past, retarget_difficulty_target,
+    verify_pouw_certificate, Block, PouwMode, MEDIAN_TIME_PAST_WINDOW, POUW_MATRIX_DIM,
+    TARGET_BLOCK_TIME_SECS,
 };
 use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
 use state::{NodeState, P2pMessage};
@@ -444,6 +445,12 @@ fn main() -> Result<()> {
                         };
                         let height = tip_h + 1;
                         let target = st.next_difficulty_target().unwrap_or([0x1f; 32]);
+                        let recent = st
+                            .store
+                            .recent_headers(MEDIAN_TIME_PAST_WINDOW)
+                            .unwrap_or_default();
+                        let mtp = median_time_past(&recent).unwrap_or(0);
+                        let timestamp = now_secs().max(mtp.saturating_add(1));
 
                         // Include only mempool txs that are still valid against the tip,
                         // and claim their fees in the coinbase.
@@ -516,7 +523,7 @@ fn main() -> Result<()> {
                                 height,
                                 prev_hash: tip_hash,
                                 merkle_root,
-                                timestamp: now_secs(),
+                                timestamp,
                                 difficulty_target: target,
                                 mode: mode.clone(),
                                 matrix_dim: POUW_MATRIX_DIM,
