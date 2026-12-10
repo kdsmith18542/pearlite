@@ -150,7 +150,7 @@ pub async fn start_pool_server(
     let listener = TcpListener::bind(&listen_addr).await?;
     let accounting = Arc::new(Mutex::new(PoolAccounting::load(&shares_path)));
     println!(
-        "Stratum-PoUW Pool listening on {listen_addr} (shares: {})",
+        "Stratum-PRLT Pool listening on {listen_addr} (shares: {})",
         shares_path.display()
     );
 

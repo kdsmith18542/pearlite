@@ -8,11 +8,11 @@ A clean-slate, Rust-native **Layer-1 Proof-of-Useful-Work (PoUW)** blockchain de
 
 | Area | Pearl / PearlHash (v4 / PIP-3) | This Protocol |
 | :--- | :--- | :--- |
-| **Hardware Support** | v4 targets native FP8 tensor profiles (Hopper/Blackwell), excluding consumer RTX 20/30/40 and AMD/Intel GPUs. | **Cross-vendor baseline (`wgpu`/Vulkan)** using deterministic `INT8` matrix/tensor arithmetic—runs on NVIDIA RTX, AMD RDNA, and Intel Arc. Optional CUDA/ROCm backends for extra throughput. |
+| **Hardware Support** | Pearl's draft FP8 path (PIP-3) targets Hopper/Blackwell-class profiles; the draft's exclusion of consumer/AMD cards is disputed. | **Cross-vendor baseline (`wgpu`/Vulkan)** using deterministic `INT8` matrix/tensor arithmetic—runs on NVIDIA RTX, AMD RDNA, and Intel Arc. Optional CUDA/ROCm backends for extra throughput. |
 | **Useful Work Model** | Pearl's synthetic NoisyGEMM ("AI-shaped PoW"); no native on-chain buyer marketplace. | **Hybrid PoUW:** Miners prioritize **paid AI inference/compute jobs** from the mempool (`JobEscrow` UTXOs) and fall back to deterministic `INT8` GEMM when the job queue is empty. |
-| **Verification Overhead** | Heavy local Plonky2 ZK proof generation on every block ("ZK tax"). | **Deterministic Spot-Check + Optimistic Challenge:** Fast Freivalds/row-col spot-checks for instant block acceptance, backed by a challenge window (`ChallengeTx`) for full fraud-proof slashing on paid jobs. |
-| **Game Theory** | Vulnerable to `noise_rank` jackpot manipulation (requiring emergency softforks). | **Linear Work Scaling:** Difficulty and block weight scale strictly with verified MACs/FLOPs—no tunable noise-rank multipliers. |
-| **Codebase** | 4-language monorepo (Go + Rust + C FFI + Python/CUDA). | **Unified Rust Workspace** (`Cargo`) for node, consensus, UTXO state, wallet, and GPU miner. |
+| **Verification Overhead** | Pearl uses Plonky2 certificates; Pearlite has not independently benchmarked their cost and does not repeat "ZK tax" claims. | **Deterministic Spot-Check + Optimistic Challenge:** Fast Freivalds/row-col spot-checks for instant block acceptance, backed by a challenge window (`ChallengeTx`) for full fraud-proof slashing on paid jobs. |
+| **Game Theory** | Pearl's noise policy is being revised; unverified manipulation claims are not repeated here. | **Linear Work Scaling:** Difficulty and block weight scale strictly with verified MACs/FLOPs—no tunable noise-rank multipliers. |
+| **Codebase** | Pearl is a multi-language stack; Pearlite is a single Rust workspace. | **Unified Rust Workspace** (`Cargo`) for node, consensus, UTXO state, wallet, and GPU miner. |
 
 ---
 
@@ -26,7 +26,7 @@ pearltypeproj/
 │   ├── consensus/          # Block headers, PoUW certificate validation, difficulty retargeting, emission
 │   ├── pouw-miner/         # Cross-vendor wgpu (Vulkan/Metal/DX12) INT8 GEMM engine, optional CUDA dp4a backend, job runner, benchmark
 │   ├── storage/            # Persistent redb chain/UTXO store + content-addressed BLAKE3 blob store
-│   ├── node/               # Full node, P2P gossip, JSON-RPC, Stratum-PoUW pool, challenge watcher, devnet/benchmark CLI
+│   ├── node/               # Full node, P2P gossip, JSON-RPC, Stratum-PRLT pool, challenge watcher, devnet/benchmark CLI
 │   └── wallet/             # CLI wallet: keygen, balance, send, submit-job, jobs, refund-job
 ```
 

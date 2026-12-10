@@ -79,7 +79,7 @@ enum Commands {
         #[arg(long, default_value_t = utxo::DEFAULT_MIN_VRAM_MB)]
         vram_mb: u64,
     },
-    /// Run a Stratum-PoUW pool server that hands out work templates and tracks worker shares.
+    /// Run a Stratum-PRLT pool server that hands out work templates and tracks worker shares.
     Pool {
         #[arg(long, default_value = "./data/chain.redb")]
         data_dir: PathBuf,
@@ -99,7 +99,7 @@ enum Commands {
         #[arg(long)]
         pool_key: Option<String>,
     },
-    /// Mine shares against a running Stratum-PoUW pool.
+    /// Mine shares against a running Stratum-PRLT pool.
     PoolMine {
         #[arg(long, default_value = "127.0.0.1:9340")]
         pool: String,

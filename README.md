@@ -36,7 +36,7 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 | `crates/consensus` | Block headers, deterministic `INT8` matrix generation, $O(N)$ spot-check verification, canonical hashing, integer emission/LWMA, job execution proofs |
 | `crates/pouw-miner` | Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel, optional CUDA `dp4a` backend, CPU fallback, and benchmark runner |
 | `crates/storage` | Persistent `redb` chain & UTXO store, on-chain job payloads, and a content-addressed BLAKE3 blob store |
-| `crates/node` | Full node (`run`), P2P gossip, JSON-RPC, Stratum-PoUW pool (`pool` / `pool-mine`), challenge watcher, devnet runner, and GPU benchmark |
+| `crates/node` | Full node (`run`), P2P gossip, JSON-RPC, Stratum-PRLT pool (`pool` / `pool-mine`), challenge watcher, devnet runner, and GPU benchmark |
 | `crates/wallet` | CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`) over node JSON-RPC |
 
 ---
@@ -75,7 +75,7 @@ cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine --li
 # Optional CUDA backend (requires the CUDA toolkit; ~2x faster than the portable WGSL kernel)
 cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100
 
-# Stratum-PoUW pool: run a pool node, then a worker miner against it
+# Stratum-PRLT pool: run a pool node, then a worker miner against it
 cargo run -j 8 --release -p node -- pool --listen 127.0.0.1:9340
 cargo run -j 8 --release -p node -- pool-mine --pool 127.0.0.1:9340
 cargo run -j 8 --release -p node -- pool-payout --min-payout 1000
