@@ -1,4 +1,5 @@
 use anyhow::Result;
+use clap::ValueEnum;
 use consensus::{
     block_reward, compute_merkle_root, retarget_difficulty_target, Block, BlockHeader,
     PouwCertificate, PouwMode, LWMA_WINDOW,
@@ -12,6 +13,34 @@ use storage::blobs::BlobStore;
 use storage::ChainStore;
 use tokio::sync::broadcast;
 use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput};
+
+/// Chain identity for genesis-only separation. Testnet and mainnet have different
+/// genesis hashes, so blocks cannot be replayed across chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Network {
+    Mainnet,
+    Testnet,
+    Devnet,
+}
+
+impl Network {
+    pub fn genesis_timestamp(self) -> u64 {
+        match self {
+            // Mainnet candidate: pre-launch placeholder, frozen at launch.
+            Network::Mainnet => 1_700_000_000,
+            // Distinct testnet/devnet genesis; earlier than current wall clock so
+            // mined blocks can be strictly greater than median-time-past.
+            Network::Testnet | Network::Devnet => 1_780_000_000,
+        }
+    }
+
+    pub fn genesis_address(self) -> Hash {
+        match self {
+            Network::Mainnet => [0u8; 32],
+            Network::Testnet | Network::Devnet => [0x7eu8; 32],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum P2pMessage {
@@ -79,7 +108,12 @@ impl NodeState {
         })
     }
 
-    pub fn ensure_genesis(&self, _genesis_addr: Hash) -> Result<()> {
+    #[cfg(test)]
+    pub fn ensure_genesis(&self, genesis_addr: Hash) -> Result<()> {
+        self.ensure_genesis_for(Network::Mainnet, genesis_addr)
+    }
+
+    pub fn ensure_genesis_for(&self, network: Network, _genesis_addr: Hash) -> Result<()> {
         if self.store.tip()?.is_some() {
             return Ok(());
         }
@@ -94,7 +128,7 @@ impl NodeState {
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(0),
-                lock: OutputLock::PqcHash([0u8; 32]),
+                lock: OutputLock::PqcHash(network.genesis_address()),
             }],
         };
         let genesis = Block {
@@ -102,7 +136,7 @@ impl NodeState {
                 height: 0,
                 prev_hash: [0u8; 32],
                 merkle_root: compute_merkle_root(std::slice::from_ref(&cb)),
-                timestamp: 1_700_000_000,
+                timestamp: network.genesis_timestamp(),
                 difficulty_target: easy,
                 nonce: 0,
                 pouw_cert: PouwCertificate {
@@ -555,6 +589,35 @@ mod tests {
         let a = make("a", &SigningKey::generate());
         let b = make("b", &SigningKey::generate());
         assert_eq!(a, b, "genesis must not depend on the local node key");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_testnet_genesis_differs_from_mainnet() {
+        let root = std::env::temp_dir().join(format!(
+            "pearlite_network_genesis_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let make = |name: &str, network: Network| {
+            let dir = root.join(name);
+            let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+            let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+            let state = NodeState::new(store, blobs, 60);
+            state.ensure_genesis_for(network, [9u8; 32]).unwrap();
+            state
+                .store
+                .get_block(0)
+                .unwrap()
+                .unwrap()
+                .header
+                .block_hash()
+        };
+        let mainnet = make("mainnet", Network::Mainnet);
+        let testnet = make("testnet", Network::Testnet);
+        assert_ne!(mainnet, testnet, "testnet genesis must not replay mainnet");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -25,6 +25,7 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 * [docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md) — Phase 4 audit/testnet entry criteria
 * [docs/GENESIS.md](docs/GENESIS.md) — Candidate genesis parameters and freeze checklist
 * [docs/RELEASE.md](docs/RELEASE.md) — Reproducible release build, checksums, testnet/mainnet gates
+* [docs/TESTNET.md](docs/TESTNET.md) — Prepared testnet genesis, side-by-side VPS layout, join instructions
 * [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) — Hosting the website, explorer and pool on a single VPS (includes the live reference deployment)
 * [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md) — Consensus/tokenomics review with per-item status
 
@@ -49,7 +50,7 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 
 ## Status
 
-Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 55 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
+Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 56 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
 
 ```bash
 # Run workspace unit tests (use -j 8 to limit CPU heat)

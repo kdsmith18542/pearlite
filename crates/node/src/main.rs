@@ -12,7 +12,7 @@ use consensus::{
     TARGET_BLOCK_TIME_SECS,
 };
 use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
-use state::{NodeState, P2pMessage};
+use state::{Network, NodeState, P2pMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +74,9 @@ enum Commands {
         /// Worker VRAM budget in MB; paid jobs declaring more are skipped.
         #[arg(long, default_value_t = utxo::DEFAULT_MIN_VRAM_MB)]
         vram_mb: u64,
+        /// Chain identity. Testnet/devnet get a distinct genesis hash.
+        #[arg(long, value_enum, default_value = "mainnet")]
+        network: Network,
     },
     /// Run a Stratum-PRLT pool server that hands out work templates and tracks worker shares.
     Pool {
@@ -94,6 +97,9 @@ enum Commands {
         block_time: u64,
         #[arg(long)]
         pool_key: Option<String>,
+        /// Chain identity. Testnet/devnet get a distinct genesis hash.
+        #[arg(long, value_enum, default_value = "mainnet")]
+        network: Network,
     },
     /// Mine shares against a running Stratum-PRLT pool.
     PoolMine {
@@ -401,6 +407,7 @@ fn main() -> Result<()> {
             block_time,
             miner_key,
             vram_mb,
+            network,
         } => {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
@@ -409,7 +416,7 @@ fn main() -> Result<()> {
             let miner_addr = node_key.address();
             let state = NodeState::new(store, blobs, block_time);
             state.set_miner_vram_mb(vram_mb);
-            state.ensure_genesis(miner_addr)?;
+            state.ensure_genesis_for(network, miner_addr)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
@@ -565,13 +572,14 @@ fn main() -> Result<()> {
             listen,
             block_time,
             pool_key,
+            network,
         } => {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let key = load_or_create_key_at(&pool_key_path(&data_dir), pool_key.as_deref())?;
             let pool_addr = key.address();
             let state = NodeState::new(store, blobs, block_time);
-            state.ensure_genesis(pool_addr)?;
+            state.ensure_genesis_for(network, pool_addr)?;
 
             println!("Pool payout addr: {}", hex::encode(pool_addr));
             let shares_path = data_dir.with_extension("pool.shares.json");
