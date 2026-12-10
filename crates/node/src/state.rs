@@ -28,16 +28,19 @@ impl Network {
         match self {
             // Mainnet candidate: pre-launch placeholder, frozen at launch.
             Network::Mainnet => 1_700_000_000,
-            // Distinct testnet/devnet genesis; earlier than current wall clock so
-            // mined blocks can be strictly greater than median-time-past.
-            Network::Testnet | Network::Devnet => 1_780_000_000,
+            // Reset 2026-12-10 (solo testing): fresh timestamp so old DBs are
+            // refused and V2/bincode stores start clean. Devnet +60s to stay
+            // distinct even if generated in the same second.
+            Network::Testnet => 1_796_929_351,
+            Network::Devnet => 1_796_929_411,
         }
     }
 
     pub fn genesis_address(self) -> Hash {
         match self {
             Network::Mainnet => [0u8; 32],
-            Network::Testnet | Network::Devnet => [0x7eu8; 32],
+            Network::Testnet => [0x7eu8; 32],
+            Network::Devnet => [0x7du8; 32],
         }
     }
 

@@ -133,7 +133,7 @@ impl BlockHeader {
     /// seed because they are computed from it.
     pub fn work_seed(&self) -> Hash {
         let mut out = Vec::new();
-        out.extend_from_slice(b"PRLT-WORK-SEED-V1");
+        out.extend_from_slice(b"PRLT-WORK-SEED-V2");
         put_u64(&mut out, self.height);
         put_hash(&mut out, &self.prev_hash);
         put_hash(&mut out, &self.merkle_root);
@@ -149,7 +149,7 @@ impl BlockHeader {
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let cert = &self.pouw_cert;
         let mut out = Vec::new();
-        out.extend_from_slice(b"PRLT-HEADER-V1");
+        out.extend_from_slice(b"PRLT-HEADER-V2");
         put_u64(&mut out, self.height);
         put_hash(&mut out, &self.prev_hash);
         put_hash(&mut out, &self.merkle_root);

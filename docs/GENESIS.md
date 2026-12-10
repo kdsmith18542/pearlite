@@ -36,13 +36,18 @@ audit; changing any value below is a chain reset.
 
 ## 3. Candidate genesis
 
+Reset `a14a1e9` + hardening (2026-12-10, solo testing): `PRLT-WORK-SEED-V2`,
+`PRLT-HEADER-V2`, bincode chain store, distinct testnet/devnet genesis.
+Old DBs are refused (genesis mismatch + bincode decode).
+
 | Item | Value |
 | :--- | :--- |
 | Height | 0 |
 | Timestamp | `1_700_000_000` (placeholder; set to launch time for the real genesis) |
 | Genesis coinbase | 0 nacre to the fixed burn address `[0u8; 32]` (no premine, node-key independent) |
-| Genesis hash | `bb758951ea6f6c7991c71d26cdd3a3e9adf10e7a3bd7785bb992381a7d454eb3` |
-| Testnet genesis (prepared) | timestamp `1_780_000_000`, lock `0x7e…7e`, hash `1290318540c4bfc1fdbaffde6e06d02c5a221712780f3c0b7f002f6d86771c05` |
+| Genesis hash | `fca18cc92a2213a69658ca14c7d8c13a93c8270069d2f65f5fdc61aa1273a29b` |
+| Testnet genesis (reset 2026-12-10) | timestamp `1_796_929_351`, lock `0x7e…7e`, hash `d9e2325cfede74277d8dea8064265c2a3006ac904a6aea132af4be834563f2a1` |
+| Devnet genesis (reset 2026-12-10) | timestamp `1_796_929_411`, lock `0x7d…7d` (distinct from testnet) |
 
 The genesis hash **will change** when the placeholder timestamp is replaced. Do
 not publish this hash as the mainnet genesis.

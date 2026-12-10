@@ -411,6 +411,22 @@ pub fn canonical_tx_bytes(tx: &Transaction) -> Vec<u8> {
     out
 }
 
+/// V2 chain-bound encoding: `PRLT-TX-V2 || chain_id || V1-body-without-prefix`.
+/// `chain_id` is the genesis block hash, so testnet/mainnet (and any reset
+/// with a new timestamp) get distinct txids even for identical bodies.
+/// Reserved for the audit-phase activation; current reset uses distinct
+/// genesis hashes + V2 work prefix (see below).
+#[allow(dead_code)]
+pub fn canonical_tx_bytes_v2(tx: &Transaction, chain_id: &Hash) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PRLT-TX-V2");
+    put_hash(&mut out, chain_id);
+    let v1 = canonical_tx_bytes(tx);
+    // Strip V1 prefix, keep deterministic body.
+    out.extend_from_slice(&v1[b"PRLT-TX-V1".len()..]);
+    out
+}
+
 /// Canonical signing view: kind, previous outpoints, signature types, the
 /// outputs being spent (amount and lock) and the new outputs. Public keys and
 /// signatures are excluded (they are attached later).
@@ -441,16 +457,44 @@ pub fn canonical_signing_bytes(tx: &Transaction, spent: &[TxOutput]) -> Vec<u8> 
     out
 }
 
+/// V3 chain-bound signing view: `PRLT-SIGN-V3 || chain_id || V2-body`.
+/// Reserved for audit-phase activation (see `canonical_tx_bytes_v2`).
+#[allow(dead_code)]
+pub fn canonical_signing_bytes_v3(
+    tx: &Transaction,
+    spent: &[TxOutput],
+    chain_id: &Hash,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PRLT-SIGN-V3");
+    put_hash(&mut out, chain_id);
+    let v2 = canonical_signing_bytes(tx, spent);
+    out.extend_from_slice(&v2[b"PRLT-SIGN-V2".len()..]);
+    out
+}
+
 impl Transaction {
     /// Deterministic transaction ID over the canonical binary encoding.
+    /// Legacy V1 (pre-reset); new code uses `txid_with_chain`.
     pub fn txid(&self) -> Hash {
         *blake3::hash(&canonical_tx_bytes(self)).as_bytes()
     }
 
+    /// Chain-bound txid: `BLAKE3(PRLT-TX-V2 || chain_id || body)`.
+    pub fn txid_with_chain(&self, chain_id: &Hash) -> Hash {
+        *blake3::hash(&canonical_tx_bytes_v2(self, chain_id)).as_bytes()
+    }
+
     /// Canonical signing message covering `kind`, `inputs[*].prev_out`,
     /// `inputs[*].sig_type`, the spent outputs, and `outputs`.
+    /// Legacy V2; new code uses `signing_digest_with_chain`.
     pub fn signing_digest(&self, spent: &[TxOutput]) -> Hash {
         *blake3::hash(&canonical_signing_bytes(self, spent)).as_bytes()
+    }
+
+    /// Chain-bound signing digest: `BLAKE3(PRLT-SIGN-V3 || chain_id || body)`.
+    pub fn signing_digest_with_chain(&self, spent: &[TxOutput], chain_id: &Hash) -> Hash {
+        *blake3::hash(&canonical_signing_bytes_v3(self, spent, chain_id)).as_bytes()
     }
 
     /// Number of bytes in the canonical wire representation.

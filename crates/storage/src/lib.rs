@@ -187,7 +187,7 @@ impl ChainStore {
         let Some(val) = table.get(height)? else {
             return Ok(None);
         };
-        Ok(Some(serde_json::from_slice(val.value())?))
+        Ok(Some(bincode::deserialize(val.value())?))
     }
 
     /// Transaction with its inclusion height, by txid.
@@ -216,7 +216,7 @@ impl ChainStore {
         let Some(val) = blocks.get(height)? else {
             return Ok(None);
         };
-        Ok(Some(serde_json::from_slice(val.value())?))
+        Ok(Some(bincode::deserialize(val.value())?))
     }
 
     /// Height of a block hash on the canonical chain (the hash index only holds
@@ -263,7 +263,7 @@ impl ChainStore {
         let mut out = Vec::new();
         for h in start..=tip_h {
             if let Some(val) = blocks.get(h)? {
-                let blk: Block = serde_json::from_slice(val.value())?;
+                let blk: Block = bincode::deserialize(val.value())?;
                 out.push(blk.header);
             }
         }
@@ -276,8 +276,8 @@ impl ChainStore {
         let mut set = UtxoSet::new();
         for entry in table.iter()? {
             let (k, v) = entry?;
-            let outpoint: OutPoint = serde_json::from_slice(k.value())?;
-            let output: TxOutput = serde_json::from_slice(v.value())?;
+            let outpoint: OutPoint = bincode::deserialize(k.value())?;
+            let output: TxOutput = bincode::deserialize(v.value())?;
             set.entries.insert(outpoint, output);
         }
         Ok(set)
@@ -337,7 +337,7 @@ impl ChainStore {
     /// Returns the BLAKE3 blob hash of the serialized payload.
     pub fn put_job_payload(&self, payload: &ComputeJobPayload) -> Result<Hash> {
         payload.validate()?;
-        let bytes = serde_json::to_vec(payload)?;
+        let bytes = bincode::serialize(payload)?;
         let blob_hash = *blake3::hash(&bytes).as_bytes();
         let model_hash = payload.model_hash();
         let input_hash = payload.input_hash();
@@ -380,7 +380,7 @@ impl ChainStore {
         let table = r.open_table(JOB_PAYLOADS_TABLE)?;
         Ok(table
             .get(key.as_slice())?
-            .map(|v| serde_json::from_slice(v.value()))
+            .map(|v| bincode::deserialize(v.value()))
             .transpose()?)
     }
 
@@ -521,9 +521,9 @@ impl ChainStore {
                 txid,
                 vout: u32::from_le_bytes(vout),
             };
-            let k = serde_json::to_vec(&op)?;
+            let k = bincode::serialize(&op)?;
             if let Some(v) = utxos.get(k.as_slice())? {
-                out.push((op, serde_json::from_slice(v.value())?));
+                out.push((op, bincode::deserialize(v.value())?));
             }
         }
         Ok(out)
@@ -950,7 +950,7 @@ impl ChainStore {
             .saturating_sub(spent_sum);
         let new_count = (old_count as i64 + created_count - spent_count).max(0) as u64;
 
-        let block_bytes = serde_json::to_vec(block)?;
+        let block_bytes = bincode::serialize(block)?;
         let block_hash = block.header.block_hash();
         let new_work = current_work.saturating_add(block_work(&block.header));
 
@@ -982,15 +982,15 @@ impl ChainStore {
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
             let mut by_addr = w.open_table(UTXO_BY_ADDRESS_TABLE)?;
             for (op, out) in &spent_outputs {
-                let k = serde_json::to_vec(op)?;
+                let k = bincode::serialize(op)?;
                 utxo_tbl.remove(k.as_slice())?;
                 if let Some(addr) = Self::lock_address(&out.lock) {
                     by_addr.remove(Self::utxo_addr_key(&addr, op).as_slice())?;
                 }
             }
             for (op, out) in &created_outputs {
-                let k = serde_json::to_vec(op)?;
-                let v = serde_json::to_vec(out)?;
+                let k = bincode::serialize(op)?;
+                let v = bincode::serialize(out)?;
                 utxo_tbl.insert(k.as_slice(), v.as_slice())?;
                 if let Some(addr) = Self::lock_address(&out.lock) {
                     by_addr.insert(
@@ -1290,7 +1290,7 @@ impl ChainStore {
             clear_history_table(&mut hist_tbl)?;
 
             for blk in blocks {
-                let bytes = serde_json::to_vec(blk)?;
+                let bytes = bincode::serialize(blk)?;
                 blk_tbl.insert(blk.header.height, bytes.as_slice())?;
                 idx_tbl.insert(&blk.header.block_hash(), blk.header.height)?;
                 cb_tbl.insert(&blk.txs[0].txid(), blk.header.height)?;
@@ -1312,8 +1312,8 @@ impl ChainStore {
             let mut by_addr_tbl = w.open_table(UTXO_BY_ADDRESS_TABLE)?;
             clear_amount_table(&mut by_addr_tbl)?;
             for (op, out) in &utxos.entries {
-                let k = serde_json::to_vec(op)?;
-                let v = serde_json::to_vec(out)?;
+                let k = bincode::serialize(op)?;
+                let v = bincode::serialize(out)?;
                 utxo_tbl.insert(k.as_slice(), v.as_slice())?;
                 if let Some(addr) = Self::lock_address(&out.lock) {
                     by_addr_tbl.insert(
