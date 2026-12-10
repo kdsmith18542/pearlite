@@ -372,4 +372,95 @@ mod tests {
         utxos.apply_tx(&claim_tx, 3, 1000).unwrap();
         assert_eq!(utxos.balance_of(&miner_addr), 300);
     }
+
+    #[test]
+    fn test_challenge_slashes_fraudulent_claim() {
+        let mut utxos = UtxoSet::new();
+        let miner = SigningKey::generate(&mut OsRng);
+        let verifier = SigningKey::generate(&mut OsRng);
+        let miner_addr = pubkey_hash(&miner.verifying_key().to_bytes());
+        let verifier_addr = pubkey_hash(&verifier.verifying_key().to_bytes());
+
+        let claim_tx = Transaction {
+            kind: TxKind::Coinbase { height: 1 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 500,
+                lock: OutputLock::ChallengeLocked {
+                    miner_pubkey_hash: miner_addr,
+                    unlock_height: 15,
+                    job_txid: [4u8; 32],
+                    claimed_output_hash: [0x11; 32],
+                },
+            }],
+        };
+        utxos.apply_tx(&claim_tx, 1, 500).unwrap();
+
+        let mut challenge = Transaction {
+            kind: TxKind::Challenge {
+                actual_output_hash: [0x22; 32],
+            },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: claim_tx.txid(),
+                    vout: 0,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 500,
+                lock: OutputLock::PubKeyHash(verifier_addr),
+            }],
+        };
+        challenge.sign_all(&verifier);
+        utxos.apply_tx(&challenge, 5, 0).unwrap();
+        assert_eq!(utxos.balance_of(&miner_addr), 0);
+        assert_eq!(utxos.balance_of(&verifier_addr), 500);
+    }
+
+    #[test]
+    fn test_job_refund_after_expiry() {
+        let mut utxos = UtxoSet::new();
+        let buyer = SigningKey::generate(&mut OsRng);
+        let buyer_addr = pubkey_hash(&buyer.verifying_key().to_bytes());
+
+        let escrow = Transaction {
+            kind: TxKind::Coinbase { height: 1 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 250,
+                lock: OutputLock::JobEscrow {
+                    model_hash: [1; 32],
+                    input_hash: [2; 32],
+                    work_units: 1000,
+                    expiry_height: 10,
+                    buyer_pubkey_hash: buyer_addr,
+                },
+            }],
+        };
+        utxos.apply_tx(&escrow, 1, 250).unwrap();
+
+        let mut refund = Transaction {
+            kind: TxKind::JobRefund,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: escrow.txid(),
+                    vout: 0,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 250,
+                lock: OutputLock::PubKeyHash(buyer_addr),
+            }],
+        };
+        refund.sign_all(&buyer);
+        // Before expiry must fail
+        assert!(utxos.apply_tx(&refund, 10, 0).is_err());
+        // After expiry succeeds
+        utxos.apply_tx(&refund, 11, 0).unwrap();
+        assert_eq!(utxos.balance_of(&buyer_addr), 250);
+    }
 }

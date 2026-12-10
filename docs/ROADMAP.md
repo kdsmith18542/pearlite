@@ -16,14 +16,15 @@
 ## Phase 2: Real AI Inference Pipeline & Fraud Proofs
 - [x] **Deterministic Quantized Compute Runner:** Multi-layer deterministic `INT8 × INT8 → INT32` compute job execution (`ComputeJobPayload` + `execute_compute_job`) with automatic `PaidJob` mining in `node run --mine` and `wallet submit-job`.
 - [x] **Node/P2P Job Payload Registry:** JSON-RPC (`submitjobpayload`, `getjobs`, `getutxos`) and P2P gossip (`NewJobPayload`) for distributing job inputs/weights.
-- [ ] **External Model Registry (IPFS / Blob Store):** Content-addressed large model weight streaming beyond inline RPC payloads.
-- [ ] **Automated Challenge Watcher:** Background verifier daemon that re-executes `JobClaim`s and broadcasts `ChallengeTx` on mismatch.
-- [ ] **Job-Priority Block Weight:** Protocol-defined work-credit bonus for blocks containing verified `PaidJob` claims.
+- [x] **External Model Registry (IPFS / Blob Store):** Content-addressed `BlobStore` (`crates/storage/src/blobs.rs`, BLAKE3-keyed) with `putblob` / `getblob` JSON-RPC streaming for large model weights and job inputs.
+- [x] **Automated Challenge Watcher:** Background verifier daemon (`crates/node/src/watcher.rs`) that re-executes `JobClaim`s and broadcasts `ChallengeTx` on mismatch.
+- [x] **Job-Priority Block Weight:** `consensus::block_work` gives `PaidJob` blocks a 2× work-credit bonus over `FallbackGemm`, so verified AI compute is preferred under the heaviest-work rule.
 
 ## Phase 3: GPU Kernel Optimization & Pool Ecosystem
-- [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling in `gemm_int8.wgsl` (`9.204 GOPS` on Pascal GTX 1080, bit-exact CPU match).
-- [ ] **4× `i8` Packing (`extractBits`) + Optional CUDA/ROCm Backends:** Further throughput gains via `cudarc` / ROCm behind feature flags.
-- [ ] **Stratum-PoUW Pool Protocol:** Open-source pool server + miner client protocol for smaller consumer-GPU rigs.
+- [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling in `gemm_int8.wgsl` with reusable GPU buffers (`87.095 GOPS` at 256×256, `129.925 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
+- [x] **4× `i8` Packing (`extractBits`):** Matrices upload as packed `u32` words (4× `i8` each) and are unpacked in-kernel.
+- [ ] **Optional CUDA/ROCm Backends:** Further throughput gains via `cudarc` / ROCm behind feature flags.
+- [x] **Stratum-PoUW Pool Protocol:** Pool server (`node pool`) + worker miner (`node pool-mine`) in `crates/node/src/pool.rs` with work-template validation, share accounting, and block submission.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.

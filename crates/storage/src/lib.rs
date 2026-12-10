@@ -1,6 +1,8 @@
+pub mod blobs;
+
 use anyhow::{ensure, Result};
 use consensus::{
-    block_reward, compute_merkle_root, target_to_work, verify_pouw_certificate, Block, BlockHeader,
+    block_reward, block_work, compute_merkle_root, verify_pouw_certificate, Block, BlockHeader,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::path::Path;
@@ -141,7 +143,7 @@ impl ChainStore {
 
         let block_bytes = serde_json::to_vec(block)?;
         let block_hash = block.header.block_hash();
-        let new_work = current_work.saturating_add(target_to_work(&block.header.difficulty_target));
+        let new_work = current_work.saturating_add(block_work(&block.header));
 
         let w = self.db.begin_write()?;
         {
@@ -174,9 +176,9 @@ impl ChainStore {
     /// Replace the canonical chain if `blocks` (starting from height 0) is valid and has strictly higher work.
     pub fn try_reorg_full_chain(&self, blocks: &[Block]) -> Result<bool> {
         ensure!(!blocks.is_empty(), "cannot reorg to empty chain");
-        let new_work: u128 = blocks.iter().fold(0u128, |acc, b| {
-            acc.saturating_add(target_to_work(&b.header.difficulty_target))
-        });
+        let new_work: u128 = blocks
+            .iter()
+            .fold(0u128, |acc, b| acc.saturating_add(block_work(&b.header)));
 
         if let Some((_, _, current_work)) = self.tip()? {
             if new_work <= current_work {

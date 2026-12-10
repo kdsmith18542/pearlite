@@ -202,6 +202,16 @@ pub fn target_to_work(target: &Hash) -> u128 {
     u128::MAX / (prefix as u128)
 }
 
+/// Effective chain work for a block header.
+/// `PaidJob` blocks receive a 2x work-credit bonus to incentivize real AI compute over fallback GEMM.
+pub fn block_work(header: &BlockHeader) -> u128 {
+    let base = target_to_work(&header.difficulty_target);
+    match header.pouw_cert.mode {
+        PouwMode::PaidJob { .. } => base.saturating_mul(2),
+        PouwMode::FallbackGemm => base,
+    }
+}
+
 /// Linearly Weighted Moving Average (LWMA) difficulty retargeting.
 /// Returns the next `difficulty_target` given recent headers ordered oldest -> newest.
 pub fn retarget_difficulty_target(
@@ -336,5 +346,18 @@ mod tests {
             .collect();
         let easier = retarget_difficulty_target(&slow, 60);
         assert!(easier > target);
+    }
+
+    #[test]
+    fn test_paid_job_block_work_priority() {
+        let mut target = [0xffu8; 32];
+        target[0] = 0x10;
+        let fallback = dummy_header(1, 1000, target);
+        let mut paid = fallback.clone();
+        paid.pouw_cert.mode = PouwMode::PaidJob {
+            job_txid: [1u8; 32],
+            output_hash: [2u8; 32],
+        };
+        assert_eq!(block_work(&paid), block_work(&fallback).saturating_mul(2));
     }
 }

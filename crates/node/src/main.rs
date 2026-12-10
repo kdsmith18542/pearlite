@@ -1,6 +1,8 @@
 mod p2p;
+mod pool;
 mod rpc;
 mod state;
+mod watcher;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -15,6 +17,7 @@ use state::{NodeState, P2pMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use storage::blobs::BlobStore;
 use storage::ChainStore;
 use utxo::{
     pubkey_hash, OutPoint, OutputLock, Transaction, TxInput, TxKind, TxOutput, UtxoSet,
@@ -62,6 +65,26 @@ enum Commands {
         block_time: u64,
         #[arg(long)]
         miner_key: Option<String>,
+    },
+    /// Run a Stratum-PoUW pool server that hands out work templates and tracks worker shares.
+    Pool {
+        #[arg(long, default_value = "./data/chain.redb")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:9340")]
+        listen: String,
+        #[arg(long, default_value_t = 64)]
+        dim: u32,
+        #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
+        block_time: u64,
+        #[arg(long)]
+        pool_key: Option<String>,
+    },
+    /// Mine shares against a running Stratum-PoUW pool.
+    PoolMine {
+        #[arg(long, default_value = "127.0.0.1:9340")]
+        pool: String,
+        #[arg(long, default_value = "./data/worker.key")]
+        worker_key_file: PathBuf,
     },
 }
 
@@ -297,15 +320,23 @@ fn main() -> Result<()> {
             miner_key,
         } => {
             let store = ChainStore::open(&data_dir)?;
+            let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let node_key = load_or_create_key(&data_dir, miner_key.as_deref())?;
             let miner_addr = pubkey_hash(&node_key.verifying_key().to_bytes());
-            let state = NodeState::new(store, block_time);
+            let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis(miner_addr)?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
+
+                let backend = Arc::new(backend);
+                watcher::start_challenge_watcher(
+                    Arc::clone(&state),
+                    Arc::clone(&backend),
+                    node_key.clone(),
+                );
 
                 println!(
                     "Node running | Backend: {} | Miner addr: {}",
@@ -314,7 +345,6 @@ fn main() -> Result<()> {
                 );
 
                 if mine {
-                    let backend = Arc::new(backend);
                     let st = Arc::clone(&state);
                     tokio::task::spawn_blocking(move || loop {
                         let Ok(Some((tip_h, tip_hash, _))) = st.store.tip() else {
@@ -391,6 +421,40 @@ fn main() -> Result<()> {
 
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), anyhow::Error>(())
+            })?;
+        }
+        Commands::Pool {
+            data_dir,
+            listen,
+            dim,
+            block_time,
+            pool_key,
+        } => {
+            let store = ChainStore::open(&data_dir)?;
+            let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
+            let key = load_or_create_key(&data_dir.with_extension("pool"), pool_key.as_deref())?;
+            let pool_addr = pubkey_hash(&key.verifying_key().to_bytes());
+            let state = NodeState::new(store, blobs, block_time);
+            state.ensure_genesis(pool_addr)?;
+
+            println!("Pool payout addr: {}", hex::encode(pool_addr));
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async {
+                pool::start_pool_server(listen, Arc::clone(&state), pool_addr, dim).await?;
+                tokio::signal::ctrl_c().await?;
+                Ok::<(), anyhow::Error>(())
+            })?;
+        }
+        Commands::PoolMine {
+            pool,
+            worker_key_file,
+        } => {
+            let worker_key = load_or_create_key(&worker_key_file, None)?;
+            let worker_addr = pubkey_hash(&worker_key.verifying_key().to_bytes());
+            println!("Pool worker addr: {}", hex::encode(worker_addr));
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                pool::run_pool_miner(pool, hex::encode(worker_addr), Arc::new(backend)).await
             })?;
         }
     }

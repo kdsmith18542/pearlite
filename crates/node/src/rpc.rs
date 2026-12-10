@@ -202,6 +202,29 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                 "input_hash": hex::encode(input_hash),
             }))
         }
+        "putblob" => {
+            let hex_data = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing hex data param"))?;
+            let bytes = hex::decode(hex_data)?;
+            let hash = state.blobs.put(&bytes)?;
+            Ok(json!({ "hash": hex::encode(hash), "size": bytes.len() }))
+        }
+        "getblob" => {
+            let hash_hex = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing hash param"))?;
+            let hash: Hash = hex::decode(hash_hex)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("hash must be 32 bytes"))?;
+            let data = state
+                .blobs
+                .get(&hash)?
+                .ok_or_else(|| anyhow::anyhow!("blob not found"))?;
+            Ok(json!({ "hash": hash_hex, "data": hex::encode(data) }))
+        }
         _ => Err(anyhow::anyhow!("unknown method: {method}")),
     }
 }

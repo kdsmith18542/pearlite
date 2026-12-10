@@ -4,14 +4,25 @@ use consensus::{
     BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::time::Instant;
 use utxo::Hash;
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct GemmParams {
     dim: u32,
+}
+
+/// Reusable GPU buffers for a fixed `dim`, so mining loops don't re-allocate every nonce.
+struct GemmBuffers {
+    dim: u32,
+    params: wgpu::Buffer,
+    a: wgpu::Buffer,
+    b: wgpu::Buffer,
+    c: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 pub struct WgpuBackend {
@@ -21,6 +32,7 @@ pub struct WgpuBackend {
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub adapter_name: String,
     pub backend_name: String,
+    buffers: Mutex<Option<GemmBuffers>>,
 }
 
 pub enum ComputeBackend {
@@ -126,6 +138,7 @@ impl ComputeBackend {
             bind_group_layout,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
+            buffers: Mutex::new(None),
         })))
     }
 
@@ -143,63 +156,81 @@ impl ComputeBackend {
                 let device = &gpu.device;
                 let queue = &gpu.queue;
                 let pipeline = &gpu.pipeline;
-                let bind_group_layout = &gpu.bind_group_layout;
                 let n = dim as usize;
                 let count = n * n;
-                let a_i32: Vec<i32> = a.iter().map(|&v| v as i32).collect();
-                let b_i32: Vec<i32> = b.iter().map(|&v| v as i32).collect();
-
-                let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("params"),
-                    contents: bytemuck::bytes_of(&GemmParams { dim }),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mat_a"),
-                    contents: bytemuck::cast_slice(&a_i32),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-                let b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("mat_b"),
-                    contents: bytemuck::cast_slice(&b_i32),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+                let a_packed = pack_i8_to_u32(a);
+                let b_packed = pack_i8_to_u32(b);
                 let out_size = (count * std::mem::size_of::<i32>()) as u64;
-                let c_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("mat_c"),
-                    size: out_size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                });
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("staging"),
-                    size: out_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
 
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("gemm_bg"),
-                    layout: bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: a_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: b_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: c_buf.as_entire_binding(),
-                        },
-                    ],
-                });
+                // Serialize access and reuse buffers across calls (mining loops call this per nonce).
+                let mut cache = gpu.buffers.lock().unwrap();
+                if cache.as_ref().is_none_or(|bufs| bufs.dim != dim) {
+                    let params = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("params"),
+                        size: std::mem::size_of::<GemmParams>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let a_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mat_a"),
+                        size: (a_packed.len() * 4) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let b_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mat_b"),
+                        size: (b_packed.len() * 4) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let c_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("mat_c"),
+                        size: out_size,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    });
+                    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("staging"),
+                        size: out_size,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("gemm_bg"),
+                        layout: &gpu.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: params.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: a_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: b_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: c_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    *cache = Some(GemmBuffers {
+                        dim,
+                        params,
+                        a: a_buf,
+                        b: b_buf,
+                        c: c_buf,
+                        staging,
+                        bind_group,
+                    });
+                }
+                let bufs = cache.as_ref().unwrap();
+                queue.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&GemmParams { dim }));
+                queue.write_buffer(&bufs.a, 0, bytemuck::cast_slice(&a_packed));
+                queue.write_buffer(&bufs.b, 0, bytemuck::cast_slice(&b_packed));
 
                 let mut encoder =
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -207,14 +238,14 @@ impl ComputeBackend {
                     let mut pass =
                         encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.set_bind_group(0, &bufs.bind_group, &[]);
                     let wg = dim.div_ceil(16);
                     pass.dispatch_workgroups(wg, wg, 1);
                 }
-                encoder.copy_buffer_to_buffer(&c_buf, 0, &staging, 0, out_size);
+                encoder.copy_buffer_to_buffer(&bufs.c, 0, &bufs.staging, 0, out_size);
                 queue.submit(Some(encoder.finish()));
 
-                let slice = staging.slice(..);
+                let slice = bufs.staging.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
                 slice.map_async(wgpu::MapMode::Read, move |res| {
                     let _ = tx.send(res);
@@ -225,12 +256,24 @@ impl ComputeBackend {
                 let data = slice.get_mapped_range();
                 let result: Vec<i32> = bytemuck::cast_slice(&data).to_vec();
                 drop(data);
-                staging.unmap();
+                bufs.staging.unmap();
                 result
             }
             Self::CpuFallback => gemm_cpu(a, b, dim),
         }
     }
+}
+
+pub fn pack_i8_to_u32(data: &[i8]) -> Vec<u32> {
+    data.chunks(4)
+        .map(|chunk| {
+            let mut word = 0u32;
+            for (i, &val) in chunk.iter().enumerate() {
+                word |= ((val as u8) as u32) << (i * 8);
+            }
+            word
+        })
+        .collect()
 }
 
 pub fn gemm_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {

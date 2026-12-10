@@ -3,14 +3,26 @@ struct Params {
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> mat_a: array<i32>;
-@group(0) @binding(2) var<storage, read> mat_b: array<i32>;
+@group(0) @binding(1) var<storage, read> mat_a: array<u32>;
+@group(0) @binding(2) var<storage, read> mat_b: array<u32>;
 @group(0) @binding(3) var<storage, read_write> mat_c: array<i32>;
 
 const TILE: u32 = 16u;
 
 var<workgroup> tile_a: array<i32, 256>;
 var<workgroup> tile_b: array<i32, 256>;
+
+fn read_packed_a(idx: u32) -> i32 {
+    let word = mat_a[idx >> 2u];
+    let shift = (idx & 3u) * 8u;
+    return extractBits(i32(word), shift, 8u);
+}
+
+fn read_packed_b(idx: u32) -> i32 {
+    let word = mat_b[idx >> 2u];
+    let shift = (idx & 3u) * 8u;
+    return extractBits(i32(word), shift, 8u);
+}
 
 @compute @workgroup_size(16, 16, 1)
 fn main(
@@ -31,13 +43,13 @@ fn main(
         let b_row = t * TILE + lr;
 
         if (row < n && a_col < n) {
-            tile_a[lr * TILE + lc] = mat_a[row * n + a_col];
+            tile_a[lr * TILE + lc] = read_packed_a(row * n + a_col);
         } else {
             tile_a[lr * TILE + lc] = 0;
         }
 
         if (b_row < n && col < n) {
-            tile_b[lr * TILE + lc] = mat_b[b_row * n + col];
+            tile_b[lr * TILE + lc] = read_packed_b(b_row * n + col);
         } else {
             tile_b[lr * TILE + lc] = 0;
         }

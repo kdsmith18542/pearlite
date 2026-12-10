@@ -65,6 +65,21 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:9332")]
         rpc: String,
     },
+    /// Reclaim an expired JobEscrow UTXO.
+    RefundJob {
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        txid: String,
+        #[arg(long, default_value_t = 0)]
+        vout: u32,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long, default_value_t = 1000)]
+        fee: u64,
+    },
 }
 
 #[derive(Deserialize)]
@@ -263,6 +278,39 @@ fn main() -> Result<()> {
         }
         Commands::Jobs { rpc } => {
             let res = rpc_call(&rpc, "getjobs", json!([]))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::RefundJob {
+            rpc,
+            key,
+            txid,
+            vout,
+            amount,
+            fee,
+        } => {
+            let sk = load_key(&key)?;
+            let my_addr = pubkey_hash(&sk.verifying_key().to_bytes());
+            let txid_bytes: [u8; 32] = hex::decode(txid)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("txid must be 32 bytes hex"))?;
+            ensure!(amount > fee, "amount must exceed fee");
+            let mut tx = Transaction {
+                kind: TxKind::JobRefund,
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: txid_bytes,
+                        vout,
+                    },
+                    pubkey: [0; 32],
+                    signature: vec![],
+                }],
+                outputs: vec![TxOutput {
+                    amount: amount - fee,
+                    lock: OutputLock::PubKeyHash(my_addr),
+                }],
+            };
+            tx.sign_all(&sk);
+            let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }

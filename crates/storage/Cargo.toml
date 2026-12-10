@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 consensus = { path = "../consensus" }
+hex.workspace = true
 redb.workspace = true
 serde_json.workspace = true
 utxo = { path = "../utxo" }

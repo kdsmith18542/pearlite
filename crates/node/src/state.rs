@@ -7,6 +7,7 @@ use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use storage::blobs::BlobStore;
 use storage::ChainStore;
 use tokio::sync::broadcast;
 use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput};
@@ -23,6 +24,7 @@ pub enum P2pMessage {
 
 pub struct NodeState {
     pub store: ChainStore,
+    pub blobs: BlobStore,
     pub mempool: Mutex<Vec<Transaction>>,
     pub job_payloads: Mutex<HashMap<(Hash, Hash), ComputeJobPayload>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
@@ -31,10 +33,11 @@ pub struct NodeState {
 }
 
 impl NodeState {
-    pub fn new(store: ChainStore, target_block_time_secs: u64) -> Arc<Self> {
+    pub fn new(store: ChainStore, blobs: BlobStore, target_block_time_secs: u64) -> Arc<Self> {
         let (gossip_tx, _) = broadcast::channel(128);
         Arc::new(Self {
             store,
+            blobs,
             mempool: Mutex::new(Vec::new()),
             job_payloads: Mutex::new(HashMap::new()),
             gossip_tx,
