@@ -48,7 +48,7 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 
 ## Status
 
-Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 41 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
+Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 42 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
 
 ```bash
 # Run workspace unit tests (use -j 8 to limit CPU heat)

@@ -286,6 +286,7 @@ mod tests {
         let verifier_addr = verifier.address();
 
         let state = NodeState::new(store, blobs, 60);
+        state.store.set_coinbase_bond_required(false).unwrap();
         state.ensure_genesis(miner_addr).unwrap();
         // Light mode so the forged block can enter; the challenge game is the backstop.
         state.store.set_full_verification(false).unwrap();
@@ -387,6 +388,7 @@ mod tests {
         let verifier_addr = verifier.address();
 
         let state = NodeState::new(store, blobs, 60);
+        state.store.set_coinbase_bond_required(false).unwrap();
         state.ensure_genesis(buyer_addr).unwrap();
         // Light mode lets the fraudulent claim enter so the watcher can prove it;
         // full nodes would reject it at commit time.

@@ -56,7 +56,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] **Canonical binary encoding** for headers/txs (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`); `serde_json` remains only as a storage/transport format, never for hashing.
 - [x] **Full 256-bit targets and chain work** (`U256` work, `U512` retarget; low bytes participate in the LWMA test).
 - [x] **Timestamp rules:** 11-header median-time-past lower bound and +2 h future-drift limit in `commit_block` and reorg.
-- [x] **`CHALLENGE_WINDOW = 720`** (12 h at 60 s) for `BlockReward` bonds and job claims; pool payouts spend only matured outputs.
+- [x] **`CHALLENGE_WINDOW = 720`** (12 h at 60 s) for `BlockReward` bonds and job claims; the subsidy must sit in exact-window `BlockReward` outputs; pool payouts spend only matured outputs.
 
 **P1 — economics & pool**
 - [x] **Pool share replay:** reject duplicate submitted headers and randomise the worker nonce start (`crates/node/src/pool.rs`).

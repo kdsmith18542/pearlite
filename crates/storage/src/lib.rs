@@ -11,7 +11,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet};
+use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet, CHALLENGE_WINDOW};
 
 const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const HASH_TO_HEIGHT_TABLE: TableDefinition<&[u8; 32], u64> =
@@ -41,6 +41,7 @@ const META_TIP_HASH: &str = "tip_hash";
 const META_TOTAL_WORK: &str = "total_work";
 const META_TARGET_BLOCK_TIME: &str = "target_block_time";
 const META_FULL_VERIFY: &str = "full_verify";
+const META_COINBASE_BOND: &str = "coinbase_bond_required";
 const META_SUPPLY: &str = "supply";
 const META_UTXO_COUNT: &str = "utxo_count";
 
@@ -107,6 +108,28 @@ impl ChainStore {
         }
         w.commit()?;
         Ok(())
+    }
+
+    /// Test/devnet-only switch for the coinbase bond rule. Production nodes
+    /// leave this enabled (the default); the hosted chain and both miners always
+    /// use exact-window `BlockReward` outputs.
+    pub fn set_coinbase_bond_required(&self, enabled: bool) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut meta = w.open_table(META_TABLE)?;
+            meta.insert(META_COINBASE_BOND, [u8::from(enabled)].as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn coinbase_bond_required(&self) -> Result<bool> {
+        let r = self.db.begin_read()?;
+        let meta = r.open_table(META_TABLE)?;
+        Ok(meta
+            .get(META_COINBASE_BOND)?
+            .map(|v| v.value() != [0u8])
+            .unwrap_or(true))
     }
 
     pub fn full_verification_enabled(&self) -> Result<bool> {
@@ -612,6 +635,45 @@ impl ChainStore {
             .or_else(|| self.get_transaction(txid).ok().flatten().map(|(_, tx)| tx))
     }
 
+    /// Require the block subsidy to be bonded in exact-window `BlockReward`
+    /// outputs. Fees may be paid with any lock; the subsidy is what backs the
+    /// block-challenge game.
+    fn ensure_coinbase_bond(&self, block: &Block) -> Result<()> {
+        if !self.coinbase_bond_required()? {
+            return Ok(());
+        }
+        let reward = block_reward(block.header.height);
+        if reward == 0 {
+            return Ok(());
+        }
+        let bonded: u64 = block
+            .txs
+            .first()
+            .map(|cb| {
+                cb.outputs
+                    .iter()
+                    .filter_map(|out| match out.lock {
+                        OutputLock::BlockReward {
+                            block_height,
+                            unlock_height,
+                            ..
+                        } if block_height == block.header.height
+                            && unlock_height == block_height + CHALLENGE_WINDOW =>
+                        {
+                            Some(out.amount)
+                        }
+                        _ => None,
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        ensure!(
+            bonded >= reward,
+            "coinbase must bond at least {reward} nacre in exact-window BlockReward outputs, found {bonded}"
+        );
+        Ok(())
+    }
+
     /// Validate and atomically commit a new tip block.
     pub fn commit_block(&self, block: &Block) -> Result<()> {
         let tip = self.tip()?;
@@ -669,6 +731,7 @@ impl ChainStore {
             job_txs <= MAX_JOB_TXS_PER_BLOCK,
             "block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
         );
+        self.ensure_coinbase_bond(block)?;
         if expected_height > 0 {
             if self.full_verification_enabled()? {
                 verify_pouw_full(&block.header)?;
@@ -895,6 +958,7 @@ impl ChainStore {
                 job_txs <= MAX_JOB_TXS_PER_BLOCK,
                 "reorg block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
             );
+            self.ensure_coinbase_bond(blk)?;
             if i > 0 {
                 if self.full_verification_enabled()? {
                     verify_pouw_full(&blk.header)?;
@@ -1131,6 +1195,7 @@ mod tests {
             std::env::temp_dir().join(format!("pearlite_bal_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         let key = SigningKey::generate();
@@ -1207,6 +1272,7 @@ mod tests {
             std::env::temp_dir().join(format!("pearlite_index_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         let key = SigningKey::generate();
@@ -1316,12 +1382,14 @@ mod tests {
 
         {
             let store = ChainStore::open(&path).unwrap();
+            store.set_coinbase_bond_required(false).unwrap();
             store.commit_block(&genesis).unwrap();
             assert_eq!(store.tip().unwrap().unwrap().0, 0);
         }
 
         // Reopen from disk and verify persistence
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         let loaded = store.get_block(0).unwrap().unwrap();
         assert_eq!(loaded, genesis);
         assert_eq!(
@@ -1412,6 +1480,7 @@ mod tests {
             std::env::temp_dir().join(format!("pearlite_target_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         let mut genesis_target = [0xffu8; 32];
@@ -1439,6 +1508,7 @@ mod tests {
             std::env::temp_dir().join(format!("pearlite_reorg_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         let mut easy = [0xffu8; 32];
@@ -1488,11 +1558,55 @@ mod tests {
     }
 
     #[test]
+    fn test_coinbase_subsidy_must_be_bonded() {
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_coinbase_bond_test_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+        assert!(store.coinbase_bond_required().unwrap());
+
+        let mut target = [0xffu8; 32];
+        target[0] = 0x1f;
+        let genesis = build_block(0, [0u8; 32], target, 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+        let expected = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+
+        // A spendable PqcHash coinbase bypasses the block-challenge bond.
+        let bad = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            expected,
+            1_700_000_001,
+            [9u8; 32],
+        );
+        let err = store.commit_block(&bad).unwrap_err().to_string();
+        assert!(err.contains("must bond"), "unexpected error: {err}");
+
+        // An exact-window BlockReward coinbase is accepted.
+        let good = build_bonded_block(
+            1,
+            genesis.header.block_hash(),
+            expected,
+            1_700_000_001,
+            [9u8; 32],
+            false,
+        );
+        store.commit_block(&good).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().0, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_paid_job_relabel_is_rejected_at_commit() {
         let path =
             std::env::temp_dir().join(format!("pearlite_relabel_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         let mut target = [0xffu8; 32];
@@ -1629,6 +1743,7 @@ mod tests {
             std::env::temp_dir().join(format!("pearlite_bond_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         let miner_addr = [9u8; 32];
@@ -1813,6 +1928,7 @@ mod tests {
             std::env::temp_dir().join(format!("pearlite_forge_test_{}.redb", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
         store.set_target_block_time(60).unwrap();
 
         // All-ones target so the forged work_hash always clears the difficulty check.

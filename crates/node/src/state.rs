@@ -365,6 +365,7 @@ mod tests {
         let other = SigningKey::generate().address();
 
         let state = NodeState::new(store, blobs, 60);
+        state.store.set_coinbase_bond_required(false).unwrap();
         state.ensure_genesis(addr).unwrap();
 
         // Genesis carries no subsidy (launch ramp starts at zero), so mine block 1
