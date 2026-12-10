@@ -7,8 +7,8 @@ mod watcher;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use consensus::{
-    block_reward, compute_merkle_root, verify_pouw_certificate, Block, PouwMode,
-    TARGET_BLOCK_TIME_SECS,
+    block_reward, compute_merkle_root, retarget_difficulty_target, verify_pouw_certificate, Block,
+    PouwMode, TARGET_BLOCK_TIME_SECS,
 };
 use ed25519_dalek::SigningKey;
 use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
@@ -145,9 +145,8 @@ fn main() -> Result<()> {
             let miner_addr = pubkey_hash(&miner_key.verifying_key().to_bytes());
             let buyer_addr = pubkey_hash(&buyer_key.verifying_key().to_bytes());
 
-            // Easy devnet target (~1/16 hash difficulty for fast local demo)
-            let mut target = [0xffu8; 32];
-            target[0] = 0x1f;
+            // Devnet follows the same LWMA retarget rule as a real node.
+            let mut headers: Vec<consensus::BlockHeader> = Vec::new();
 
             let mut utxos = UtxoSet::new();
             let mut prev_hash = [0u8; 32];
@@ -271,6 +270,7 @@ fn main() -> Result<()> {
                 }
 
                 let merkle_root = compute_merkle_root(&txs);
+                let target = retarget_difficulty_target(&headers, TARGET_BLOCK_TIME_SECS);
                 let header = mine_header(
                     &backend,
                     MineParams {
@@ -294,6 +294,7 @@ fn main() -> Result<()> {
                 }
 
                 prev_hash = block.header.block_hash();
+                headers.push(block.header.clone());
                 println!(
                     "Block #{height} | hash={}.. | nonce={} | txs={} | mode={:?}",
                     hex::encode(&prev_hash[..6]),

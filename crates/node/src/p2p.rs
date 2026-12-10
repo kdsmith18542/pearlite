@@ -2,6 +2,7 @@ use crate::state::{NodeState, P2pMessage};
 use anyhow::Result;
 use consensus::Block;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -43,6 +44,7 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     let mut rx = state.gossip_tx.subscribe();
+    let mut last_sync_request = Instant::now() - Duration::from_secs(60);
 
     if let Ok(Some((height, tip_hash, _))) = state.store.tip() {
         let hello = P2pMessage::Hello { height, tip_hash };
@@ -86,6 +88,15 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                     if state.store.commit_block(&blk).is_ok() {
                                         state.on_block_committed(&blk);
                                         let _ = state.gossip_tx.send(P2pMessage::NewBlock(blk));
+                                    } else if last_sync_request.elapsed() >= Duration::from_secs(5) {
+                                        // Competing fork at the same height: pull the peer's
+                                        // full chain so the heaviest-work reorg can decide.
+                                        last_sync_request = Instant::now();
+                                        let req = P2pMessage::GetBlocks { from_height: 0 };
+                                        if let Ok(s) = serde_json::to_string(&req) {
+                                            let _ =
+                                                writer.write_all(format!("{s}\n").as_bytes()).await;
+                                        }
                                     }
                                 }
                                 P2pMessage::NewTx(tx) => {

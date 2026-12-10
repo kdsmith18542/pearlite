@@ -47,6 +47,8 @@ impl NodeState {
         if self.store.tip()?.is_some() {
             return Ok(());
         }
+        self.store
+            .set_target_block_time(self.target_block_time_secs)?;
         let mut easy = [0xffu8; 32];
         easy[0] = 0x1f;
         let cb = Transaction {

@@ -2,7 +2,8 @@ pub mod blobs;
 
 use anyhow::{ensure, Result};
 use consensus::{
-    block_reward, block_work, compute_merkle_root, verify_pouw_certificate, Block, BlockHeader,
+    block_reward, block_work, compute_merkle_root, retarget_difficulty_target,
+    verify_pouw_certificate, Block, BlockHeader, TARGET_BLOCK_TIME_SECS,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::path::Path;
@@ -20,6 +21,7 @@ const JOB_INDEX_TABLE: TableDefinition<&[u8], &[u8; 32]> =
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
 const META_TOTAL_WORK: &str = "total_work";
+const META_TARGET_BLOCK_TIME: &str = "target_block_time";
 
 pub struct ChainStore {
     db: Database,
@@ -43,6 +45,27 @@ impl ChainStore {
         }
         write_txn.commit()?;
         Ok(Self { db })
+    }
+
+    /// Persist the consensus target block time (written once at genesis).
+    pub fn set_target_block_time(&self, secs: u64) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut meta = w.open_table(META_TABLE)?;
+            meta.insert(META_TARGET_BLOCK_TIME, secs.to_le_bytes().as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Target block time used for difficulty validation (defaults to 60s).
+    pub fn target_block_time(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let meta = r.open_table(META_TABLE)?;
+        Ok(meta
+            .get(META_TARGET_BLOCK_TIME)?
+            .and_then(|v| v.value().try_into().ok().map(u64::from_le_bytes))
+            .unwrap_or(TARGET_BLOCK_TIME_SECS))
     }
 
     pub fn tip(&self) -> Result<Option<(u64, Hash, u128)>> {
@@ -189,6 +212,13 @@ impl ChainStore {
         );
         if expected_height > 0 {
             verify_pouw_certificate(&block.header)?;
+            // The claimed target must equal the LWMA-retargeted value for this height.
+            let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
+            let expected = retarget_difficulty_target(&recent, self.target_block_time()?);
+            ensure!(
+                block.header.difficulty_target == expected,
+                "difficulty target mismatch at height {expected_height}"
+            );
         }
 
         let mut utxos = self.load_utxo_set()?;
@@ -242,6 +272,8 @@ impl ChainStore {
 
         let mut utxos = UtxoSet::new();
         let mut prev = [0u8; 32];
+        let mut headers: Vec<BlockHeader> = Vec::new();
+        let target_time = self.target_block_time()?;
         for (i, blk) in blocks.iter().enumerate() {
             ensure!(blk.header.height == i as u64, "non-contiguous reorg height");
             ensure!(blk.header.prev_hash == prev, "broken prev_hash in reorg");
@@ -251,7 +283,13 @@ impl ChainStore {
             );
             if i > 0 {
                 verify_pouw_certificate(&blk.header)?;
+                let expected = retarget_difficulty_target(&headers, target_time);
+                ensure!(
+                    blk.header.difficulty_target == expected,
+                    "difficulty target mismatch in reorg at height {i}"
+                );
             }
+            headers.push(blk.header.clone());
             apply_block_txs(&mut utxos, blk, block_reward(blk.header.height))?;
             prev = blk.header.block_hash();
         }
@@ -339,7 +377,10 @@ fn clear_hash_table(tbl: &mut redb::Table<&[u8; 32], u64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use consensus::{BlockHeader, PouwCertificate, PouwMode};
+    use consensus::{
+        compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
+        BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
+    };
     use utxo::{OutputLock, Transaction, TxKind, TxOutput};
 
     #[test]
@@ -385,6 +426,101 @@ mod tests {
         let loaded = store.get_block(0).unwrap().unwrap();
         assert_eq!(loaded, genesis);
         assert_eq!(store.load_utxo_set().unwrap().balance_of(&[1u8; 32]), 1000);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn build_block(height: u64, prev_hash: Hash, difficulty_target: Hash, timestamp: u64) -> Block {
+        let coinbase = Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: block_reward(height),
+                lock: OutputLock::PubKeyHash([1u8; 32]),
+            }],
+        };
+        let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));
+        let dim = 8u32;
+
+        let mut nonce = 0u64;
+        loop {
+            let mut header = BlockHeader {
+                height,
+                prev_hash,
+                merkle_root,
+                timestamp,
+                difficulty_target,
+                nonce,
+                pouw_cert: PouwCertificate {
+                    mode: PouwMode::FallbackGemm,
+                    matrix_dim: dim,
+                    output_commitment: [0u8; 32],
+                    spot_checks: vec![],
+                    work_hash: [0u8; 32],
+                },
+            };
+            if height > 0 {
+                let seed = header.work_seed();
+                let (a, b) = generate_matrices(&seed, dim);
+                let n = dim as usize;
+                let mut c = vec![0i32; n * n];
+                for r in 0..n {
+                    for col in 0..n {
+                        c[r * n + col] = compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
+                    }
+                }
+                let mut h = blake3::Hasher::new();
+                for v in &c {
+                    h.update(&v.to_le_bytes());
+                }
+                let commitment = *h.finalize().as_bytes();
+                let work_hash = compute_work_hash(&seed, &commitment);
+                if work_hash > difficulty_target {
+                    nonce += 1;
+                    continue;
+                }
+                header.pouw_cert.output_commitment = commitment;
+                header.pouw_cert.spot_checks =
+                    derive_spot_check_indices(&seed, &commitment, dim, SPOT_CHECK_COUNT)
+                        .into_iter()
+                        .map(|(row, col)| SpotCheck {
+                            row,
+                            col,
+                            value: c[row as usize * n + col as usize],
+                        })
+                        .collect();
+                header.pouw_cert.work_hash = work_hash;
+            }
+            return Block {
+                header,
+                txs: vec![coinbase],
+            };
+        }
+    }
+
+    #[test]
+    fn test_difficulty_target_is_enforced() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_target_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let mut genesis_target = [0xffu8; 32];
+        genesis_target[0] = 0x1f;
+        let genesis = build_block(0, [0u8; 32], genesis_target, 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+
+        let expected = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        // An easier-than-required target is rejected even with a valid PoUW certificate.
+        let bad = build_block(1, genesis.header.block_hash(), [0xffu8; 32], 1_700_000_001);
+        let err = store.commit_block(&bad).unwrap_err().to_string();
+        assert!(err.contains("difficulty target"), "unexpected error: {err}");
+
+        // The LWMA-retargeted target is accepted.
+        let good = build_block(1, genesis.header.block_hash(), expected, 1_700_000_001);
+        store.commit_block(&good).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().0, 1);
 
         let _ = std::fs::remove_file(&path);
     }
