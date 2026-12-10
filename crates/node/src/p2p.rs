@@ -3,8 +3,35 @@ use anyhow::Result;
 use consensus::Block;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Maximum concurrent peers (devnet-scale DoS guard).
+pub const MAX_PEERS: usize = 64;
+/// Maximum accepted P2P line length; longer lines terminate the connection.
+pub const MAX_P2P_LINE: usize = 16 * 1024 * 1024;
+
+/// Read one newline-delimited message, refusing to buffer more than `max` bytes.
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut limited = reader.take(MAX_P2P_LINE as u64 + 1);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_P2P_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "p2p message too large",
+        ));
+    }
+    while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
 
 pub async fn start_p2p(
     listen_addr: String,
@@ -38,11 +65,14 @@ pub async fn start_p2p(
 async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
     {
         let mut cnt = state.peer_count.lock().unwrap();
+        if *cnt >= MAX_PEERS {
+            return;
+        }
         *cnt += 1;
     }
 
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
     let mut rx = state.gossip_tx.subscribe();
     let mut last_sync_request = Instant::now() - Duration::from_secs(60);
 
@@ -55,7 +85,7 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
 
     loop {
         tokio::select! {
-            line_res = lines.next_line() => {
+            line_res = read_bounded_line(&mut reader) => {
                 match line_res {
                     Ok(Some(line)) => {
                         if let Ok(msg) = serde_json::from_str::<P2pMessage>(&line) {

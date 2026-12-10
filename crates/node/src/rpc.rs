@@ -42,16 +42,76 @@ pub async fn start_rpc(listen_addr: String, state: Arc<NodeState>) -> Result<()>
     Ok(())
 }
 
-async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()> {
-    let mut buf = vec![0u8; 65536];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let raw = String::from_utf8_lossy(&buf[..n]);
-    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+/// Largest accepted HTTP body (model payloads / blobs travel inline over devnet RPC).
+const MAX_RPC_BODY: usize = 32 * 1024 * 1024;
 
-    let resp = match serde_json::from_str::<RpcRequest>(body) {
+/// Read a complete HTTP request body, honouring `Content-Length` and rejecting oversize bodies.
+async fn read_http_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            anyhow::bail!("request headers too large");
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            anyhow::bail!("connection closed before headers completed");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let content_length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_RPC_BODY {
+        anyhow::bail!("request body too large ({content_length} bytes)");
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let end = (header_end + content_length).min(buf.len());
+    Ok(buf[header_end..end].to_vec())
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()> {
+    let body = match read_http_body(&mut stream).await {
+        Ok(body) => body,
+        Err(e) => {
+            let json_body = serde_json::to_string(&RpcResponse {
+                jsonrpc: "2.0",
+                id: Value::Null,
+                result: None,
+                error: Some(json!({ "code": -32600, "message": e.to_string() })),
+            })?;
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json_body.len(),
+                json_body
+            );
+            stream.write_all(http_resp.as_bytes()).await?;
+            return Ok(());
+        }
+    };
+
+    let resp = match serde_json::from_slice::<RpcRequest>(&body) {
         Ok(req) => {
             let id = req.id.clone().unwrap_or(Value::Null);
             match dispatch(&state, &req.method, req.params) {

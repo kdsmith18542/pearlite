@@ -12,63 +12,80 @@ pub fn start_challenge_watcher(
     backend: Arc<ComputeBackend>,
     verifier_key: SigningKey,
 ) {
-    let verifier_addr = pubkey_hash(&verifier_key.verifying_key().to_bytes());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
-            let Ok(Some((tip_h, _, _))) = state.store.tip() else {
-                continue;
-            };
-            let Ok(utxos) = state.store.load_utxo_set() else {
-                continue;
-            };
-
-            for (op, out) in utxos.entries {
-                let OutputLock::ChallengeLocked {
-                    unlock_height,
-                    job_txid,
-                    claimed_output_hash,
-                    ..
-                } = out.lock
-                else {
-                    continue;
-                };
-                if tip_h >= unlock_height {
-                    continue;
-                }
-
-                // Match the job's escrow parameters against registered payloads.
-                let Some(payload) = find_payload_for_job(&state, job_txid) else {
-                    continue;
-                };
-
-                let (actual_output_hash, _) = execute_compute_job(&backend, &payload);
-                if actual_output_hash != claimed_output_hash {
-                    let mut challenge = Transaction {
-                        kind: TxKind::Challenge { actual_output_hash },
-                        inputs: vec![TxInput {
-                            prev_out: op,
-                            pubkey: [0; 32],
-                            signature: vec![],
-                        }],
-                        outputs: vec![TxOutput {
-                            amount: out.amount,
-                            lock: OutputLock::PubKeyHash(verifier_addr),
-                        }],
-                    };
-                    challenge.sign_all(&verifier_key);
-                    if let Ok(txid) = state.add_to_mempool(challenge) {
-                        println!(
-                            "ChallengeWatcher: slashed invalid JobClaim {} with Challenge tx {}",
-                            hex::encode(op.txid),
-                            hex::encode(txid)
-                        );
-                    }
+            for challenge in detect_fraudulent_claims(&state, &backend, &verifier_key) {
+                let txid = challenge.txid();
+                match state.add_to_mempool(challenge) {
+                    Ok(_) => println!(
+                        "ChallengeWatcher: broadcast Challenge tx {}",
+                        hex::encode(txid)
+                    ),
+                    Err(e) => eprintln!("ChallengeWatcher: rejected challenge: {e}"),
                 }
             }
         }
     });
+}
+
+/// Scan the UTXO set for unexpired `ChallengeLocked` claims whose output hash does not
+/// match a locally re-executed job. Returns signed `Challenge` txs ready for the mempool.
+pub fn detect_fraudulent_claims(
+    state: &NodeState,
+    backend: &ComputeBackend,
+    verifier_key: &SigningKey,
+) -> Vec<Transaction> {
+    let verifier_addr = pubkey_hash(&verifier_key.verifying_key().to_bytes());
+    let Ok(Some((tip_h, _, _))) = state.store.tip() else {
+        return vec![];
+    };
+    let Ok(utxos) = state.store.load_utxo_set() else {
+        return vec![];
+    };
+
+    let mut challenges = Vec::new();
+    for (op, out) in utxos.entries {
+        let OutputLock::ChallengeLocked {
+            unlock_height,
+            job_txid,
+            claimed_output_hash,
+            ..
+        } = out.lock
+        else {
+            continue;
+        };
+        if tip_h >= unlock_height {
+            continue;
+        }
+
+        // Match the job's escrow parameters against registered payloads.
+        let Some(payload) = find_payload_for_job(state, job_txid) else {
+            continue;
+        };
+
+        let (actual_output_hash, _) = execute_compute_job(backend, &payload);
+        if actual_output_hash == claimed_output_hash {
+            continue;
+        }
+
+        let mut challenge = Transaction {
+            kind: TxKind::Challenge { actual_output_hash },
+            inputs: vec![TxInput {
+                prev_out: op,
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: out.amount,
+                lock: OutputLock::PubKeyHash(verifier_addr),
+            }],
+        };
+        challenge.sign_all(verifier_key);
+        challenges.push(challenge);
+    }
+    challenges
 }
 
 fn find_payload_for_job(
@@ -98,4 +115,226 @@ fn find_payload_for_job(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use consensus::{block_reward, compute_merkle_root, Block};
+    use pouw_miner::{mine_header, ComputeJobPayload, MineParams};
+    use storage::{blobs::BlobStore, ChainStore};
+    use utxo::{
+        pubkey_hash, OutPoint, OutputLock, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW,
+    };
+
+    /// Helper: mine and commit a block at `height` on top of the current tip.
+    fn mine_block(
+        state: &NodeState,
+        backend: &ComputeBackend,
+        txs: Vec<Transaction>,
+        miner_addr: utxo::Hash,
+    ) {
+        let (tip_h, tip_hash, _) = state.store.tip().unwrap().unwrap();
+        let height = tip_h + 1;
+        let target = state.next_difficulty_target().unwrap();
+        let mut all = vec![Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: block_reward(height),
+                lock: OutputLock::PubKeyHash(miner_addr),
+            }],
+        }];
+        all.extend(txs);
+        let merkle_root = compute_merkle_root(&all);
+        let header = mine_header(
+            backend,
+            MineParams {
+                height,
+                prev_hash: tip_hash,
+                merkle_root,
+                timestamp: 1_700_000_000 + height,
+                difficulty_target: target,
+                mode: consensus::PouwMode::FallbackGemm,
+                matrix_dim: 8,
+                accept_target: None,
+            },
+        );
+        state
+            .store
+            .commit_block(&Block { header, txs: all })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_watcher_detects_and_slashes_fraudulent_claim() {
+        let dir = std::env::temp_dir().join(format!("pearlite_watcher_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+        let backend = ComputeBackend::new_auto();
+
+        let buyer = SigningKey::generate(&mut rand::rngs::OsRng);
+        let miner = SigningKey::generate(&mut rand::rngs::OsRng);
+        let verifier = SigningKey::generate(&mut rand::rngs::OsRng);
+        let buyer_addr = pubkey_hash(&buyer.verifying_key().to_bytes());
+        let miner_addr = pubkey_hash(&miner.verifying_key().to_bytes());
+
+        let state = NodeState::new(store, blobs, 60);
+        state.ensure_genesis(buyer_addr).unwrap();
+
+        // A real job payload, registered so the watcher can re-execute it.
+        let payload = ComputeJobPayload {
+            dim: 4,
+            layers: 1,
+            weights_a: (0..16).map(|v| v as i8 - 8).collect(),
+            input_b: (0..16).map(|v| 8 - v as i8).collect(),
+        };
+        let (model_hash, input_hash) = state.register_job_payload(payload.clone(), false).unwrap();
+        let (real_hash, _) = execute_compute_job(&backend, &payload);
+
+        // Buyer escrows funds for two jobs: one will be claimed honestly, one fraudulently.
+        let genesis_cb = state.store.get_block(0).unwrap().unwrap().txs[0].clone();
+        let start_balance = genesis_cb.outputs[0].amount;
+        let job_amount = 1_000_000;
+
+        // Split into two sequential blocks so each escrow has a distinct funding output.
+        let mut escrow_a = Transaction {
+            kind: TxKind::JobEscrow,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: genesis_cb.txid(),
+                    vout: 0,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![
+                TxOutput {
+                    amount: job_amount,
+                    lock: OutputLock::JobEscrow {
+                        model_hash,
+                        input_hash,
+                        work_units: 32,
+                        expiry_height: 100,
+                        buyer_pubkey_hash: buyer_addr,
+                    },
+                },
+                TxOutput {
+                    amount: start_balance - job_amount - 2,
+                    lock: OutputLock::PubKeyHash(buyer_addr),
+                },
+            ],
+        };
+        escrow_a.sign_all(&buyer);
+        mine_block(&state, &backend, vec![escrow_a.clone()], miner_addr);
+
+        let change_a = start_balance - job_amount - 2;
+        let mut escrow_b = Transaction {
+            kind: TxKind::JobEscrow,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: escrow_a.txid(),
+                    vout: 1,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![
+                TxOutput {
+                    amount: job_amount,
+                    lock: OutputLock::JobEscrow {
+                        model_hash,
+                        input_hash,
+                        work_units: 32,
+                        expiry_height: 100,
+                        buyer_pubkey_hash: buyer_addr,
+                    },
+                },
+                TxOutput {
+                    amount: change_a - job_amount - 2,
+                    lock: OutputLock::PubKeyHash(buyer_addr),
+                },
+            ],
+        };
+        escrow_b.sign_all(&buyer);
+        mine_block(&state, &backend, vec![escrow_b.clone()], miner_addr);
+
+        // Job A: honest claim. Job B: miner lies about the output hash.
+        let mut lie = real_hash;
+        lie[0] ^= 0xff;
+        let claim_height = state.store.tip().unwrap().unwrap().0 + 1;
+
+        let make_claim = |escrow: &Transaction,
+                          output_hash: utxo::Hash,
+                          miner: &SigningKey,
+                          height: u64|
+         -> Transaction {
+            let mut claim = Transaction {
+                kind: TxKind::JobClaim { output_hash },
+                inputs: vec![TxInput {
+                    prev_out: OutPoint {
+                        txid: escrow.txid(),
+                        vout: 0,
+                    },
+                    pubkey: [0; 32],
+                    signature: vec![],
+                }],
+                outputs: vec![TxOutput {
+                    amount: job_amount,
+                    lock: OutputLock::ChallengeLocked {
+                        miner_pubkey_hash: miner_addr,
+                        unlock_height: height + CHALLENGE_WINDOW,
+                        job_txid: escrow.txid(),
+                        claimed_output_hash: output_hash,
+                    },
+                }],
+            };
+            claim.sign_all(miner);
+            claim
+        };
+
+        let honest_claim = make_claim(&escrow_a, real_hash, &miner, claim_height);
+        mine_block(&state, &backend, vec![honest_claim.clone()], miner_addr);
+        let fraudulent_claim = make_claim(&escrow_b, lie, &miner, claim_height + 1);
+        mine_block(&state, &backend, vec![fraudulent_claim.clone()], miner_addr);
+
+        // Only the dishonest claim is challenged.
+        let challenges = detect_fraudulent_claims(&state, &backend, &verifier);
+        assert_eq!(challenges.len(), 1, "expected exactly one fraud proof");
+        let challenge = &challenges[0];
+        assert!(matches!(challenge.kind, TxKind::Challenge { .. }));
+        assert_eq!(
+            challenge.inputs[0].prev_out,
+            OutPoint {
+                txid: fraudulent_claim.txid(),
+                vout: 0,
+            },
+            "challenge must target the fraudulent claim, not the honest one"
+        );
+        assert_eq!(challenge.outputs[0].amount, job_amount);
+        assert_eq!(
+            challenge.outputs[0].lock,
+            OutputLock::PubKeyHash(pubkey_hash(&verifier.verifying_key().to_bytes()))
+        );
+
+        // Executing the challenge removes the liar's claim and pays the verifier.
+        let mut utxos = state.store.load_utxo_set().unwrap();
+        let height = state.store.tip().unwrap().unwrap().0 + 1;
+        utxos.apply_tx(challenge, height, 0).unwrap();
+        assert_eq!(
+            utxos.balance_of(&pubkey_hash(&verifier.verifying_key().to_bytes())),
+            job_amount
+        );
+        assert!(
+            !utxos.entries.contains_key(&OutPoint {
+                txid: fraudulent_claim.txid(),
+                vout: 0,
+            }),
+            "slashed claim must be removed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
