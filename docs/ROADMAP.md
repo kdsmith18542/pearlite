@@ -62,7 +62,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] **Pool share replay:** reject duplicate submitted headers and randomise the worker nonce start (`crates/node/src/pool.rs`).
 - [x] **Pool share forgery:** every share is fully re-executed (`verify_share` → `verify_pouw_full_work`). Regression: `test_forged_share_is_rejected_by_full_verification`.
 - [x] **T1–T8 tokenomics DONE:** 1B cap / ~347 PRLT start; 10 PRLT tail; 30k-block ramp; LWMA 60 + timestamp rules; 2 MB / 100 jobs / 1 unit-per-byte fees, fee-rate ordering; 5% job burn after P0.1; `CHALLENGE_WINDOW` 720; 6 decimals; no treasury, opt-in 1% pool fee. Details in IMPROVEMENT_PLAN §P1-Tokenomics.
-- [x] **T1–T8 implement:** 347 PRLT start, 10 PRLT tail, 30k ramp, 5% job burn, LWMA 60, timestamp rules, 2 MB/100-job caps, 1 nacre/byte relay floor + fee-rate ordering, 720-block lock, integer emission test to the 1B band. Pool fee defaults to 1% (`--pool-fee-bps`).
+- [x] **T1–T8 implement:** 347 PRLT start, 10 PRLT tail, 30k ramp, 5% job burn, LWMA 60, timestamp rules, 2 MB/10k-tx/100-job caps, 1 nacre/byte relay floor + fee-rate ordering, 720-block lock, integer emission test to the 1B band. Pool fee defaults to 1% (`--pool-fee-bps`).
 
 **P2 — useful, GPU-bound work**
 - [ ] **INT8 Komargodski–Weinstein PoUW (research vision only — never "cuPOW")** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from our **forge transcript ticket** (Pearlite-native name for the transcript lottery), consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.

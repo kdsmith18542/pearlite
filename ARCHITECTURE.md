@@ -109,7 +109,7 @@ Each block header commits to:
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
 * **Max Supply:** `1,000,000,000` target for the decaying curve. Start at **347 PRLT/block**, halve smoothly every 2,000,000 blocks (integer fixed-point), plus a **10 PRLT/block permanent tail** (~0.5%/yr, intentionally uncapped). The decay-curve sum is pinned by `test_emission_schedule_is_integer_and_hits_1b`.
 * **Job Fees:** 95% to miner, **5% burned** in `JobClaim` (enforced in the UTXO layer).
-* **Fee Market:** 2 MB max canonical block, 100 job txs/block, 1 nacre/byte minimum relay, fee-rate ordering, mempool count/byte caps with eviction.
+* **Fee Market:** 2 MB max canonical block, 10,000 txs/block, 100 job txs/block, 1 nacre/byte minimum relay, fee-rate ordering, mempool count/byte caps with eviction.
 * **Challenge Window:** `720` blocks / 12 h for block rewards and job claims; pools pay only matured outputs.
 * **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 **nacre** (the minor unit; never "grain", "satoshi", or any Pearl name).
 * **Funding:** no treasury, no premine; opt-in **1% pool fee** (`--pool-fee-bps`, default 100, operator-overridable).

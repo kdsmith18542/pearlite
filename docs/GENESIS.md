@@ -18,6 +18,7 @@ chain reset.
 | Challenge window | 720 blocks (12 h) | `utxo::CHALLENGE_WINDOW` |
 | Max block size | 2,000,000 canonical bytes | `MAX_BLOCK_BYTES` |
 | Max job txs/block | 100 | `MAX_JOB_TXS_PER_BLOCK` |
+| Max txs/block | 10,000 | `MAX_TXS_PER_BLOCK` |
 | Min relay fee | 1 nacre/byte (node policy) | `MIN_RELAY_FEE_PER_BYTE` |
 | Job fee burn | 5% | `utxo::JOB_FEE_BURN_BPS = 500` |
 | Signatures | ML-DSA-44; Ed25519 sunset at height 1 | `ED25519_SUNSET_HEIGHT` |
