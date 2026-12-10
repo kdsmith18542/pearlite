@@ -28,9 +28,10 @@ Existing PoUW networks like Pearl (PRL / PearlHash) demonstrated that GPU matrix
 | :--- | :--- |
 | `crates/utxo` | UTXO ledger, `Ed25519` signatures, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants |
 | `crates/consensus` | Block headers, deterministic `INT8` matrix generation, $O(N)$ spot-check verification, emission schedule |
-| `crates/pouw-miner` | Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel, CPU fallback, and benchmark runner |
-| `crates/node` | Full node prototype, local devnet runner (`devnet`), and GPU benchmark (`bench`) |
-| `crates/wallet` | CLI wallet (`keygen`, address derivation) |
+| `crates/pouw-miner` | Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel, optional CUDA `dp4a` backend, CPU fallback, and benchmark runner |
+| `crates/storage` | Persistent `redb` chain & UTXO store plus a content-addressed BLAKE3 blob store |
+| `crates/node` | Full node (`run`), P2P gossip, JSON-RPC, Stratum-PoUW pool (`pool` / `pool-mine`), challenge watcher, devnet runner, and GPU benchmark |
+| `crates/wallet` | CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`) over node JSON-RPC |
 
 ---
 

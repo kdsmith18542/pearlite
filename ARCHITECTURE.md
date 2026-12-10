@@ -25,9 +25,10 @@ pearltypeproj/
 ├── crates/
 │   ├── utxo/               # UTXO types, transactions, native JobEscrow covenants, Ed25519 signatures
 │   ├── consensus/          # Block headers, PoUW certificate validation, difficulty retargeting, emission
-│   ├── pouw-miner/         # Cross-vendor wgpu (Vulkan) INT8 GEMM engine + job runner + benchmark
-│   ├── node/               # Full node, in-memory/sled UTXO store, devnet block producer, RPC
-│   └── wallet/             # CLI wallet for keygen, transfers, and submitting JobEscrow orders
+│   ├── pouw-miner/         # Cross-vendor wgpu (Vulkan/Metal/DX12) INT8 GEMM engine, optional CUDA dp4a backend, job runner, benchmark
+│   ├── storage/            # Persistent redb chain/UTXO store + content-addressed BLAKE3 blob store
+│   ├── node/               # Full node, P2P gossip, JSON-RPC, Stratum-PoUW pool, challenge watcher, devnet/benchmark CLI
+│   └── wallet/             # CLI wallet: keygen, balance, send, submit-job, jobs, refund-job
 ```
 
 ---
