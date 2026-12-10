@@ -195,10 +195,24 @@ pub fn verify_share(header: &BlockHeader, share_target: &Hash) -> Result<Hash> {
 type TemplateReply = (String, Vec<Transaction>, Hash, u64, Hash, Hash, u64);
 
 pub fn make_share_target(network_target: &Hash) -> Hash {
-    let prefix = u64::from_be_bytes(network_target[..8].try_into().unwrap()).max(1);
-    let easier = prefix.saturating_mul(4);
-    let mut out = [0xffu8; 32];
-    out[..8].copy_from_slice(&easier.to_be_bytes());
+    // Full 256-bit `network_target * 4`, saturated. The share target stays
+    // ~4x easier than the network target at every difficulty, preserving full
+    // precision (the old prefix-only version ignored the low 24 bytes).
+    let mut out = [0u8; 32];
+    let mut carry: u16 = 0;
+    for i in (0..32).rev() {
+        let v = (network_target[i] as u16) * 4 + carry;
+        out[i] = (v & 0xff) as u8;
+        carry = v >> 8;
+    }
+    if carry != 0 {
+        return [0xffu8; 32];
+    }
+    // Ensure progress even at trivial difficulty: share target must exceed
+    // network target unless saturated.
+    if out <= *network_target && out != [0xffu8; 32] {
+        return [0xffu8; 32];
+    }
     out
 }
 
@@ -242,6 +256,15 @@ pub async fn start_pool_server(
         loaded.save(&shares_path)?;
     }
     let accounting = Arc::new(Mutex::new(loaded));
+    {
+        let acc = accounting.lock().unwrap();
+        state.set_pool_stats(crate::state::PoolStats {
+            total_shares: acc.total_shares,
+            workers: acc.shares.len(),
+            blocks_found: acc.blocks_found,
+            shares: acc.shares.clone(),
+        });
+    }
     let seen_shares: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
     let connections = Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS));
     println!(
@@ -277,7 +300,18 @@ async fn handle_worker(
     seen_shares: SeenShares,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
+    // Cancel-safe reads: dedicated task owns the BufReader and passes whole
+    // lines over a channel. A timeout on `recv` never cancels a partial read,
+    // so the Stratum stream cannot desync (same pattern as p2p::read_peer_lines).
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let reader_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(reader);
+        while let Ok(Some(line)) = read_line_max(&mut reader, MAX_POOL_LINE).await {
+            if line_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
 
     let send_template = |cached: &mut Option<(u64, Hash, u64, u64)>,
                          cached_txs: &mut Vec<Transaction>,
@@ -386,9 +420,8 @@ async fn handle_worker(
     let mut cached_txs: Vec<Transaction> = Vec::new();
     let mut cached_target = [0x1fu8; 32];
 
-    while let Ok(Ok(Some(line))) =
-        tokio::time::timeout(POOL_IDLE_TIMEOUT, read_line_max(&mut reader, MAX_POOL_LINE)).await
-    {
+    while let Ok(line_opt) = tokio::time::timeout(POOL_IDLE_TIMEOUT, line_rx.recv()).await {
+        let Some(line) = line_opt else { break };
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
             continue;
         };
@@ -466,7 +499,16 @@ async fn handle_worker(
                                     }
                                     last_flush = Instant::now();
                                 }
-                                (ws, acc.total_shares)
+                                let snapshot = crate::state::PoolStats {
+                                    total_shares: acc.total_shares,
+                                    workers: acc.shares.len(),
+                                    blocks_found: acc.blocks_found,
+                                    shares: acc.shares.clone(),
+                                };
+                                let ts = acc.total_shares;
+                                drop(acc);
+                                state.set_pool_stats(snapshot);
+                                (ws, ts)
                             };
                             if work_hash <= current_net_target {
                                 // Header already commits to the network target, so submit as-is.
@@ -495,7 +537,14 @@ async fn handle_worker(
                                         }
                                         let _ = acc.save(&shares_path);
                                         last_flush = Instant::now();
+                                        let snapshot = crate::state::PoolStats {
+                                            total_shares: acc.total_shares,
+                                            workers: acc.shares.len(),
+                                            blocks_found: acc.blocks_found,
+                                            shares: acc.shares.clone(),
+                                        };
                                         drop(acc);
+                                        state.set_pool_stats(snapshot);
                                         let _ = state
                                             .gossip_tx
                                             .send(P2pMessage::NewBlock(Box::new(block)));
@@ -537,6 +586,7 @@ async fn handle_worker(
             _ => {}
         }
     }
+    reader_task.abort();
     Ok(())
 }
 
@@ -1189,6 +1239,24 @@ mod tests {
         net[0] = 0x10;
         let share = make_share_target(&net);
         assert!(share > net);
+    }
+
+    #[test]
+    fn test_share_target_is_full_256bit_times_four() {
+        // 0x01..00 * 4 = 0x04..00 (no saturation).
+        let mut net = [0u8; 32];
+        net[0] = 0x01;
+        let mut expected = [0u8; 32];
+        expected[0] = 0x04;
+        assert_eq!(make_share_target(&net), expected);
+        // Max target saturates instead of wrapping.
+        assert_eq!(make_share_target(&[0xffu8; 32]), [0xffu8; 32]);
+        // Low bytes participate (old prefix-only version ignored them).
+        let mut low = [0u8; 32];
+        low[31] = 0x40;
+        let share_low = make_share_target(&low);
+        assert_eq!(share_low[31], 0x00);
+        assert_eq!(share_low[30], 0x01);
     }
 
     #[test]

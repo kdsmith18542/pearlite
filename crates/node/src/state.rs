@@ -90,6 +90,10 @@ pub enum P2pMessage {
     Hello {
         height: u64,
         tip_hash: Hash,
+        #[serde(default)]
+        genesis_hash: Option<Hash>,
+        #[serde(default)]
+        network: Option<String>,
     },
     GetBlocks {
         from_height: u64,
@@ -138,6 +142,14 @@ impl MempoolMeta {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PoolStats {
+    pub total_shares: u64,
+    pub workers: usize,
+    pub blocks_found: u64,
+    pub shares: HashMap<String, u64>,
+}
+
 pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
@@ -164,6 +176,9 @@ pub struct NodeState {
     pub target_block_time_secs: u64,
     /// Worker VRAM budget in MB; jobs declaring more are not claimed.
     pub miner_vram_mb: AtomicU64,
+    /// Pool accounting snapshot for `getpoolstats`/`getpoolworker` (pool mode only).
+    /// Contains share counts only, never worker connection details.
+    pub pool_stats: Mutex<Option<PoolStats>>,
 }
 
 impl NodeState {
@@ -184,7 +199,12 @@ impl NodeState {
             inbound_peers: Mutex::new(HashMap::new()),
             target_block_time_secs,
             miner_vram_mb: AtomicU64::new(utxo::DEFAULT_MIN_VRAM_MB),
+            pool_stats: Mutex::new(None),
         })
+    }
+
+    pub fn set_pool_stats(&self, stats: PoolStats) {
+        *self.pool_stats.lock().unwrap() = Some(stats);
     }
 
     #[cfg(test)]
@@ -213,6 +233,22 @@ impl NodeState {
             self.store.commit_block(&genesis)?;
         }
         let _ = self.network.set(network);
+        Ok(())
+    }
+
+    /// Fail closed for live nodes: refuse a DB with test-only flags disabled.
+    /// Tests call `ensure_genesis` directly and may disable these; `node run`
+    /// and `node pool` call this after genesis to guarantee full verification
+    /// and the coinbase bond.
+    pub fn ensure_production_flags(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.store.full_verification_enabled()?,
+            "refusing to run with full verification disabled (test-only light mode)"
+        );
+        anyhow::ensure!(
+            self.store.coinbase_bond_required()?,
+            "refusing to run with coinbase bond disabled (test-only)"
+        );
         Ok(())
     }
 
@@ -485,6 +521,7 @@ impl NodeState {
 
         let mut bytes = 0usize;
         let mut job_txs = 0usize;
+        let mut job_macs_total = 0u64;
         let mut fees = 0u64;
         let mut included = Vec::new();
         for tx in self.mempool_snapshot_by_fee_rate() {
@@ -498,6 +535,13 @@ impl NodeState {
             let is_job = is_job_tx(&tx);
             if is_job && job_txs >= job_budget {
                 continue;
+            }
+            // Consensus DoS ceiling: skip claims that would exceed per-block MACs.
+            if let TxKind::JobClaim { payload, .. } = &tx.kind {
+                let m = consensus::job_macs(payload);
+                if job_macs_total.saturating_add(m) > consensus::MAX_JOB_MACS_PER_BLOCK {
+                    continue;
+                }
             }
             // Consensus proves claims against escrows confirmed before the block.
             if matches!(tx.kind, TxKind::JobClaim { .. })
@@ -517,6 +561,9 @@ impl NodeState {
                 bytes += size;
                 if is_job {
                     job_txs += 1;
+                }
+                if let TxKind::JobClaim { payload, .. } = &tx.kind {
+                    job_macs_total = job_macs_total.saturating_add(consensus::job_macs(payload));
                 }
                 included.push(tx);
             }

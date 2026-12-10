@@ -259,6 +259,7 @@ fn main() -> Result<()> {
                 write_secret_file(&path, &sk_hex)?;
                 println!("Saved secret key to {}", path.display());
             } else {
+                eprintln!("WARNING: printing secret key to stdout; prefer `--out <file>` (0600) to avoid shell history exposure");
                 println!("Secret Key: {sk_hex}");
             }
             println!("Public Key: {}", hex::encode(pk));

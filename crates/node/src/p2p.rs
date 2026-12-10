@@ -373,7 +373,20 @@ async fn read_peer_lines(
 
 fn hello_line(state: &NodeState) -> Option<String> {
     let (height, tip_hash, _) = state.store.tip().ok().flatten()?;
-    serde_json::to_string(&P2pMessage::Hello { height, tip_hash }).ok()
+    let genesis_hash = state
+        .store
+        .get_block(0)
+        .ok()
+        .flatten()
+        .map(|b| b.header.block_hash());
+    let network = state.network.get().map(|n| n.name().to_string());
+    serde_json::to_string(&P2pMessage::Hello {
+        height,
+        tip_hash,
+        genesis_hash,
+        network,
+    })
+    .ok()
 }
 
 async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
@@ -434,7 +447,30 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                         }
                         if let Ok(msg) = serde_json::from_str::<P2pMessage>(&line) {
                             match msg {
-                                P2pMessage::Hello { height, .. } => {
+                                P2pMessage::Hello {
+                                    height,
+                                    genesis_hash,
+                                    network,
+                                    ..
+                                } => {
+                                    // Drop peers on another network at handshake, not at first block.
+                                    if let Some(remote_genesis) = genesis_hash {
+                                        if let Ok(Some(local_genesis)) = state.store.get_block(0) {
+                                            if remote_genesis != local_genesis.header.block_hash() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(remote_net) = network {
+                                        let local_net = state
+                                            .network
+                                            .get()
+                                            .map(|n| n.name().to_string())
+                                            .unwrap_or_default();
+                                        if !local_net.is_empty() && remote_net != local_net {
+                                            break;
+                                        }
+                                    }
                                     let local_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
                                     if height > local_h {
                                         if let Some(s) = locator_request(&state) {
@@ -754,6 +790,8 @@ mod tests {
         let hello = serde_json::to_string(&P2pMessage::Hello {
             height: 0,
             tip_hash: [0; 32],
+            genesis_hash: None,
+            network: None,
         })
         .unwrap();
         w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();

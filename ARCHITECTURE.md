@@ -46,11 +46,11 @@ staying cross-vendor `INT8` instead of Hopper/Blackwell-only FP8 (AGENTS.md #2).
 
 | Pearl's name (cite and qualify) | Pearlite's name (use in code and docs) |
 | :--- | :--- |
-| `cuPOW` / `NoisyGEMM` | `FallbackGemm` / `PaidJob` GEMM (`gemm_int8`, `verify_pouw_full`) |
-| Jackpot policy/checks | Sensitivity rule + `BlockChallenge` / `Challenge` game |
-| `grain` (1e-8 PRL) | **nacre** (1e-6 `PRLT`): 1 PRLT = 1,000,000 nacre |
-| `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address + `PqcHash` ML-DSA-44 lock (FIPS 204) |
-| `pearld`, `oyster`, cert versions | `node`, `wallet`, `PouwCertificate` + `pouw_meta`-style binding |
+| Pearl's `cuPOW` / Pearl's `NoisyGEMM` | `FallbackGemm` / `PaidJob` GEMM (`gemm_int8`, `verify_pouw_full`) |
+| Pearl's Jackpot policy/checks | Sensitivity rule + `BlockChallenge` / `Challenge` game |
+| Pearl's `grain` (1e-8 PRL) | **nacre** (1e-6 `PRLT`): 1 PRLT = 1,000,000 nacre |
+| Pearl's `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address + `PqcHash` ML-DSA-44 lock (FIPS 204) |
+| Pearl's `pearld`, Pearl's `oyster`, cert versions | `node`, `wallet`, `PouwCertificate` + `pouw_meta`-style binding |
 | FP8-only mining (PIP-3 draft) | **Not ported by design**: consensus requires only `INT8×INT8→INT32` |
 | pool protocol (generic Stratum) | **Stratum-PRLT** (`pool` / `pool-mine` / `pool-payout`; a share is a valid `PouwCertificate` under the network target) |
 | hashrate unit | **PRLT H/s**: 1 H = 1 INT8 MAC (`N³` per attempt); never quote in Pearl's H/s |

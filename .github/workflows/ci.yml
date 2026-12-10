@@ -38,10 +38,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Build with locked dependencies
-        run: cargo build --locked --workspace
+        run: cargo build -j 8 --locked --workspace
 
       - name: Run clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy -j 8 --locked --workspace --all-targets -- -D warnings
 
       - name: Run unit tests (CPU fallback)
-        run: cargo test --locked --workspace
+        run: cargo test -j 8 --locked --workspace

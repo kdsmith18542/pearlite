@@ -325,7 +325,9 @@ fn main() -> Result<()> {
                                 },
                             ],
                         };
-                        let spent = utxos.spent_outputs(&escrow_tx).unwrap_or_default();
+                        let spent = utxos
+                            .spent_outputs(&escrow_tx)
+                            .map_err(|e| anyhow::anyhow!("devnet escrow missing input: {e}"))?;
                         escrow_tx.sign_all(&buyer_key, &spent);
                         escrow_utxo = Some((
                             OutPoint {
@@ -368,7 +370,7 @@ fn main() -> Result<()> {
                                 signature: vec![],
                             }],
                             outputs: vec![TxOutput {
-                                amount: amount - amount * 500 / 10_000,
+                                amount: amount.saturating_sub(amount.saturating_mul(500) / 10_000),
                                 lock: OutputLock::ChallengeLocked {
                                     miner_pubkey_hash: miner_addr,
                                     unlock_height: height + CHALLENGE_WINDOW,
@@ -377,7 +379,9 @@ fn main() -> Result<()> {
                                 },
                             }],
                         };
-                        let spent = utxos.spent_outputs(&claim_tx).unwrap_or_default();
+                        let spent = utxos
+                            .spent_outputs(&claim_tx)
+                            .map_err(|e| anyhow::anyhow!("devnet claim missing input: {e}"))?;
                         claim_tx.sign_all(&miner_key, &spent);
                         mode = PouwMode::PaidJob {
                             job_txid,
@@ -450,6 +454,7 @@ fn main() -> Result<()> {
             let state = NodeState::new(store, blobs, block_time);
             state.set_miner_vram_mb(vram_mb);
             state.ensure_genesis_for(network, miner_addr)?;
+            state.ensure_production_flags()?;
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
@@ -518,7 +523,8 @@ fn main() -> Result<()> {
                                     signature: Vec::new(),
                                 }],
                                 outputs: vec![TxOutput {
-                                    amount: amount - amount * 500 / 10_000,
+                                    amount: amount
+                                        .saturating_sub(amount.saturating_mul(500) / 10_000),
                                     lock: OutputLock::ChallengeLocked {
                                         miner_pubkey_hash: miner_addr,
                                         unlock_height: height + CHALLENGE_WINDOW,
@@ -527,15 +533,21 @@ fn main() -> Result<()> {
                                     },
                                 }],
                             };
-                            let spent = utxos.spent_outputs(&claim_tx).unwrap_or_default();
-                            claim_tx.sign_all(&node_key, &spent);
-                            if let Ok(claim_fee) = utxos.apply_tx(&claim_tx, height, 0) {
-                                fees = fees.saturating_add(claim_fee);
-                                mode = PouwMode::PaidJob {
-                                    job_txid: op.txid,
-                                    output_hash,
-                                };
-                                included.push(claim_tx);
+                            match utxos.spent_outputs(&claim_tx) {
+                                Ok(spent) => {
+                                    claim_tx.sign_all(&node_key, &spent);
+                                    if let Ok(claim_fee) = utxos.apply_tx(&claim_tx, height, 0) {
+                                        fees = fees.saturating_add(claim_fee);
+                                        mode = PouwMode::PaidJob {
+                                            job_txid: op.txid,
+                                            output_hash,
+                                        };
+                                        included.push(claim_tx);
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!("mining: claim input missing, skipping PaidJob: {e}");
+                                }
                             }
                         }
 
@@ -606,6 +618,7 @@ fn main() -> Result<()> {
             let pool_addr = key.address();
             let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis_for(network, pool_addr)?;
+            state.ensure_production_flags()?;
 
             println!("Pool payout addr: {}", hex::encode(pool_addr));
             let shares_path = data_dir.with_extension("pool.shares.json");

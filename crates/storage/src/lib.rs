@@ -3,9 +3,10 @@ pub mod blobs;
 use anyhow::{ensure, Result};
 use consensus::{
     block_reward, block_size_bytes, block_work, compute_merkle_root, execute_compute_job_cpu,
-    median_time_past, retarget_difficulty_target, verify_pouw_full, Block, BlockHeader,
-    ComputeJobPayload, PouwMode, MAX_BLOCK_BYTES, MAX_FUTURE_DRIFT_SECS, MAX_JOB_TXS_PER_BLOCK,
-    MAX_TXS_PER_BLOCK, MEDIAN_TIME_PAST_WINDOW, TARGET_BLOCK_TIME_SECS,
+    job_macs, median_time_past, retarget_difficulty_target, verify_pouw_full, Block, BlockHeader,
+    ComputeJobPayload, PouwMode, MAX_BLOCK_BYTES, MAX_FUTURE_DRIFT_SECS, MAX_JOB_MACS_PER_BLOCK,
+    MAX_JOB_TXS_PER_BLOCK, MAX_REORG_DEPTH, MAX_TXS_PER_BLOCK, MEDIAN_TIME_PAST_WINDOW,
+    TARGET_BLOCK_TIME_SECS,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::collections::{HashMap, HashSet};
@@ -110,6 +111,9 @@ impl ChainStore {
     /// With full verification on (default), a forged commitment can never enter the
     /// chain. With it off, light verification is used and security rests on the
     /// bonded block-reward challenge game.
+    /// Test-only: production nodes refuse to start when disabled (see
+    /// `NodeState::ensure_genesis_for`); `full_verification_enabled` defaults to
+    /// true and production must leave it enabled.
     pub fn set_full_verification(&self, enabled: bool) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -122,7 +126,8 @@ impl ChainStore {
 
     /// Test/devnet-only switch for the coinbase bond rule. Production nodes
     /// leave this enabled (the default); the hosted chain and both miners always
-    /// use exact-window `BlockReward` outputs.
+    /// use exact-window `BlockReward` outputs. Production refuses to start when
+    /// disabled.
     pub fn set_coinbase_bond_required(&self, enabled: bool) -> Result<()> {
         let w = self.db.begin_write()?;
         {
@@ -806,6 +811,21 @@ impl ChainStore {
             job_txs <= MAX_JOB_TXS_PER_BLOCK,
             "block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
         );
+        // DoS ceiling: total paid-job MACs re-executed per block (claims carry
+        // payloads; challenges re-execute the challenged claim which was capped
+        // at claim time and additionally costs MIN_CHALLENGE_BOND).
+        let job_macs_total: u64 = block
+            .txs
+            .iter()
+            .filter_map(|tx| match &tx.kind {
+                TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
+                _ => None,
+            })
+            .fold(0u64, |acc, m| acc.saturating_add(m));
+        ensure!(
+            job_macs_total <= MAX_JOB_MACS_PER_BLOCK,
+            "block requires {job_macs_total} job MACs, max {MAX_JOB_MACS_PER_BLOCK}"
+        );
         self.ensure_coinbase_bond(block)?;
         if expected_height > 0 {
             if self.full_verification_enabled()? {
@@ -997,6 +1017,28 @@ impl ChainStore {
     /// Replace the canonical chain if `blocks` (starting from height 0) is valid and has strictly higher work.
     pub fn try_reorg_full_chain(&self, blocks: &[Block]) -> Result<bool> {
         let _write_guard = self.write_lock.lock().unwrap();
+        // Bound deep reorgs: find first divergence from local chain.
+        if let Some((tip_h, _, _)) = self.tip()? {
+            let common = blocks
+                .iter()
+                .enumerate()
+                .take((tip_h as usize) + 1)
+                .take_while(|(i, b)| {
+                    self.get_block(*i as u64)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|local| local.header.block_hash() == b.header.block_hash())
+                })
+                .count() as u64;
+            if (common as usize) < blocks.len() || (tip_h + 1) > blocks.len() as u64 {
+                // Diverged or length differs: depth = blocks after common prefix.
+                let fork_depth = tip_h.saturating_sub(common.saturating_sub(1));
+                anyhow::ensure!(
+                    fork_depth <= MAX_REORG_DEPTH,
+                    "full-chain fork depth {fork_depth} exceeds max reorg depth {MAX_REORG_DEPTH}; use manual checkpoint"
+                );
+            }
+        }
         self.reorg_locked(blocks, 0)
     }
 
@@ -1025,6 +1067,11 @@ impl ChainStore {
         ensure!(
             fork_height <= tip_height + 1,
             "fork point {fork_height} is beyond the local tip {tip_height}"
+        );
+        let fork_depth = tip_height.saturating_sub(fork_height.saturating_sub(1));
+        ensure!(
+            fork_depth <= MAX_REORG_DEPTH,
+            "fork depth {fork_depth} exceeds max reorg depth {MAX_REORG_DEPTH}; use manual checkpoint"
         );
         let mut full = Vec::with_capacity(fork_height as usize + new_blocks.len());
         for h in 0..fork_height {
@@ -1136,6 +1183,18 @@ impl ChainStore {
             ensure!(
                 job_txs <= MAX_JOB_TXS_PER_BLOCK,
                 "reorg block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
+            );
+            let job_macs_total: u64 = blk
+                .txs
+                .iter()
+                .filter_map(|tx| match &tx.kind {
+                    TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
+                    _ => None,
+                })
+                .fold(0u64, |acc, m| acc.saturating_add(m));
+            ensure!(
+                job_macs_total <= MAX_JOB_MACS_PER_BLOCK,
+                "reorg block requires {job_macs_total} job MACs, max {MAX_JOB_MACS_PER_BLOCK}"
             );
             self.ensure_coinbase_bond(blk)?;
             if i > 0 {
@@ -2063,6 +2122,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reorg_depth_is_bounded_by_challenge_window() {
+        assert_eq!(consensus::MAX_REORG_DEPTH, 720);
+        assert_eq!(consensus::MAX_REORG_DEPTH, utxo::CHALLENGE_WINDOW);
+        // Depth arithmetic: tip 800, fork at 80 -> depth 721 must be rejected.
+        let tip_h = 800u64;
+        let fork_height = 80u64;
+        let fork_depth = tip_h.saturating_sub(fork_height.saturating_sub(1));
+        assert!(fork_depth > consensus::MAX_REORG_DEPTH);
+        // Shallow fork: tip 5, fork at 2 -> depth 4 allowed.
+        assert!((5u64.saturating_sub(2 - 1)) <= consensus::MAX_REORG_DEPTH);
     }
 
     #[test]

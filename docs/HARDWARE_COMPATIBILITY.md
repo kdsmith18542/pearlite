@@ -44,7 +44,7 @@ instruction directly.
 - Paid jobs declare `min_vram_mb`; miners skip jobs above their budget
   (`node run --vram-mb`, default 6000 MB). This leaves roughly 2 GB headroom on
   an 8 GB card.
-- 4–6 GB cards remain eligible for fallback mining regardless of job size.
+- 4-6 GB cards remain eligible for fallback mining regardless of job size.
 
 ## 4. Cross-vendor status
 

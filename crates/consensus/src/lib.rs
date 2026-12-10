@@ -43,6 +43,21 @@ pub const MAX_FUTURE_DRIFT_SECS: u64 = 2 * 60 * 60;
 pub const MEDIAN_TIME_PAST_WINDOW: usize = 11;
 /// Consensus-fixed mining working-set ceiling (two INT8 matrices + INT32 output).
 pub const MAX_MINING_WORKING_SET_BYTES: usize = 512 * 1024 * 1024;
+/// Consensus ceiling on total paid-job MACs re-executed per block.
+/// `POUW_MATRIX_DIM=64` fallback is 262_144 MACs; cap is 32x fallback
+/// (~8.4M MACs) so a block of max-size claims cannot stall verifiers.
+pub const MAX_JOB_MACS_PER_BLOCK: u64 = 8_388_608;
+/// Maximum reorg depth (blocks). Deeper forks need manual checkpoint, not auto-reorg.
+/// Set to the challenge window (720 blocks / ~12h) so bonded outputs stay safe.
+pub const MAX_REORG_DEPTH: u64 = 720;
+
+/// Deterministic MACs for one `ComputeJobPayload`: `dim^3` per layer.
+pub fn job_macs(payload: &ComputeJobPayload) -> u64 {
+    (payload.dim as u64)
+        .saturating_mul(payload.dim as u64)
+        .saturating_mul(payload.dim as u64)
+        .saturating_mul(payload.layers as u64)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PouwMode {
@@ -789,5 +804,33 @@ mod tests {
             *execution.layer_roots.last().unwrap()
         );
         assert_eq!(execution.output.len(), (dim * dim) as usize);
+    }
+
+    #[test]
+    fn test_job_macs_cap_covers_max_claim_but_rejects_batch() {
+        // Single max claim: 64^3 * 16 = 4M MACs, under 8.4M cap.
+        let max_single = (64u64).pow(3) * 16;
+        assert!(max_single <= MAX_JOB_MACS_PER_BLOCK);
+        assert_eq!(
+            job_macs(&ComputeJobPayload {
+                dim: 64,
+                layers: 16,
+                weights_a: vec![],
+                input_b: vec![],
+            }),
+            max_single
+        );
+        // Two max claims exactly fill the cap; three exceed it.
+        assert!(max_single * 2 <= MAX_JOB_MACS_PER_BLOCK);
+        assert!(max_single * 3 > MAX_JOB_MACS_PER_BLOCK);
+        assert_eq!(
+            job_macs(&ComputeJobPayload {
+                dim: 1,
+                layers: 1,
+                weights_a: vec![],
+                input_b: vec![],
+            }),
+            1
+        );
     }
 }

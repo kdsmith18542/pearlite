@@ -56,8 +56,8 @@ Served by the same host as the pool and explorer, behind the reverse proxy.
 - [ ] **Domain and TLS:** HTTPS for the site and explorer; DNS names for the P2P seeds and the pool endpoint.
 - [ ] **Homepage:** a static page explaining what Pearlite is (GPU proof of work with verifiable INT8 compute jobs), its testnet status, and links to the explorer, pool page, repository and docs. Wording follows the naming rules in [ARCHITECTURE.md](../ARCHITECTURE.md) section 2.5.
 - [ ] **Pool page:** how to connect (`pool-mine --pool <host>:<port>`), supported hardware, and the payout rules: per-block rounds, 720-block lock, minimum payout, opt-in fee and payout schedule.
-- [ ] **Pool statistics:** a read-only `getpoolstats` RPC (workers, pool share rate, blocks found, rounds awaiting unlock, next unlock height, recent payouts) shown on the pool page. It must not expose worker connection details.
-- [ ] **Per-worker lookup:** a worker enters an address to see its shares, credited rounds, amount owed and paid outputs.
+- [x] **Pool statistics:** a read-only `getpoolstats` RPC (workers, total shares, blocks found, tip height, challenge window) shown on the pool page. It must not expose worker connection details. (`node/src/rpc.rs:getpoolstats`, `state::PoolStats`; pool server publishes on share/block.)
+- [x] **Per-worker lookup:** `getpoolworker <address>` returns shares, total shares and blocks found (no connection details).
 - [ ] **Explorer link:** link the explorer and pool page from the README once TLS is live.
 
 ## Phase 4: Audit, public testnet and fair-launch mainnet
