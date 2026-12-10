@@ -59,11 +59,13 @@ const el = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const short = (h) => h ? h.slice(0, 10) + '…' + h.slice(-6) : '';
 const fmt = (n) => Number(n).toLocaleString();
-const prlt = (n) => (Number(n) / 1e8).toFixed(4);
+let DECIMALS = 6; // overridden from getchainstats
+const prlt = (n) => (Number(n) / 10 ** DECIMALS).toFixed(4);
 
 async function loadOverview() {
   try {
     const s = await RPC('getchainstats');
+    if (typeof s.decimals === 'number') DECIMALS = s.decimals;
     el('stats').innerHTML = `
       <div class="stat"><b>${fmt(s.height)}</b><small>block height</small></div>
       <div class="stat"><b>${fmt(s.mempool_size)}</b><small>mempool txs</small></div>

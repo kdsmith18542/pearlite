@@ -3,7 +3,13 @@ use serde::{Deserialize, Serialize};
 use utxo::{Hash, Transaction};
 
 pub const SPOT_CHECK_COUNT: usize = 8;
-pub const INITIAL_BLOCK_REWARD: u64 = 50_000_000; // 50 tokens (6 decimals)
+
+/// Decimal places in one PRLT. Amounts are stored as integer base units.
+pub const DECIMALS: u32 = 6;
+/// Base units per whole PRLT (`10^DECIMALS`).
+pub const BASE_UNITS_PER_PRLT: u64 = 1_000_000;
+/// Initial block reward: 50 PRLT in base units.
+pub const INITIAL_BLOCK_REWARD: u64 = 50 * BASE_UNITS_PER_PRLT;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PouwMode {
@@ -352,6 +358,25 @@ mod tests {
         // Now it fails for a different reason (no spot checks), not the dimension.
         let err = verify_pouw_certificate(&header).unwrap_err().to_string();
         assert!(!err.contains("matrix_dim"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_emission_schedule_totals() {
+        // Current curve: 50 PRLT/block, 60 s blocks, halving every 2,000,000 blocks.
+        assert_eq!(block_reward(0), INITIAL_BLOCK_REWARD);
+        assert_eq!(block_reward(0), 50 * BASE_UNITS_PER_PRLT);
+
+        // Sum the first 10 years (~5,256,000 blocks at 60 s) of base units.
+        // Analytic value is ~120.9M PRLT; keep a 2% band.
+        let mut total: u128 = 0;
+        for height in 0..5_256_000u64 {
+            total += block_reward(height) as u128;
+        }
+        let tokens = total as f64 / BASE_UNITS_PER_PRLT as f64;
+        assert!(
+            (118_000_000.0..123_000_000.0).contains(&tokens),
+            "10-year emission {tokens:.1}M outside expected band"
+        );
     }
 
     #[test]

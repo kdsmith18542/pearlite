@@ -272,6 +272,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                 "total_work": total_work,
                 "utxo_count": utxo_count,
                 "circulating_supply": supply,
+                "decimals": consensus::DECIMALS,
                 "peer_count": *state.peer_count.lock().unwrap(),
                 "mempool_size": state.mempool.lock().unwrap().len(),
             }))
