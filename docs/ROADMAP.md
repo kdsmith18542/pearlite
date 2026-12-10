@@ -41,7 +41,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - Write RPC (`sendrawtx`, `submitjobpayload`, `putblob`) is loopback-only, and `--public-rpc` is a dedicated **read-only** listener so a reverse proxy cannot relay writes.
 
 **P0 — consensus bugs**
-- [ ] **Remove `PaidJob` 2× fork-choice weight:** chain weight = PoW only; bind all `pouw_cert` fields (incl. `mode`) into `work_seed()` so mined headers can't be relabeled; validate `PaidJob` against a matching `JobClaim` if the label stays.
+- [ ] **Remove `PaidJob` 2× fork-choice weight (DECIDED: keep label, validate it):** chain weight = PoW only; bind all `pouw_cert` fields (incl. `mode`) into `work_seed()` so mined headers can't be relabeled; require exactly one matching `JobClaim` spending `job_txid` with the same `output_hash`.
 - [ ] **PQC signatures (ML-DSA-44):** add `PqcHash` lock + `sig_type`, verify with FIPS 204; wallet generates PQC keys; flag height disables Ed25519. Hashes stay BLAKE3.
 - [ ] **Proved job challenges:** consensus must re-execute (per-layer Merkle commitments + single-layer fraud proof) instead of accepting any `actual_output_hash != claimed_output_hash`; add miner claim bonds and challenger bonds; require output data availability.
 - [ ] **No floating point in consensus:** integer emission and integer LWMA (replace `f64::powf` and the `f64` retarget ratio).
@@ -75,7 +75,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] **Single-VPS deployment:** `pearlite-pool.service` on an a small VPS serving P2P `9333`, pool `9340`, public read-only RPC `9334` behind nginx, and the built-in explorer at `/`.
 - [x] **Operational hardening:** ufw (22/80/443/9333/9340), systemd restart policy, loopback-only write RPC, read-only public listener.
 - [x] **End-to-end proof:** a GTX 1080 worker mined 62 shares into the hosted pool, producing 15 blocks; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
-- [ ] **TLS + domain:** certbot on the nginx site once a domain is pointed at the host.
+- [ ] **TLS + domain:** planned domain **example.org** (availability checked, order pending); certbot once pointed at the host, then link the explorer from the README.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 
