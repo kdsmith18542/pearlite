@@ -144,7 +144,20 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                     }
                                 }
                                 P2pMessage::Blocks(blocks) => {
+                                    let next = blocks
+                                        .last()
+                                        .map(|b| b.header.height.saturating_add(1));
                                     apply_received_blocks(&state, &blocks);
+                                    if blocks.len() as u64 == MAX_SYNC_BLOCKS {
+                                        if let Some(from_height) = next {
+                                            let req = P2pMessage::GetBlocks { from_height };
+                                            if let Ok(s) = serde_json::to_string(&req) {
+                                                let _ = writer
+                                                    .write_all(format!("{s}\n").as_bytes())
+                                                    .await;
+                                            }
+                                        }
+                                    }
                                 }
                                 P2pMessage::NewBlock(blk) => {
                                     if state.store.commit_block(&blk).is_ok() {
