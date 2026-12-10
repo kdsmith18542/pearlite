@@ -77,7 +77,7 @@ pub fn compute_merkle_root(txs: &[Transaction]) -> Hash {
     }
     let mut layer: Vec<Hash> = txs.iter().map(|t| t.txid()).collect();
     while layer.len() > 1 {
-        let mut next = Vec::with_capacity((layer.len() + 1) / 2);
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
         for pair in layer.chunks(2) {
             let mut h = blake3::Hasher::new();
             h.update(&pair[0]);
@@ -118,7 +118,9 @@ pub fn derive_spot_check_indices(
     h.update(output_commitment);
     h.finalize_xof().fill(&mut buf);
 
-    buf.chunks_exact(8)
+    buf.as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| {
             let r = u32::from_le_bytes(c[0..4].try_into().unwrap()) % dim;
             let col = u32::from_le_bytes(c[4..8].try_into().unwrap()) % dim;
@@ -160,17 +162,18 @@ pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
 
     let seed = header.work_seed();
     let expected_work_hash = compute_work_hash(&seed, &cert.output_commitment);
-    ensure!(
-        cert.work_hash == expected_work_hash,
-        "work_hash mismatch"
-    );
+    ensure!(cert.work_hash == expected_work_hash, "work_hash mismatch");
     ensure!(
         cert.work_hash <= header.difficulty_target,
         "work_hash does not meet difficulty target"
     );
 
-    let expected_indices =
-        derive_spot_check_indices(&seed, &cert.output_commitment, cert.matrix_dim, SPOT_CHECK_COUNT);
+    let expected_indices = derive_spot_check_indices(
+        &seed,
+        &cert.output_commitment,
+        cert.matrix_dim,
+        SPOT_CHECK_COUNT,
+    );
     let (a, b) = generate_matrices(&seed, cert.matrix_dim);
 
     for (i, (er, ec)) in expected_indices.into_iter().enumerate() {

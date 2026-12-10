@@ -13,15 +13,17 @@ struct GemmParams {
     dim: u32,
 }
 
+pub struct WgpuBackend {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub pipeline: wgpu::ComputePipeline,
+    pub bind_group_layout: wgpu::BindGroupLayout,
+    pub adapter_name: String,
+    pub backend_name: String,
+}
+
 pub enum ComputeBackend {
-    Wgpu {
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        pipeline: wgpu::ComputePipeline,
-        bind_group_layout: wgpu::BindGroupLayout,
-        adapter_name: String,
-        backend_name: String,
-    },
+    Wgpu(Box<WgpuBackend>),
     CpuFallback,
 }
 
@@ -116,23 +118,19 @@ impl ComputeBackend {
             cache: None,
         });
 
-        Ok(Self::Wgpu {
+        Ok(Self::Wgpu(Box::new(WgpuBackend {
             device,
             queue,
             pipeline,
             bind_group_layout,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
-        })
+        })))
     }
 
     pub fn description(&self) -> String {
         match self {
-            Self::Wgpu {
-                adapter_name,
-                backend_name,
-                ..
-            } => format!("GPU: {adapter_name} ({backend_name})"),
+            Self::Wgpu(gpu) => format!("GPU: {} ({})", gpu.adapter_name, gpu.backend_name),
             Self::CpuFallback => "CPU Fallback (no Vulkan/GPU adapter)".to_string(),
         }
     }
@@ -140,13 +138,11 @@ impl ComputeBackend {
     /// Compute C = A * B (N x N, INT8 -> INT32) using GPU (if available) or CPU fallback.
     pub fn gemm_int8(&self, a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
         match self {
-            Self::Wgpu {
-                device,
-                queue,
-                pipeline,
-                bind_group_layout,
-                ..
-            } => {
+            Self::Wgpu(gpu) => {
+                let device = &gpu.device;
+                let queue = &gpu.queue;
+                let pipeline = &gpu.pipeline;
+                let bind_group_layout = &gpu.bind_group_layout;
                 let n = dim as usize;
                 let count = n * n;
                 let a_i32: Vec<i32> = a.iter().map(|&v| v as i32).collect();
@@ -207,10 +203,11 @@ impl ComputeBackend {
                 let mut encoder =
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
                 {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    let mut pass =
+                        encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &bind_group, &[]);
-                    let wg = (dim + 15) / 16;
+                    let wg = dim.div_ceil(16);
                     pass.dispatch_workgroups(wg, wg, 1);
                 }
                 encoder.copy_buffer_to_buffer(&c_buf, 0, &staging, 0, out_size);
@@ -246,17 +243,27 @@ pub fn gemm_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
     c
 }
 
+pub struct MineParams {
+    pub height: u64,
+    pub prev_hash: Hash,
+    pub merkle_root: Hash,
+    pub timestamp: u64,
+    pub difficulty_target: Hash,
+    pub mode: PouwMode,
+    pub matrix_dim: u32,
+}
+
 /// Mine a valid PoUW block header by searching nonces until `work_hash <= difficulty_target`.
-pub fn mine_header(
-    backend: &ComputeBackend,
-    height: u64,
-    prev_hash: Hash,
-    merkle_root: Hash,
-    timestamp: u64,
-    difficulty_target: Hash,
-    mode: PouwMode,
-    matrix_dim: u32,
-) -> BlockHeader {
+pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader {
+    let MineParams {
+        height,
+        prev_hash,
+        merkle_root,
+        timestamp,
+        difficulty_target,
+        mode,
+        matrix_dim,
+    } = params;
     let mut nonce = 0u64;
     let n = matrix_dim as usize;
 

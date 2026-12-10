@@ -10,5 +10,4 @@ clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 rand.workspace = true
-serde_json.workspace = true
 utxo = { path = "../utxo" }

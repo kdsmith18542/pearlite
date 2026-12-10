@@ -130,7 +130,12 @@ impl UtxoSet {
     }
 
     /// Validate and apply a transaction at `block_height`. Returns total fees paid (0 for Coinbase).
-    pub fn apply_tx(&mut self, tx: &Transaction, block_height: u64, max_coinbase: u64) -> Result<u64> {
+    pub fn apply_tx(
+        &mut self,
+        tx: &Transaction,
+        block_height: u64,
+        max_coinbase: u64,
+    ) -> Result<u64> {
         let txid = tx.txid();
 
         if let TxKind::Coinbase { height } = tx.kind {

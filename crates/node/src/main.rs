@@ -1,10 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use consensus::{
-    block_reward, compute_merkle_root, verify_pouw_certificate, Block, PouwMode,
-};
+use consensus::{block_reward, compute_merkle_root, verify_pouw_certificate, Block, PouwMode};
 use ed25519_dalek::SigningKey;
-use pouw_miner::{mine_header, run_benchmark, ComputeBackend};
+use pouw_miner::{mine_header, run_benchmark, ComputeBackend, MineParams};
 use rand::rngs::OsRng;
 use std::time::{SystemTime, UNIX_EPOCH};
 use utxo::{
@@ -194,13 +192,15 @@ fn main() -> Result<()> {
                 let merkle_root = compute_merkle_root(&txs);
                 let header = mine_header(
                     &backend,
-                    height,
-                    prev_hash,
-                    merkle_root,
-                    now_secs(),
-                    target,
-                    mode.clone(),
-                    dim,
+                    MineParams {
+                        height,
+                        prev_hash,
+                        merkle_root,
+                        timestamp: now_secs(),
+                        difficulty_target: target,
+                        mode: mode.clone(),
+                        matrix_dim: dim,
+                    },
                 );
                 let block = Block { header, txs };
 
