@@ -34,6 +34,12 @@
 ## Phase 3.5: Consensus Hardening & Useful-Work Redesign
 Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md). Must land before the Phase 4 public testnet.
 
+**Landed since the plan was written** (see IMPROVEMENT_PLAN "Status" column):
+- Pool share **replay** is fixed: workers randomise `nonce_start` and the pool rejects duplicate `work_hash` (`is_new_share`). Spot-check-only **forgery** is still open.
+- `consensus::DECIMALS`/`BASE_UNITS_PER_PRLT` are explicit (6), exposed via RPC, and the explorer formats from them.
+- An **emission-sum test** now pins the current curve (10-year band) so T1 can't drift silently.
+- Write RPC (`sendrawtx`, `submitjobpayload`, `putblob`) is loopback-only, and `--public-rpc` is a dedicated **read-only** listener so a reverse proxy cannot relay writes.
+
 **P0 — consensus bugs**
 - [ ] **Remove `PaidJob` 2× fork-choice weight:** chain weight = PoW only; bind all `pouw_cert` fields (incl. `mode`) into `work_seed()` so mined headers can't be relabeled; validate `PaidJob` against a matching `JobClaim` if the label stays.
 - [ ] **Proved job challenges:** consensus must re-execute (per-layer Merkle commitments + single-layer fraud proof) instead of accepting any `actual_output_hash != claimed_output_hash`; add miner claim bonds and challenger bonds; require output data availability.
@@ -44,15 +50,16 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [ ] **Longer `CHALLENGE_WINDOW`** (hours to days) for `BlockReward` bonds and job claims.
 
 **P1 — economics & pool**
+- [x] **Pool share replay:** reject duplicate submitted headers and randomise the worker nonce start (`crates/node/src/pool.rs`).
 - [ ] **Pool share forgery:** fully verify shares (`verify_pouw_full`) or a random sample with bans, not spot checks only.
-- [ ] **Supply mismatch:** code emits ~144M tokens vs documented 1B cap; pick one and add a test that sums emission to the cap.
+- [ ] **Supply mismatch (partial):** emission-sum test added; the 1B-vs-144M decision is still open.
 - [ ] **Long-term security budget:** decide permanent block reward (~0.5–1%/yr) vs fees-only, and document the choice.
 - [ ] **Launch protection:** slow-start reward ramp over the first few weeks; publicly announced launch with binaries and genesis published first.
 - [ ] **LWMA window 45–90 blocks** plus timestamp rules, with a test that skewed timestamps can't speed up issuance.
 - [ ] **Fee market:** consensus max block size and job count; minimum relay fee rate; fee-rate ordering in templates.
 - [ ] **Optional job fee burn** (5–10%), only after the `PaidJob` weight fix.
 - [ ] **Pool payouts vs longer reward lock:** document pool float needs.
-- [ ] **Pre-genesis decisions:** 6 vs 8 decimals; project funding model (none, opt-in pool dev fee, or treasury).
+- [ ] **Pre-genesis decisions:** 8 decimals (6 is now explicit in code and RPC); project funding model (none, opt-in pool dev fee, or treasury).
 
 **P2 — useful, GPU-bound work**
 - [ ] **INT8 Komargodski–Weinstein PoUW** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from the matmul transcript, consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
@@ -68,6 +75,12 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [ ] **Correct PIP-3 claims:** draft status, certificate-version wording, disputed GPU list; cite sources; source or soften "Plonky2 ZK tax" and "`noise_rank` exploit" claims.
 - [ ] **Hardware table honesty:** "Expected" until benchmarked on real cards.
 - [ ] **Wording:** "GPU PoW + verifiable INT8 compute marketplace" until the P2 redesign lands; check `PRLT` vs `PRL` name/trademark risk.
+
+## Phase 3.6: Hosted Pool & Explorer (done)
+- [x] **Single-VPS deployment:** `pearlite-pool.service` on an a small VPS serving P2P `9333`, pool `9340`, public read-only RPC `9334` behind nginx, and the built-in explorer at `/`.
+- [x] **Operational hardening:** ufw (22/80/443/9333/9340), systemd restart policy, loopback-only write RPC, read-only public listener.
+- [x] **End-to-end proof:** a GTX 1080 worker mined 62 shares into the hosted pool, producing 15 blocks; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
+- [ ] **TLS + domain:** certbot on the nginx site once a domain is pointed at the host.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.

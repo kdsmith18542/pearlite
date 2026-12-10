@@ -76,4 +76,9 @@ Each block header commits to:
 * **Target Block Time:** `60s` (devnet configurable down to `1–5s`).
 * **Difficulty Retarget:** LWMA / moving-window adjustment every `10` blocks.
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees.
-* **Max Supply:** `1,000,000,000` tokens (adjustable prior to mainnet genesis).
+* **Max Supply:** documented target `1,000,000,000` tokens. The current curve
+  (`INITIAL_BLOCK_REWARD = 50 PRLT`, halving every 2,000,000 blocks) instead sums
+  to ~144.7M; the cap is under review in
+  [IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md) T1, and either the schedule or
+  this number must change before genesis.
+* **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 base units.

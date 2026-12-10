@@ -19,7 +19,8 @@ Existing PoUW networks like Pearl (PRL / PearlHash) demonstrated that GPU matrix
 * [docs/ROADMAP.md](docs/ROADMAP.md) — Phased development roadmap (Devnet → Testnet → Mainnet)
 * [docs/POUW_PROTOCOL.md](docs/POUW_PROTOCOL.md) — Detailed PoUW math, anti-cheat guarantees, and job escrow lifecycle
 * [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md) — Cross-vendor GPU support matrix & kernel strategy
-* [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) — Hosting the website, explorer and pool on a single VPS
+* [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) — Hosting the website, explorer and pool on a single VPS (includes the live reference deployment)
+* [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md) — Consensus/tokenomics review with per-item status
 
 ---
 
@@ -52,6 +53,8 @@ cargo run -j 8 --release -p node -- verify --data-dir ./data/chain.redb
 
 # Serve the block explorer + JSON-RPC at http://127.0.0.1:9332/
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb
+# Public/read-only explorer listener (safe behind nginx)
+cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --public-rpc 127.0.0.1:9334
 
 # Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
 cargo run -j 8 --release -p node -- devnet --blocks 4
