@@ -24,8 +24,10 @@ Measured on a Pascal GTX 1080 (existing benchmark run, bit-exact CPU match):
 
 The Pascal peak is far above the measured kernel (~35 TOPS theoretical vs
 ~0.56 TOPS measured). The gap is the optimization backlog: larger register
-tiles, `dp4a` scheduling, and a WGSL `dot4I8Packed` path if the toolchain
-exposes it.
+tiles and `dp4a` scheduling. `wgpu`/`naga` 22 do **not** expose WGSL
+`dot4I8Packed` (checked in the pinned crate sources), so that path stays
+blocked until the toolchain adds it; the CUDA `__dp4a` path already uses the
+instruction directly.
 
 ## 2. Driver/toolkit pinning (Pascal)
 

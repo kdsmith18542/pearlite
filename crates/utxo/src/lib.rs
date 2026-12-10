@@ -484,8 +484,8 @@ impl UtxoSet {
                         "block reward bond height must equal its block height"
                     );
                     ensure!(
-                        *unlock_height >= block_height,
-                        "block reward unlock height precedes its block"
+                        *unlock_height == block_height.saturating_add(CHALLENGE_WINDOW),
+                        "block reward unlock height must be exactly CHALLENGE_WINDOW blocks"
                     );
                 }
             }
@@ -577,14 +577,15 @@ impl UtxoSet {
                             o.lock,
                             OutputLock::ChallengeLocked {
                                 miner_pubkey_hash,
+                                unlock_height,
                                 job_txid,
                                 claimed_output_hash,
-                                ..
                             } if claimed_output_hash == *output_hash
                                 && job_txid == input.prev_out.txid
+                                && unlock_height == block_height.saturating_add(CHALLENGE_WINDOW)
                                 && miner_pubkey_hash == pubkey_hash(&input.pubkey)
                         )),
-                        "JobClaim outputs must be ChallengeLocked with matching output_hash"
+                        "JobClaim outputs must be ChallengeLocked for exactly CHALLENGE_WINDOW blocks"
                     );
                     verify_sig(input, &digest, block_height)?;
                 }
@@ -915,7 +916,7 @@ mod tests {
                     amount,
                     lock: OutputLock::ChallengeLocked {
                         miner_pubkey_hash: miner_addr,
-                        unlock_height: 100,
+                        unlock_height: 2 + CHALLENGE_WINDOW,
                         job_txid: escrow.txid(),
                         claimed_output_hash: [7; 32],
                     },
@@ -927,6 +928,18 @@ mod tests {
 
         let too_much = make_claim(9_600);
         assert!(utxos.apply_tx(&too_much, 2, 0).is_err());
+
+        // A claim cannot shorten its own challenge window.
+        let mut early = make_claim(9_500);
+        if let Some(output) = early.outputs.first_mut() {
+            if let OutputLock::ChallengeLocked { unlock_height, .. } = &mut output.lock {
+                *unlock_height = 2;
+            }
+        }
+        early.sign_all(&miner);
+        let err = utxos.apply_tx(&early, 2, 0).unwrap_err().to_string();
+        assert!(err.contains("CHALLENGE_WINDOW"), "unexpected error: {err}");
+
         utxos.apply_tx(&make_claim(9_500), 2, 0).unwrap();
     }
 
@@ -988,13 +1001,32 @@ mod tests {
                 amount: 1000,
                 lock: OutputLock::BlockReward {
                     miner_pubkey_hash: miner_addr,
-                    unlock_height: 15,
+                    unlock_height: 5 + CHALLENGE_WINDOW,
                     block_height: 4, // lies about which block this reward belongs to
                 },
             }],
         };
         let err = utxos.apply_tx(&bad, 5, 1000).unwrap_err().to_string();
         assert!(err.contains("bond height"), "unexpected error: {err}");
+
+        // Even the right block height cannot shorten the bond window.
+        let early = Transaction {
+            kind: TxKind::Coinbase { height: 5 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 1000,
+                lock: OutputLock::BlockReward {
+                    miner_pubkey_hash: miner_addr,
+                    unlock_height: 5,
+                    block_height: 5,
+                },
+            }],
+        };
+        let err = utxos.apply_tx(&early, 5, 1000).unwrap_err().to_string();
+        assert!(
+            err.contains("exactly CHALLENGE_WINDOW"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
