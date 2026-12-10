@@ -11,8 +11,9 @@ criteria and the work that cannot be closed from the repository alone.
 - [x] P0.4 canonical binary encoding, 256-bit targets, MTP/+2h timestamps,
       720-block challenge window.
 - [x] P0.5 ML-DSA-44 signatures (`PqcHash`, `sig_type`, Ed25519 sunset).
-- [x] P1 pool shares fully verified; mempool byte/count caps, per-peer rate
-      limit, 2 MB block cap, 100-job cap, 1 nacre/byte relay floor.
+- [x] P1 pool shares fully verified; cross-connection replay protection;
+      mempool byte/count caps, per-peer rate limit, 2 MB block cap, 10k tx cap,
+      100-job cap (incl. `BlockChallenge`), 1 nacre/byte relay floor.
 - [x] `Cargo.lock` tracked; CI builds/tests with `--locked`.
 - [ ] Independent cryptographic & consensus audit completed.
 - [ ] Public incentivized multi-vendor testnet completed.
@@ -29,10 +30,11 @@ criteria and the work that cannot be closed from the repository alone.
    implementation before mainnet.
 3. Canonical encoding and domain separation (`work_seed`, `txid`,
    `signing_digest`, `block_hash`).
-4. Full vs light verification: can a light node be tricked into a permanent
-   invalid chain? Are job claims always data-available? Review whether a
-   light-mode coinbase must be required to place its subsidy in exact-window
-   `BlockReward` outputs (full nodes reject forged blocks regardless).
+4. Full vs light verification: the two modes intentionally differ on expensive
+   GEMM/job re-execution and should not be mixed on one network without an
+   explicit policy. Review the split-brain risk and whether `--light-verify`
+   should be testnet-only. Job claims are data-available in the claim itself;
+   the coinbase subsidy is required in exact-window `BlockReward` outputs.
 5. LWMA 60 + timestamp rules under a >50% adversary; emission issuance bounds.
 6. Mempool/P2P DoS: byte caps, fee-rate eviction, per-peer throttle, oversized
    message rejection.

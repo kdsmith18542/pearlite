@@ -1,3 +1,4 @@
+use crate::p2p::read_line_max;
 use crate::state::{NodeState, P2pMessage};
 use anyhow::{anyhow, ensure, Result};
 use consensus::{
@@ -13,8 +14,9 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
+use tokio::sync::Semaphore;
 use utxo::{
     Hash, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW,
 };
@@ -79,10 +81,21 @@ impl PoolAccounting {
 /// Flush share accounting at most this often, so a busy pool doesn't rewrite the
 /// file on every share (SSD endurance on long-running hosts).
 const SHARE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum accepted pool message length.
+const MAX_POOL_LINE: usize = 256 * 1024;
+/// Maximum concurrent pool worker connections.
+const MAX_POOL_CONNECTIONS: usize = 128;
 
 /// Returns true the first time a work hash is seen; false for replays.
 pub fn is_new_share(seen: &mut HashSet<Hash>, work_hash: Hash) -> bool {
     seen.insert(work_hash)
+}
+
+/// Global (cross-connection) replay check. A worker can reconnect, but the pool
+/// must not credit the same header twice.
+pub fn is_new_global_share(seen: &Arc<Mutex<HashSet<Hash>>>, work_hash: Hash) -> bool {
+    let mut seen = seen.lock().unwrap();
+    is_new_share(&mut seen, work_hash)
 }
 
 /// Pro-rata payout split: `distributable` is shared by weight, dropping dust below `min_payout`.
@@ -119,6 +132,8 @@ pub fn verify_share(header: &BlockHeader, share_target: &Hash) -> Result<Hash> {
     Ok(work_hash)
 }
 
+type TemplateReply = (String, Vec<Transaction>, Hash, u64, Hash, Hash, u64);
+
 pub fn make_share_target(network_target: &Hash) -> Hash {
     let prefix = u64::from_be_bytes(network_target[..8].try_into().unwrap()).max(1);
     let easier = prefix.saturating_mul(4);
@@ -149,6 +164,8 @@ pub async fn start_pool_server(
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
     let accounting = Arc::new(Mutex::new(PoolAccounting::load(&shares_path)));
+    let seen_shares = Arc::new(Mutex::new(HashSet::new()));
+    let connections = Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS));
     println!(
         "Stratum-PRLT Pool listening on {listen_addr} (shares: {})",
         shares_path.display()
@@ -156,11 +173,16 @@ pub async fn start_pool_server(
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
+                break;
+            };
             let st = Arc::clone(&state);
             let acc = Arc::clone(&accounting);
             let shares = shares_path.clone();
+            let seen = Arc::clone(&seen_shares);
             tokio::spawn(async move {
-                let _ = handle_worker(stream, st, acc, pool_addr, shares).await;
+                let _permit = permit;
+                let _ = handle_worker(stream, st, acc, pool_addr, shares, seen).await;
             });
         }
     });
@@ -174,14 +196,15 @@ async fn handle_worker(
     accounting: Arc<Mutex<PoolAccounting>>,
     pool_addr: Hash,
     shares_path: PathBuf,
+    seen_shares: Arc<Mutex<HashSet<Hash>>>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
 
     let send_template = |cached: &mut Option<(u64, Hash, u64, u64)>,
                          cached_txs: &mut Vec<Transaction>,
                          cached_target: &mut Hash|
-     -> Option<(String, Vec<Transaction>, Hash, u64, Hash, Hash)> {
+     -> Option<TemplateReply> {
         let Ok(Some((tip_h, tip_hash, _))) = state.store.tip() else {
             return None;
         };
@@ -210,6 +233,7 @@ async fn handle_worker(
                     height,
                     tip_hash,
                     merkle_root,
+                    timestamp,
                 ));
             }
         }
@@ -225,8 +249,12 @@ async fn handle_worker(
         let mut fees = 0u64;
         let mut included: Vec<Transaction> = Vec::new();
         for tx in state.mempool_snapshot_by_fee_rate() {
-            if let Ok(fee) = utxos.apply_tx(&tx, height, 0) {
-                fees = fees.saturating_add(fee);
+            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
+            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
+            if let Ok(outcome) =
+                utxos.apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
+            {
+                fees = fees.saturating_add(outcome.fee);
                 included.push(tx);
             }
         }
@@ -267,33 +295,48 @@ async fn handle_worker(
             mode: PouwMode::FallbackGemm,
         };
         let line = serde_json::to_string(&msg).ok()?;
-        Some((line, txs, network_target, height, tip_hash, merkle_root))
+        Some((
+            line,
+            txs,
+            network_target,
+            height,
+            tip_hash,
+            merkle_root,
+            timestamp,
+        ))
     };
 
     let mut current_txs: Vec<Transaction> = Vec::new();
     let mut current_net_target = [0x1fu8; 32];
-    let mut current_template: Option<(u64, Hash, Hash)> = None;
+    let mut current_template: Option<(u64, Hash, Hash, u64, Hash)> = None;
+    let mut authorized_worker: Option<String> = None;
     let mut last_flush = Instant::now();
-    let mut seen_shares: HashSet<Hash> = HashSet::new();
     // Cache the last built template; rebuilding it per share re-reads the whole
     // UTXO set, which is the pool's hottest path at high share rates.
     let mut cached: Option<(u64, Hash, u64, u64)> = None;
     let mut cached_txs: Vec<Transaction> = Vec::new();
     let mut cached_target = [0x1fu8; 32];
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Ok(Some(line)) = read_line_max(&mut reader, MAX_POOL_LINE).await {
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
             continue;
         };
         match msg {
             PoolMessage::Authorize { worker_addr_hex } => {
+                let valid = hex::decode(&worker_addr_hex)
+                    .map(|b| b.len() == 32)
+                    .unwrap_or(false);
+                if !valid {
+                    continue;
+                }
+                authorized_worker = Some(worker_addr_hex.clone());
                 println!("Pool: worker authorized {worker_addr_hex}");
-                if let Some((tmpl, txs, net_t, h, prev, merkle)) =
+                if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
                     send_template(&mut cached, &mut cached_txs, &mut cached_target)
                 {
                     current_txs = txs;
                     current_net_target = net_t;
-                    current_template = Some((h, prev, merkle));
+                    current_template = Some((h, prev, merkle, ts, net_t));
                     writer.write_all(format!("{tmpl}\n").as_bytes()).await?;
                 }
             }
@@ -301,12 +344,18 @@ async fn handle_worker(
                 worker_addr_hex,
                 header,
             } => {
-                let Some((tmpl_height, tmpl_prev, tmpl_merkle)) = current_template else {
+                let Some((tmpl_height, tmpl_prev, tmpl_merkle, tmpl_ts, tmpl_target)) =
+                    current_template
+                else {
                     continue;
                 };
-                if header.height != tmpl_height
+                if authorized_worker.as_deref() != Some(worker_addr_hex.as_str())
+                    || header.height != tmpl_height
                     || header.prev_hash != tmpl_prev
                     || header.merkle_root != tmpl_merkle
+                    || header.timestamp != tmpl_ts
+                    || header.difficulty_target != tmpl_target
+                    || !matches!(header.pouw_cert.mode, PouwMode::FallbackGemm)
                 {
                     let res = {
                         let acc = accounting.lock().unwrap();
@@ -324,7 +373,7 @@ async fn handle_worker(
                 let share_target = make_share_target(&current_net_target);
                 let res = match verify_share(&header, &share_target) {
                     Ok(work_hash) => {
-                        if !is_new_share(&mut seen_shares, work_hash) {
+                        if !is_new_global_share(&seen_shares, work_hash) {
                             // Replaying an identical header must not earn extra credit.
                             let acc = accounting.lock().unwrap();
                             PoolMessage::ShareResult {
@@ -391,12 +440,12 @@ async fn handle_worker(
                 };
                 let s = serde_json::to_string(&res)?;
                 writer.write_all(format!("{s}\n").as_bytes()).await?;
-                if let Some((tmpl, txs, net_t, h, prev, merkle)) =
+                if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
                     send_template(&mut cached, &mut cached_txs, &mut cached_target)
                 {
                     current_txs = txs;
                     current_net_target = net_t;
-                    current_template = Some((h, prev, merkle));
+                    current_template = Some((h, prev, merkle, ts, net_t));
                     writer.write_all(format!("{tmpl}\n").as_bytes()).await?;
                 }
             }
@@ -413,14 +462,14 @@ pub async fn run_pool_miner(
 ) -> Result<()> {
     let stream = AsyncTcpStream::connect(&pool_addr).await?;
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
 
     let auth = serde_json::to_string(&PoolMessage::Authorize {
         worker_addr_hex: worker_addr_hex.clone(),
     })?;
     writer.write_all(format!("{auth}\n").as_bytes()).await?;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    while let Ok(Some(line)) = read_line_max(&mut reader, MAX_POOL_LINE).await {
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
             continue;
         };
@@ -537,7 +586,7 @@ pub fn run_pool_payout(
     let mut balance = 0u64;
     for e in entries {
         let spendable = match e.output.lock {
-            OutputLock::PqcHash(_) | OutputLock::PubKeyHash(_) => true,
+            OutputLock::PqcHash(_) => true,
             OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
             _ => false,
         };
@@ -570,9 +619,14 @@ pub fn run_pool_payout(
     let mut outputs = Vec::new();
     let mut paid = 0u64;
     for (addr_hex, amount) in &payouts {
-        let addr: [u8; 32] = hex::decode(addr_hex)?
-            .try_into()
-            .map_err(|_| anyhow!("worker address must be 32 bytes hex"))?;
+        let Ok(bytes) = hex::decode(addr_hex) else {
+            eprintln!("Pool payout: skipping invalid worker address {addr_hex}");
+            continue;
+        };
+        let Ok(addr) = <[u8; 32]>::try_from(bytes) else {
+            eprintln!("Pool payout: skipping non-32-byte worker address {addr_hex}");
+            continue;
+        };
         outputs.push(TxOutput {
             amount: *amount,
             lock: OutputLock::PqcHash(addr),
@@ -692,6 +746,16 @@ mod tests {
         assert!(is_new_share(&mut seen, work), "first submission is new");
         assert!(!is_new_share(&mut seen, work), "replay must be rejected");
         assert!(is_new_share(&mut seen, [0x7bu8; 32]));
+    }
+
+    #[test]
+    fn test_replayed_share_is_rejected_across_connections() {
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let work = [0x5au8; 32];
+        assert!(is_new_global_share(&seen, work));
+        // A second connection shares the same set.
+        assert!(!is_new_global_share(&seen, work));
+        assert!(is_new_global_share(&seen, [0x5bu8; 32]));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use ml_dsa::{
     SigningKey as MlDsaSigningKey, Verifier as MlDsaVerifier, VerifyingKey as MlDsaVerifyingKey,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub type Hash = [u8; 32];
 
@@ -30,8 +30,73 @@ pub const ED25519_SUNSET_HEIGHT: u64 = 1;
 pub const ML_DSA_44_PUBKEY_BYTES: usize = 1312;
 pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2420;
 
-/// Default minimum VRAM a paid job advertises (GB).
+/// Default minimum VRAM a paid job advertises (MB).
 pub const DEFAULT_MIN_VRAM_MB: u64 = 6_000;
+
+/// Consensus bounds for a paid job that a full node may re-execute.
+pub const MAX_JOB_DIM: u32 = 64;
+pub const MAX_JOB_LAYERS: u32 = 16;
+
+/// A deterministic multi-layer INT8 compute job payload. The claim carries the
+/// payload itself, so block validity never depends on a node-local blob store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeJobPayload {
+    pub dim: u32,
+    pub layers: u32,
+    pub weights_a: Vec<i8>,
+    pub input_b: Vec<i8>,
+}
+
+impl ComputeJobPayload {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=MAX_JOB_DIM).contains(&self.dim),
+            "job dimension {} outside 1..={MAX_JOB_DIM}",
+            self.dim
+        );
+        ensure!(
+            (1..=MAX_JOB_LAYERS).contains(&self.layers),
+            "job layers {} outside 1..={MAX_JOB_LAYERS}",
+            self.layers
+        );
+        let expected = (self.dim as usize)
+            .checked_mul(self.dim as usize)
+            .ok_or_else(|| anyhow::anyhow!("job dimension overflow"))?;
+        ensure!(
+            self.weights_a.len() == expected,
+            "weights_a length {} != {}",
+            self.weights_a.len(),
+            expected
+        );
+        ensure!(
+            self.input_b.len() == expected,
+            "input_b length {} != {}",
+            self.input_b.len(),
+            expected
+        );
+        Ok(())
+    }
+
+    pub fn model_hash(&self) -> Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"PRLT-JOB-MODEL-V1");
+        h.update(&self.dim.to_le_bytes());
+        h.update(&self.layers.to_le_bytes());
+        for &v in &self.weights_a {
+            h.update(&[v as u8]);
+        }
+        *h.finalize().as_bytes()
+    }
+
+    pub fn input_hash(&self) -> Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"PRLT-JOB-INPUT-V1");
+        for &v in &self.input_b {
+            h.update(&[v as u8]);
+        }
+        *h.finalize().as_bytes()
+    }
+}
 
 /// Compute BLAKE3 hash of a public key (32-byte Ed25519 or 1312-byte ML-DSA-44).
 pub fn pubkey_hash(pubkey: &[u8]) -> Hash {
@@ -161,6 +226,10 @@ pub enum TxKind {
         /// is proved rather than asserted.
         #[serde(default)]
         layer_roots: Vec<Hash>,
+        /// The job data itself, bounded by `MAX_JOB_DIM` / `MAX_JOB_LAYERS`.
+        /// Carrying it in the claim makes verification deterministic from chain
+        /// data alone (no node-local blob dependency).
+        payload: ComputeJobPayload,
     },
     JobRefund,
     Challenge {
@@ -285,10 +354,21 @@ fn encode_kind(out: &mut Vec<u8>, kind: &TxKind) {
         TxKind::JobClaim {
             output_hash,
             layer_roots,
+            payload,
         } => {
             out.push(3);
             put_hash(out, output_hash);
             put_hashes(out, layer_roots);
+            put_u32(out, payload.dim);
+            put_u32(out, payload.layers);
+            put_u32(out, payload.weights_a.len() as u32);
+            for &v in &payload.weights_a {
+                out.push(v as u8);
+            }
+            put_u32(out, payload.input_b.len() as u32);
+            for &v in &payload.input_b {
+                out.push(v as u8);
+            }
         }
         TxKind::JobRefund => out.push(4),
         TxKind::Challenge {
@@ -503,8 +583,18 @@ impl UtxoSet {
 
         ensure!(!tx.inputs.is_empty(), "non-coinbase tx must have inputs");
         ensure!(!tx.outputs.is_empty(), "tx must have outputs");
-        if let TxKind::JobClaim { layer_roots, .. } = &tx.kind {
+        if let TxKind::JobClaim {
+            layer_roots,
+            payload,
+            ..
+        } = &tx.kind
+        {
+            payload.validate()?;
             ensure!(!layer_roots.is_empty(), "job claim must commit to layers");
+            ensure!(
+                layer_roots.len() == payload.layers as usize,
+                "job claim layer root count must equal payload layers"
+            );
             ensure!(
                 tx.inputs.len() == 1,
                 "job claim must spend exactly one escrow input"
@@ -514,6 +604,39 @@ impl UtxoSet {
             ensure!(
                 tx.inputs.len() == 2,
                 "job challenge requires the claim plus a challenger bond"
+            );
+            let claim = self
+                .entries
+                .get(&tx.inputs[0].prev_out)
+                .ok_or_else(|| anyhow::anyhow!("challenged claim output is missing"))?;
+            ensure!(
+                matches!(claim.lock, OutputLock::ChallengeLocked { .. }),
+                "challenge input 0 must be a ChallengeLocked claim"
+            );
+            let bond = self
+                .entries
+                .get(&tx.inputs[1].prev_out)
+                .ok_or_else(|| anyhow::anyhow!("challenger bond output is missing"))?;
+            ensure!(
+                matches!(
+                    bond.lock,
+                    OutputLock::PubKeyHash(_) | OutputLock::PqcHash(_)
+                ),
+                "challenge input 1 must be a spendable bond"
+            );
+            ensure!(
+                bond.amount >= MIN_CHALLENGE_BOND,
+                "challenger bond {} below minimum {MIN_CHALLENGE_BOND}",
+                bond.amount
+            );
+        }
+
+        let mut seen_inputs = HashSet::new();
+        for input in &tx.inputs {
+            ensure!(
+                seen_inputs.insert(input.prev_out),
+                "duplicate input {:?}",
+                input.prev_out
             );
         }
 
@@ -790,6 +913,15 @@ fn verify_sig(input: &TxInput, digest: &Hash, block_height: u64) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn job_payload(layers: u32) -> ComputeJobPayload {
+        ComputeJobPayload {
+            dim: 1,
+            layers,
+            weights_a: vec![1],
+            input_b: vec![1],
+        }
+    }
+
     fn coinbase(height: u64, amount: u64, addr: Hash) -> Transaction {
         Transaction {
             kind: TxKind::Coinbase { height },
@@ -851,6 +983,7 @@ mod tests {
             kind: TxKind::JobClaim {
                 output_hash: out_hash,
                 layer_roots: vec![[3; 32], out_hash],
+                payload: job_payload(2),
             },
             inputs: vec![TxInput {
                 prev_out: OutPoint {
@@ -909,6 +1042,7 @@ mod tests {
                 kind: TxKind::JobClaim {
                     output_hash: [7; 32],
                     layer_roots: vec![[7; 32]],
+                    payload: job_payload(1),
                 },
                 inputs: vec![TxInput {
                     prev_out: OutPoint {
@@ -1156,6 +1290,7 @@ mod tests {
         let err = utxos.apply_tx(&challenge, 5, 0).unwrap_err().to_string();
         assert!(err.contains("verified"), "unexpected error: {err}");
 
+        let mut two_claim_utxos = utxos.clone();
         utxos
             .apply_tx_with_fraud(&challenge, 5, 0, false, true)
             .unwrap();
@@ -1172,6 +1307,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("bond"), "unexpected error: {err}");
+
+        // A second ChallengeLocked claim cannot masquerade as the bond.
+        let mut two_claims = challenge.clone();
+        two_claims.inputs[1].prev_out = OutPoint {
+            txid: claim_tx.txid(),
+            vout: 0,
+        };
+        two_claims.sign_all(&verifier);
+        let err = two_claim_utxos
+            .apply_tx_with_fraud(&two_claims, 5, 0, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("spendable bond"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1223,6 +1371,7 @@ mod tests {
             kind: TxKind::JobClaim {
                 output_hash: [9; 32],
                 layer_roots: vec![[9; 32]],
+                payload: job_payload(1),
             },
             inputs: vec![TxInput {
                 prev_out: OutPoint {
@@ -1250,6 +1399,46 @@ mod tests {
         // After expiry succeeds
         utxos.apply_tx(&refund, 11, 0).unwrap();
         assert_eq!(utxos.balance_of(&buyer_addr), 250);
+    }
+
+    #[test]
+    fn test_duplicate_inputs_are_rejected() {
+        let mut utxos = UtxoSet::new();
+        let key = SigningKey::generate();
+        let addr = key.address();
+        let cb = coinbase(1, 1000, addr);
+        utxos.apply_tx(&cb, 1, 1000).unwrap();
+
+        let mut double_spend = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![
+                TxInput {
+                    prev_out: OutPoint {
+                        txid: cb.txid(),
+                        vout: 0,
+                    },
+                    sig_type: SigType::MlDsa44,
+                    pubkey: Vec::new(),
+                    signature: Vec::new(),
+                },
+                TxInput {
+                    prev_out: OutPoint {
+                        txid: cb.txid(),
+                        vout: 0,
+                    },
+                    sig_type: SigType::MlDsa44,
+                    pubkey: Vec::new(),
+                    signature: Vec::new(),
+                },
+            ],
+            outputs: vec![TxOutput {
+                amount: 2000,
+                lock: OutputLock::PqcHash(addr),
+            }],
+        };
+        double_spend.sign_all(&key);
+        let err = utxos.apply_tx(&double_spend, 2, 0).unwrap_err().to_string();
+        assert!(err.contains("duplicate input"), "unexpected error: {err}");
     }
 
     #[test]

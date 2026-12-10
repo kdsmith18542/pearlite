@@ -41,9 +41,9 @@ chain reset.
 | :--- | :--- |
 | Height | 0 |
 | Timestamp | `1_700_000_000` (placeholder; set to launch time for the real genesis) |
-| Genesis coinbase | 0 nacre (no premine) |
-| Genesis hash | `1e9966a794d9d71e038989bf0f556e100096a582828380cc8718543cbbee4b5e` |
-| Hosted tip at verification | height 20, hash `1df61351cb24284711769631af39368db6e3ca1359c88e20b570745f04dfc7d2` |
+| Genesis coinbase | 0 nacre to the fixed burn address `[0u8; 32]` (no premine, node-key independent) |
+| Genesis hash | `bb758951ea6f6c7991c71d26cdd3a3e9adf10e7a3bd7785bb992381a7d454eb3` |
+| Hosted tip at verification | height 19, hash `9f2adf0f9e286bfcc28ae57588fc54a82c83266f96598bb46a4e0fc160a2e8c2` |
 
 The genesis hash **will change** when the placeholder timestamp or pool address
 is replaced. Do not publish this hash as the mainnet genesis.

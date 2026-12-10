@@ -69,7 +69,7 @@ Rather than adding a full EVM/smart-contract VM, the ledger uses a **paralleliza
    * `expiry_height` (`u64`): Block height after which the buyer can reclaim funds if unfulfilled.
    * `buyer_pubkey_hash` (`[u8; 32]`): Refund recipient.
    * `min_vram_mb` (`u64`): Worker VRAM budget the buyer requires (default 6 GB).
-3. **`JobClaim`**: Miner references an unspent `JobEscrow` UTXO and commits `output_hash` plus `layer_roots` (one BLAKE3 root per layer). The chain re-executes the on-chain payload and checks every root; the escrowed amount becomes a `ChallengeLocked` miner bond for `CHALLENGE_WINDOW`, minus the 5% burn.
+3. **`JobClaim`**: Miner references an unspent `JobEscrow` UTXO and commits `output_hash`, `layer_roots` (one BLAKE3 root per layer), and the bounded `ComputeJobPayload` itself. The chain re-executes the payload and checks every root; because the data is in the transaction, validity never depends on a node-local blob store. The escrowed amount becomes a `ChallengeLocked` miner bond for exactly `CHALLENGE_WINDOW`, minus the 5% burn.
 4. **`JobRefund`**: Buyer reclaims an unfulfilled `JobEscrow` UTXO once `chain_height > expiry_height`.
 5. **`Challenge { layer, actual_output_hash }`**: A verifier names one layer, adds a `MIN_CHALLENGE_BOND`, and consensus accepts the challenge only after re-executing the payload and proving the committed layer root is wrong. A random/differing hash is not proof; an invalid challenge is rejected. The challenger receives the claim plus the bond.
 
@@ -93,6 +93,8 @@ Each block header commits to:
 ### 4.2 Chain Weight and Validation
 * Chain weight is **PoW-only**: `block_work` has no `mode` branch.
 * The block subsidy must be placed in `BlockReward` outputs with `unlock_height = height + CHALLENGE_WINDOW`; a spendable coinbase lock is rejected, so the block-challenge bond cannot be skipped.
+* `commit_block`/reorg are serialized in-process; duplicate inputs, same-block double spends, and fabricated genesis reorgs are rejected.
+* Paid-job payloads are bounded by `MAX_JOB_DIM = 64` and `MAX_JOB_LAYERS = 16` before any CPU re-execution.
 * `PaidJob` is a validated label: the header must contain exactly one `JobClaim` spending the named `job_txid` with the same `output_hash`, and the label is part of `work_seed` so a mined header cannot be relabelled.
 * Full nodes re-execute every block commitment and every job claim; light nodes (`--light-verify`) rely on the bonded `BlockChallenge` / `Challenge` games, which are proved by re-execution before a slash is applied.
 * Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`), not JSON hashing.
@@ -109,7 +111,7 @@ Each block header commits to:
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
 * **Max Supply:** `1,000,000,000` target for the decaying curve. Start at **347 PRLT/block**, halve smoothly every 2,000,000 blocks (integer fixed-point), plus a **10 PRLT/block permanent tail** (~0.5%/yr, intentionally uncapped). The decay-curve sum is pinned by `test_emission_schedule_is_integer_and_hits_1b`.
 * **Job Fees:** 95% to miner, **5% burned** in `JobClaim` (enforced in the UTXO layer).
-* **Fee Market:** 2 MB max canonical block, 10,000 txs/block, 100 job txs/block, 1 nacre/byte minimum relay, fee-rate ordering, mempool count/byte caps with eviction.
+* **Fee Market:** 2 MB max canonical block, 10,000 txs/block, 100 job txs/block (including `BlockChallenge`), 1 nacre/byte minimum relay (fraud proofs exempt), fee-rate ordering, mempool count/byte caps with eviction and post-block revalidation.
 * **Challenge Window:** `720` blocks / 12 h for block rewards and job claims; pools pay only matured outputs.
 * **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 **nacre** (the minor unit; never "grain", "satoshi", or any Pearl name).
 * **Funding:** no treasury, no premine; opt-in **1% pool fee** (`--pool-fee-bps`, default 100, operator-overridable).

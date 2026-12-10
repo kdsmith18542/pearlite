@@ -320,6 +320,12 @@ fn main() -> Result<()> {
                             kind: TxKind::JobClaim {
                                 output_hash: out_hash,
                                 layer_roots: vec![out_hash],
+                                payload: utxo::ComputeJobPayload {
+                                    dim: 1,
+                                    layers: 1,
+                                    weights_a: vec![1],
+                                    input_b: vec![1],
+                                },
                             },
                             inputs: vec![TxInput {
                                 prev_out,
@@ -460,8 +466,16 @@ fn main() -> Result<()> {
                         let mut fees = 0u64;
                         let mut included: Vec<Transaction> = Vec::new();
                         for tx in st.mempool_snapshot_by_fee_rate() {
-                            if let Ok(fee) = utxos.apply_tx(&tx, height, 0) {
-                                fees = fees.saturating_add(fee);
+                            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
+                            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
+                            if let Ok(outcome) = utxos.apply_tx_with_fraud(
+                                &tx,
+                                height,
+                                0,
+                                block_verified,
+                                job_verified,
+                            ) {
+                                fees = fees.saturating_add(outcome.fee);
                                 included.push(tx);
                             }
                         }
@@ -474,6 +488,7 @@ fn main() -> Result<()> {
                                 kind: TxKind::JobClaim {
                                     output_hash,
                                     layer_roots,
+                                    payload,
                                 },
                                 inputs: vec![TxInput {
                                     prev_out: op,

@@ -60,7 +60,7 @@ Disallowed until a separate specification and audit:
 
 ## 3. Determinism and verification
 
-- The reference implementation is `consensus::execute_compute_job_cpu`.
+- The reference implementation is `consensus::execute_compute_job_cpu`; the payload travels inside the `JobClaim` so verification does not depend on a local blob store.
 - A `JobClaim` commits to the BLAKE3 hash of every layer's `i32` output
   (`layer_roots`). The chain re-executes all layers and compares every root.
 - A `Challenge` names one layer; consensus re-executes the payload and checks

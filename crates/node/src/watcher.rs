@@ -32,7 +32,7 @@ pub fn start_challenge_watcher(
 
             for challenge in detect_block_challenges(&state, &verifier_key, &mut checked_blocks) {
                 let txid = challenge.txid();
-                match state.add_to_mempool(challenge) {
+                match state.add_verified_block_challenge(challenge) {
                     Ok(_) => println!(
                         "ChallengeWatcher: broadcast BlockChallenge tx {}",
                         hex::encode(txid)
@@ -117,7 +117,7 @@ pub fn detect_fraudulent_claims(
 
     // A challenge must put a bond at risk. Pick one spendable verifier UTXO.
     let bond = utxos.entries.iter().find_map(|(op, out)| {
-        let owned = matches!(&out.lock, OutputLock::PqcHash(h) | OutputLock::PqcHash(h) if *h == verifier_addr);
+        let owned = matches!(&out.lock, OutputLock::PubKeyHash(h) | OutputLock::PqcHash(h) if *h == verifier_addr);
         (owned && out.amount >= MIN_CHALLENGE_BOND).then_some((*op, out.amount))
     });
 
@@ -125,7 +125,6 @@ pub fn detect_fraudulent_claims(
     for (op, out) in &utxos.entries {
         let OutputLock::ChallengeLocked {
             unlock_height,
-            job_txid,
             claimed_output_hash,
             ..
         } = &out.lock
@@ -139,21 +138,24 @@ pub fn detect_fraudulent_claims(
             continue;
         };
 
-        // Match the job's escrow parameters against registered payloads.
-        let Some(payload) = find_payload_for_job(state, *job_txid) else {
-            continue;
-        };
+        // The claim carries its payload, so the watcher does not depend on the
+        // local blob registry.
         let Ok(Some((_, claim))) = state.store.get_transaction(&op.txid) else {
             continue;
         };
-        let TxKind::JobClaim { layer_roots, .. } = &claim.kind else {
+        let TxKind::JobClaim {
+            layer_roots,
+            payload,
+            ..
+        } = &claim.kind
+        else {
             continue;
         };
         let Some(layer) = layer_roots.len().checked_sub(1) else {
             continue;
         };
 
-        let (actual_output_hash, _, _) = execute_compute_job(backend, &payload);
+        let (actual_output_hash, _, _) = execute_compute_job(backend, payload);
         if actual_output_hash == *claimed_output_hash {
             continue;
         }
@@ -186,35 +188,6 @@ pub fn detect_fraudulent_claims(
         challenges.push(challenge);
     }
     challenges
-}
-
-fn find_payload_for_job(
-    state: &NodeState,
-    job_txid: utxo::Hash,
-) -> Option<pouw_miner::ComputeJobPayload> {
-    let tip_h = state.store.tip().ok().flatten()?.0;
-    for h in 0..=tip_h {
-        let Ok(Some(blk)) = state.store.get_block(h) else {
-            continue;
-        };
-        for tx in blk.txs {
-            if tx.txid() == job_txid {
-                for out in tx.outputs {
-                    if let OutputLock::JobEscrow {
-                        model_hash,
-                        input_hash,
-                        ..
-                    } = out.lock
-                    {
-                        if let Some(p) = state.get_job_payload(&model_hash, &input_hash) {
-                            return Some(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -355,6 +328,9 @@ mod tests {
         let mut checked = std::collections::HashSet::new();
         let challenges = detect_block_challenges(&state, &verifier, &mut checked);
         assert_eq!(challenges.len(), 1, "expected a block challenge");
+        state
+            .add_verified_block_challenge(challenges[0].clone())
+            .expect("verified block challenge must enter the mempool");
         assert!(matches!(
             challenges[0].kind,
             TxKind::BlockChallenge { block_height } if block_height == 1
@@ -501,6 +477,7 @@ mod tests {
                     } else {
                         vec![output_hash]
                     },
+                    payload: payload.clone(),
                 },
                 inputs: vec![TxInput {
                     prev_out: OutPoint {
@@ -536,6 +513,9 @@ mod tests {
         // Only the dishonest claim is challenged.
         let challenges = detect_fraudulent_claims(&state, &backend, &verifier);
         assert_eq!(challenges.len(), 1, "expected exactly one fraud proof");
+        state
+            .add_verified_job_challenge(challenges[0].clone())
+            .expect("verified job challenge must enter the mempool");
         let challenge = &challenges[0];
         assert!(matches!(challenge.kind, TxKind::Challenge { .. }));
         assert_eq!(

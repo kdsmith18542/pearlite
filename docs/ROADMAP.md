@@ -51,7 +51,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 **P0 — consensus bugs**
 - [x] **`PaidJob` weight removed (label kept + validated):** chain weight = PoW only; `mode`/`matrix_dim` bound into `work_seed()`; a `PaidJob` header must contain exactly one matching `JobClaim` spending `job_txid` with the same `output_hash`. Regression: `test_paid_job_relabel_is_rejected_at_commit`.
 - [x] **PQC signatures (ML-DSA-44):** `PqcHash` lock + `sig_type`, FIPS 204 verification, ML-DSA key files/wallet, Ed25519 sunset at height 1. Hashes stay BLAKE3. Tests: invalid ML-DSA and legacy Ed25519 spends rejected.
-- [x] **Proved job challenges:** `JobClaim` commits per-layer roots; the chain re-executes the on-chain payload and checks every root; a `Challenge` is accepted only after a proven layer mismatch. The claim is the miner bond and the challenger must add `MIN_CHALLENGE_BOND`; a missing payload is a consensus error. Full nodes also reject forged claims at commit; light nodes use the watcher challenge path.
+- [x] **Proved job challenges:** `JobClaim` commits per-layer roots; the chain re-executes the on-chain payload and checks every root; a `Challenge` is accepted only after a proven layer mismatch. The claim is the miner bond and the challenger must add `MIN_CHALLENGE_BOND`; the payload travels inside the claim, so verification never depends on a local blob store. Full nodes also reject forged claims at commit; light nodes use the watcher challenge path.
 - [x] **No floating point in consensus:** fixed-point integer emission (347 start, 30k ramp, 10 PRLT tail) and integer LWMA 60 with `U256`/`U512`. `grep -rn "f32\|f64" crates/consensus crates/utxo crates/storage` is empty.
 - [x] **Canonical binary encoding** for headers/txs (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`); `serde_json` remains only as a storage/transport format, never for hashing.
 - [x] **Full 256-bit targets and chain work** (`U256` work, `U512` retarget; low bytes participate in the LWMA test).
@@ -82,7 +82,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 ## Phase 3.6: Hosted Pool & Explorer (done)
 - [x] **Single-VPS deployment:** `pearlite-pool.service` on an a small VPS serving P2P `9333`, pool `9340`, public read-only RPC `9334` behind nginx, and the built-in explorer at `/`.
 - [x] **Operational hardening:** ufw (22/80/443/9333/9340), systemd restart policy, loopback-only write RPC, read-only public listener.
-- [x] **End-to-end proof:** a GTX 1080 worker mined 63 shares into the hosted pool, producing 20 blocks; `node verify` re-executed 20/20; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
+- [x] **End-to-end proof:** a GTX 1080 worker mined 64 shares into the hosted pool, producing 19 blocks; `node verify` re-executed 19/19; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
 - [ ] **TLS + domain:** planned domain **example.org** (availability checked, order pending); certbot once pointed at the host, then link the explorer from the README.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
@@ -91,7 +91,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
 - [x] **P1** closed (pool forgery, mempool/P2P limits, `Cargo.lock`/`--locked`, T1–T8).
 - [ ] Genesis parameters frozen: candidate values and the freeze checklist are in [GENESIS.md](GENESIS.md); set the launch timestamp and publish the final hash.
-- [x] `node verify` passes on the live chain (20/20 blocks re-executed); reorg/restart/pool-restart drills documented in [DRILLS.md](DRILLS.md). Repeat on the frozen genesis candidate before launch.
+- [x] `node verify` passes on the live chain (19/19 blocks re-executed); reorg/restart/pool-restart drills documented in [DRILLS.md](DRILLS.md). Repeat on the frozen genesis candidate before launch.
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.

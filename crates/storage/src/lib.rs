@@ -8,10 +8,13 @@ use consensus::{
     MAX_TXS_PER_BLOCK, MEDIAN_TIME_PAST_WINDOW, TARGET_BLOCK_TIME_SECS,
 };
 use redb::{Database, ReadableTable, TableDefinition};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet, CHALLENGE_WINDOW};
+use utxo::{
+    Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet, CHALLENGE_WINDOW,
+    MIN_CHALLENGE_BOND,
+};
 
 const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const HASH_TO_HEIGHT_TABLE: TableDefinition<&[u8; 32], u64> =
@@ -47,6 +50,10 @@ const META_UTXO_COUNT: &str = "utxo_count";
 
 pub struct ChainStore {
     db: Database,
+    /// Serializes read-validate-apply-write commits in one process. redb
+    /// serializes write transactions, but two concurrent commits that both read
+    /// the same tip would otherwise both apply different blocks at one height.
+    write_lock: std::sync::Mutex<()>,
 }
 
 impl ChainStore {
@@ -71,7 +78,10 @@ impl ChainStore {
             let _ = write_txn.open_table(UTXO_BY_ADDRESS_TABLE)?;
         }
         write_txn.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            write_lock: std::sync::Mutex::new(()),
+        })
     }
 
     /// Persist the consensus target block time (written once at genesis).
@@ -493,6 +503,7 @@ impl ChainStore {
             let TxKind::JobClaim {
                 output_hash,
                 layer_roots,
+                payload,
             } = &claim.kind
             else {
                 unreachable!()
@@ -513,16 +524,15 @@ impl ChainStore {
             else {
                 anyhow::bail!("job claim input is not a JobEscrow");
             };
-            let payload = self
-                .get_job_payload(model_hash, input_hash)?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "job payload unavailable for model {} input {} (data availability)",
-                        hex::encode(model_hash),
-                        hex::encode(input_hash)
-                    )
-                })?;
-            let execution = execute_compute_job_cpu(&payload)?;
+            ensure!(
+                payload.model_hash() == *model_hash,
+                "job claim payload model hash does not match escrow"
+            );
+            ensure!(
+                payload.input_hash() == *input_hash,
+                "job claim payload input hash does not match escrow"
+            );
+            let execution = execute_compute_job_cpu(payload)?;
             ensure!(
                 execution.output_hash == *output_hash,
                 "job claim output hash does not match re-execution"
@@ -546,11 +556,35 @@ impl ChainStore {
                 tx.inputs.len() == 2,
                 "job challenge must spend the claim and a challenger bond"
             );
+            let challenged_out = utxos
+                .entries
+                .get(&tx.inputs[0].prev_out)
+                .ok_or_else(|| anyhow::anyhow!("challenged claim output is missing"))?;
+            ensure!(
+                matches!(challenged_out.lock, OutputLock::ChallengeLocked { .. }),
+                "challenge input 0 must be a ChallengeLocked claim"
+            );
+            let bond_out = utxos
+                .entries
+                .get(&tx.inputs[1].prev_out)
+                .ok_or_else(|| anyhow::anyhow!("challenger bond output is missing"))?;
+            ensure!(
+                matches!(
+                    bond_out.lock,
+                    OutputLock::PubKeyHash(_) | OutputLock::PqcHash(_)
+                ),
+                "challenge input 1 must be a spendable bond"
+            );
+            ensure!(
+                bond_out.amount >= MIN_CHALLENGE_BOND,
+                "challenger bond below minimum {MIN_CHALLENGE_BOND}"
+            );
             let claim = lookup(&tx.inputs[0].prev_out.txid)
                 .ok_or_else(|| anyhow::anyhow!("challenge references a missing claim"))?;
             let TxKind::JobClaim {
                 output_hash,
                 layer_roots,
+                payload,
             } = &claim.kind
             else {
                 anyhow::bail!("challenge input does not reference a JobClaim");
@@ -571,10 +605,15 @@ impl ChainStore {
             else {
                 anyhow::bail!("referenced job escrow output has the wrong lock");
             };
-            let payload = self
-                .get_job_payload(model_hash, input_hash)?
-                .ok_or_else(|| anyhow::anyhow!("challenged job payload unavailable"))?;
-            let execution = execute_compute_job_cpu(&payload)?;
+            ensure!(
+                payload.model_hash() == *model_hash,
+                "challenged payload model hash does not match escrow"
+            );
+            ensure!(
+                payload.input_hash() == *input_hash,
+                "challenged payload input hash does not match escrow"
+            );
+            let execution = execute_compute_job_cpu(payload)?;
             let idx = *layer as usize;
             ensure!(
                 idx < execution.layer_roots.len(),
@@ -676,6 +715,7 @@ impl ChainStore {
 
     /// Validate and atomically commit a new tip block.
     pub fn commit_block(&self, block: &Block) -> Result<()> {
+        let _write_guard = self.write_lock.lock().unwrap();
         let tip = self.tip()?;
         let (expected_height, expected_prev, current_work) = match tip {
             None => (0, [0u8; 32], 0u128),
@@ -729,6 +769,7 @@ impl ChainStore {
                         | TxKind::JobClaim { .. }
                         | TxKind::JobRefund
                         | TxKind::Challenge { .. }
+                        | TxKind::BlockChallenge { .. }
                 )
             })
             .count();
@@ -758,7 +799,7 @@ impl ChainStore {
             );
             // The claimed target must equal the LWMA-retargeted value for this height.
             let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
-            let expected = retarget_difficulty_target(&recent, self.target_block_time()?);
+            let expected = retarget_difficulty_target(&recent, TARGET_BLOCK_TIME_SECS);
             ensure!(
                 block.header.difficulty_target == expected,
                 "difficulty target mismatch at height {expected_height}"
@@ -782,13 +823,24 @@ impl ChainStore {
         // Prove every block challenge in this block against the stored chain.
         let verified_challenges = {
             let mut verified = std::collections::HashSet::new();
+            let mut forged_by_height: HashMap<u64, bool> = HashMap::new();
             for tx in &block.txs {
                 if let TxKind::BlockChallenge { block_height } = tx.kind {
-                    let target = self.get_block(block_height)?.ok_or_else(|| {
-                        anyhow::anyhow!("block challenge references unknown height {block_height}")
-                    })?;
+                    let forged = match forged_by_height.get(&block_height) {
+                        Some(v) => *v,
+                        None => {
+                            let target = self.get_block(block_height)?.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "block challenge references unknown height {block_height}"
+                                )
+                            })?;
+                            let v = consensus::commitment_is_forged(&target.header)?;
+                            forged_by_height.insert(block_height, v);
+                            v
+                        }
+                    };
                     ensure!(
-                        consensus::commitment_is_forged(&target.header)?,
+                        forged,
                         "block challenge at height {block_height} is invalid: commitment is correct"
                     );
                     verified.insert(tx.txid());
@@ -798,27 +850,20 @@ impl ChainStore {
         };
 
         let reward = block_reward(block.header.height);
-        // Totals before applying, for incremental meta counters.
-        let spent_outputs: Vec<(OutPoint, TxOutput)> = block
-            .txs
-            .iter()
-            .flat_map(|tx| tx.inputs.iter())
-            .filter_map(|input| {
-                utxos
-                    .entries
-                    .get(&input.prev_out)
-                    .map(|o| (input.prev_out, o.clone()))
-            })
-            .collect();
+        // Snapshot only pre-existing outputs that the block spends. Outputs
+        // created and spent later in the same block were never in this map, so
+        // they are neither removed from nor double-counted in the persisted set.
+        let mut spent_map: HashMap<OutPoint, TxOutput> = HashMap::new();
+        for input in block.txs.iter().flat_map(|tx| tx.inputs.iter()) {
+            if let Some(out) = utxos.entries.get(&input.prev_out) {
+                spent_map
+                    .entry(input.prev_out)
+                    .or_insert_with(|| out.clone());
+            }
+        }
+        let spent_outputs: Vec<(OutPoint, TxOutput)> = spent_map.into_iter().collect();
         let spent_sum: u64 = spent_outputs.iter().map(|(_, o)| o.amount).sum();
-        let created_sum: u64 = block
-            .txs
-            .iter()
-            .flat_map(|tx| tx.outputs.iter())
-            .map(|o| o.amount)
-            .sum();
-        let created_count: i64 = block.txs.iter().map(|tx| tx.outputs.len() as i64).sum();
-        let spent_count: i64 = block.txs.iter().map(|tx| tx.inputs.len() as i64).sum();
+
         apply_block_txs(
             &mut utxos,
             block,
@@ -826,6 +871,25 @@ impl ChainStore {
             &verified_challenges,
             &verified_job_challenges,
         )?;
+
+        // Persist only outputs that survived the block. A same-block spend is
+        // absent from `utxos`, so it is not inserted as a phantom UTXO.
+        let mut created_outputs: Vec<(OutPoint, TxOutput)> = Vec::new();
+        for tx in &block.txs {
+            let txid = tx.txid();
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                let op = OutPoint {
+                    txid,
+                    vout: vout as u32,
+                };
+                if utxos.entries.contains_key(&op) {
+                    created_outputs.push((op, out.clone()));
+                }
+            }
+        }
+        let created_sum: u64 = created_outputs.iter().map(|(_, o)| o.amount).sum();
+        let created_count = created_outputs.len() as i64;
+        let spent_count = spent_outputs.len() as i64;
 
         let (old_supply, old_count) = self.utxo_totals()?;
         let new_supply = old_supply
@@ -871,22 +935,15 @@ impl ChainStore {
                     by_addr.remove(Self::utxo_addr_key(&addr, op).as_slice())?;
                 }
             }
-            for tx in &block.txs {
-                let txid = tx.txid();
-                for (vout, out) in tx.outputs.iter().enumerate() {
-                    let op = OutPoint {
-                        txid,
-                        vout: vout as u32,
-                    };
-                    let k = serde_json::to_vec(&op)?;
-                    let v = serde_json::to_vec(out)?;
-                    utxo_tbl.insert(k.as_slice(), v.as_slice())?;
-                    if let Some(addr) = Self::lock_address(&out.lock) {
-                        by_addr.insert(
-                            Self::utxo_addr_key(&addr, &op).as_slice(),
-                            &out.amount.to_le_bytes(),
-                        )?;
-                    }
+            for (op, out) in &created_outputs {
+                let k = serde_json::to_vec(op)?;
+                let v = serde_json::to_vec(out)?;
+                utxo_tbl.insert(k.as_slice(), v.as_slice())?;
+                if let Some(addr) = Self::lock_address(&out.lock) {
+                    by_addr.insert(
+                        Self::utxo_addr_key(&addr, op).as_slice(),
+                        &out.amount.to_le_bytes(),
+                    )?;
                 }
             }
 
@@ -906,7 +963,14 @@ impl ChainStore {
 
     /// Replace the canonical chain if `blocks` (starting from height 0) is valid and has strictly higher work.
     pub fn try_reorg_full_chain(&self, blocks: &[Block]) -> Result<bool> {
+        let _write_guard = self.write_lock.lock().unwrap();
         ensure!(!blocks.is_empty(), "cannot reorg to empty chain");
+        if let Some(stored_genesis) = self.get_block(0)? {
+            ensure!(
+                blocks[0].header.block_hash() == stored_genesis.header.block_hash(),
+                "reorg genesis mismatch: refusing a fabricated chain"
+            );
+        }
         let new_work: u128 = blocks
             .iter()
             .fold(0u128, |acc, b| acc.saturating_add(block_work(&b.header)));
@@ -920,7 +984,7 @@ impl ChainStore {
         let mut utxos = UtxoSet::new();
         let mut prev = [0u8; 32];
         let mut headers: Vec<BlockHeader> = Vec::new();
-        let target_time = self.target_block_time()?;
+        let target_time = TARGET_BLOCK_TIME_SECS;
         for (i, blk) in blocks.iter().enumerate() {
             ensure!(blk.header.height == i as u64, "non-contiguous reorg height");
             ensure!(blk.header.prev_hash == prev, "broken prev_hash in reorg");
@@ -961,6 +1025,7 @@ impl ChainStore {
                             | TxKind::JobClaim { .. }
                             | TxKind::JobRefund
                             | TxKind::Challenge { .. }
+                            | TxKind::BlockChallenge { .. }
                     )
                 })
                 .count();
@@ -1008,15 +1073,25 @@ impl ChainStore {
             )?;
             let verified_challenges = {
                 let mut verified = std::collections::HashSet::new();
+                let mut forged_by_height: HashMap<u64, bool> = HashMap::new();
                 for tx in &blk.txs {
                     if let TxKind::BlockChallenge { block_height } = tx.kind {
-                        let target = blocks.get(block_height as usize).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "block challenge references unknown height {block_height}"
-                            )
-                        })?;
+                        let forged = match forged_by_height.get(&block_height) {
+                            Some(v) => *v,
+                            None => {
+                                let target =
+                                    blocks.get(block_height as usize).ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                        "block challenge references unknown height {block_height}"
+                                    )
+                                    })?;
+                                let v = consensus::commitment_is_forged(&target.header)?;
+                                forged_by_height.insert(block_height, v);
+                                v
+                            }
+                        };
                         ensure!(
-                            consensus::commitment_is_forged(&target.header)?,
+                            forged,
                             "block challenge at height {block_height} is invalid: commitment is correct"
                         );
                         verified.insert(tx.txid());
@@ -1513,6 +1588,177 @@ mod tests {
     }
 
     #[test]
+    fn test_same_block_spend_does_not_leave_a_phantom_utxo() {
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_same_block_test_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+
+        let key_a = SigningKey::generate();
+        let key_b = SigningKey::generate();
+        let addr_a = key_a.address();
+        let addr_b = key_b.address();
+        let addr_c = [0xc3u8; 32];
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a);
+        store.commit_block(&genesis).unwrap();
+        let t1 = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let funding = build_block_to(1, genesis.header.block_hash(), t1, 1_700_000_060, addr_a);
+        store.commit_block(&funding).unwrap();
+
+        let funding_out = OutPoint {
+            txid: funding.txs[0].txid(),
+            vout: 0,
+        };
+        let funding_amount = funding.txs[0].outputs[0].amount;
+        let mut tx1 = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: funding_out,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                amount: 1_000,
+                lock: OutputLock::PqcHash(addr_b),
+            }],
+        };
+        tx1.sign_all(&key_a);
+        let out1 = OutPoint {
+            txid: tx1.txid(),
+            vout: 0,
+        };
+
+        let mut tx2 = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: out1,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                amount: 900,
+                lock: OutputLock::PqcHash(addr_c),
+            }],
+        };
+        tx2.sign_all(&key_b);
+
+        let target = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let block = build_block_with_txs(
+            2,
+            funding.header.block_hash(),
+            target,
+            1_700_000_120,
+            vec![tx1, tx2],
+        );
+        store.commit_block(&block).unwrap();
+
+        let utxos = store.load_utxo_set().unwrap();
+        assert!(
+            !utxos.entries.contains_key(&out1),
+            "same-block-spent output must not persist"
+        );
+        assert_eq!(utxos.balance_of(&addr_b), 0);
+        assert_eq!(utxos.balance_of(&addr_c), 900);
+        let (supply, count) = store.utxo_totals().unwrap();
+        assert_eq!(
+            supply,
+            utxos.entries.values().map(|o| o.amount).sum::<u64>()
+        );
+        assert_eq!(count, utxos.entries.len() as u64);
+        assert_eq!(funding_amount, block_reward(1));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_concurrent_commits_are_serialized() {
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_concurrent_commit_test_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = std::sync::Arc::new(ChainStore::open(&path).unwrap());
+        store.set_target_block_time(60).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, [1u8; 32]);
+        store.commit_block(&genesis).unwrap();
+        let target = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let a = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            target,
+            1_700_000_060,
+            [2u8; 32],
+        );
+        let b = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            target,
+            1_700_000_061,
+            [3u8; 32],
+        );
+
+        let sa = std::sync::Arc::clone(&store);
+        let sb = std::sync::Arc::clone(&store);
+        let ta = std::thread::spawn(move || sa.commit_block(&a));
+        let tb = std::thread::spawn(move || sb.commit_block(&b));
+        let ra = ta.join().unwrap();
+        let rb = tb.join().unwrap();
+        assert!(
+            ra.is_ok() ^ rb.is_ok(),
+            "exactly one concurrent block at a height must commit"
+        );
+        assert_eq!(store.tip().unwrap().unwrap().0, 1);
+        let utxos = store.load_utxo_set().unwrap();
+        let (supply, count) = store.utxo_totals().unwrap();
+        assert_eq!(
+            supply,
+            utxos.entries.values().map(|o| o.amount).sum::<u64>()
+        );
+        assert_eq!(count, utxos.entries.len() as u64);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reorg_rejects_a_fabricated_genesis() {
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_fake_genesis_test_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, [1u8; 32]);
+        store.commit_block(&genesis).unwrap();
+
+        // A zero target saturates chain work at u128::MAX; it must not be able to
+        // replace the real genesis just by claiming more work.
+        let fake = build_block_to(0, [0u8; 32], [0u8; 32], 1_700_000_001, [2u8; 32]);
+        let err = store.try_reorg_full_chain(&[fake]).unwrap_err().to_string();
+        assert!(err.contains("genesis mismatch"), "unexpected error: {err}");
+        assert_eq!(store.tip().unwrap().unwrap().1, genesis.header.block_hash());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_reorg_to_heavier_chain_rebuilds_utxos_and_indexes() {
         let path =
             std::env::temp_dir().join(format!("pearlite_reorg_test_{}.redb", std::process::id()));
@@ -1563,6 +1809,129 @@ mod tests {
                 .sum::<u64>()
         );
         assert_eq!(store.balance_of(&addr_a).unwrap(), 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_job_claim_is_verified_from_the_payload_in_the_tx() {
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_claim_payload_test_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+
+        let buyer = SigningKey::generate();
+        let miner = SigningKey::generate();
+        let buyer_addr = buyer.address();
+        let miner_addr = miner.address();
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, buyer_addr);
+        store.commit_block(&genesis).unwrap();
+        let t1 = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let funding = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            t1,
+            1_700_000_060,
+            buyer_addr,
+        );
+        store.commit_block(&funding).unwrap();
+        let funding_op = OutPoint {
+            txid: funding.txs[0].txid(),
+            vout: 0,
+        };
+        let funding_amount = funding.txs[0].outputs[0].amount;
+
+        let payload = ComputeJobPayload {
+            dim: 4,
+            layers: 1,
+            weights_a: (0..16).map(|v| v as i8 - 8).collect(),
+            input_b: (0..16).map(|v| 8 - v as i8).collect(),
+        };
+        let execution = execute_compute_job_cpu(&payload).unwrap();
+
+        let mut escrow = Transaction {
+            kind: TxKind::JobEscrow,
+            inputs: vec![TxInput {
+                prev_out: funding_op,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![
+                TxOutput {
+                    amount: 10_000,
+                    lock: OutputLock::JobEscrow {
+                        model_hash: payload.model_hash(),
+                        input_hash: payload.input_hash(),
+                        work_units: 128,
+                        expiry_height: 100,
+                        buyer_pubkey_hash: buyer_addr,
+                        min_vram_mb: utxo::DEFAULT_MIN_VRAM_MB,
+                    },
+                },
+                TxOutput {
+                    amount: funding_amount - 10_000 - 1,
+                    lock: OutputLock::PqcHash(buyer_addr),
+                },
+            ],
+        };
+        escrow.sign_all(&buyer);
+        let t2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let escrow_block = build_block_with_txs(
+            2,
+            funding.header.block_hash(),
+            t2,
+            1_700_000_120,
+            vec![escrow.clone()],
+        );
+        store.commit_block(&escrow_block).unwrap();
+
+        let claim_height = 3;
+        let mut claim = Transaction {
+            kind: TxKind::JobClaim {
+                output_hash: execution.output_hash,
+                layer_roots: execution.layer_roots.clone(),
+                payload: payload.clone(),
+            },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: escrow.txid(),
+                    vout: 0,
+                },
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                amount: 9_500,
+                lock: OutputLock::ChallengeLocked {
+                    miner_pubkey_hash: miner_addr,
+                    unlock_height: claim_height + CHALLENGE_WINDOW,
+                    job_txid: escrow.txid(),
+                    claimed_output_hash: execution.output_hash,
+                },
+            }],
+        };
+        claim.sign_all(&miner);
+
+        // Deliberately do NOT call `put_job_payload`: the claim carries the data.
+        let t3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let claim_block = build_block_with_txs(
+            claim_height,
+            escrow_block.header.block_hash(),
+            t3,
+            1_700_000_180,
+            vec![claim],
+        );
+        store.commit_block(&claim_block).unwrap();
+        assert_eq!(store.tip().unwrap().unwrap().0, claim_height);
 
         let _ = std::fs::remove_file(&path);
     }

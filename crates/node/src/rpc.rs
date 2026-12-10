@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use utxo::{Hash, OutputLock, Transaction};
 
 #[derive(Deserialize)]
@@ -52,10 +53,15 @@ async fn start_rpc_with_mode(
         }
     );
 
+    let connections = Arc::new(Semaphore::new(MAX_RPC_CONNECTIONS));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
+                break;
+            };
             let st = Arc::clone(&state);
             tokio::spawn(async move {
+                let _permit = permit;
                 let _ = handle_http(stream, st, allow_writes).await;
             });
         }
@@ -64,8 +70,11 @@ async fn start_rpc_with_mode(
     Ok(())
 }
 
-/// Largest accepted HTTP body (model payloads / blobs travel inline over devnet RPC).
-const MAX_RPC_BODY: usize = 32 * 1024 * 1024;
+/// Largest accepted HTTP body. Job payloads are ≤ ~16 KiB; larger blobs should
+/// be chunked rather than sent as one request.
+const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
+/// Maximum concurrent HTTP connections per listener.
+const MAX_RPC_CONNECTIONS: usize = 128;
 
 /// Self-contained explorer UI served at `GET /`.
 const EXPLORER_HTML: &str = include_str!("explorer.html");
@@ -246,7 +255,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, is_local: bool) -> R
                 .get_block(height)?
                 .ok_or_else(|| anyhow::anyhow!("tip block missing"))?;
             let expected_attempts = consensus::target_to_work(&block.header.difficulty_target);
-            let secs = state.store.target_block_time()?.max(1) as u128;
+            let secs = consensus::TARGET_BLOCK_TIME_SECS.max(1) as u128;
             let hashps = expected_attempts / secs;
             Ok(json!({
                 "hashps": hashps.to_string(),

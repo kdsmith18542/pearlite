@@ -1,6 +1,6 @@
 # Operational Drills (current chain)
 
-Status: **drilled on the 20-block hosted chain (2026-12-10)**. Repeat every
+Status: **drilled on the 19-block hosted chain (2026-12-10)**. Repeat every
 drill against the frozen genesis candidate before the public testnet.
 
 ## 1. Full-chain verification
@@ -11,7 +11,7 @@ sudo systemctl stop pearlite-pool
 sudo systemctl start pearlite-pool
 ```
 
-Observed: `OK: 20 block certificates fully re-executed and matched their
+Observed: `OK: 19 block certificates fully re-executed and matched their
 commitments.` The verifier is CPU-only on the VPS and exits non-zero on the
 first mismatch.
 

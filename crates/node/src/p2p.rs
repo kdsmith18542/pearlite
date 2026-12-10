@@ -12,18 +12,21 @@ pub const MAX_PEERS: usize = 64;
 pub const MAX_P2P_LINE: usize = 16 * 1024 * 1024;
 /// Per-peer message budget per second (burst included).
 pub const MAX_PEER_MSGS_PER_SEC: u32 = 64;
+/// Maximum blocks returned in one sync response.
+pub const MAX_SYNC_BLOCKS: u64 = 2_000;
 
 /// Read one newline-delimited message, refusing to buffer more than `max` bytes.
-async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+pub(crate) async fn read_line_max<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
+    max: usize,
 ) -> std::io::Result<Option<String>> {
     let mut buf: Vec<u8> = Vec::new();
-    let mut limited = reader.take(MAX_P2P_LINE as u64 + 1);
+    let mut limited = reader.take(max as u64 + 1);
     let n = limited.read_until(b'\n', &mut buf).await?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > MAX_P2P_LINE {
+    if buf.len() > max {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "p2p message too large",
@@ -33,6 +36,12 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         buf.pop();
     }
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    read_line_max(reader, MAX_P2P_LINE).await
 }
 
 pub async fn start_p2p(
@@ -93,7 +102,7 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                 match line_res {
                     Ok(Some(line)) => {
                         // Reject oversized NewTx before JSON deserialization.
-                        if line.contains("\"NewTx\"") && line.len() > MAX_TX_BYTES + 256 {
+                        if line.contains("NewTx") && line.len() > MAX_TX_BYTES + 256 {
                             continue;
                         }
                         if rate_window.elapsed() >= Duration::from_secs(1) {
@@ -120,9 +129,14 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                 P2pMessage::GetBlocks { from_height } => {
                                     let tip_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
                                     let mut blocks = Vec::new();
-                                    for h in from_height..=tip_h {
-                                        if let Ok(Some(b)) = state.store.get_block(h) {
-                                            blocks.push(b);
+                                    if from_height <= tip_h {
+                                        let last = from_height
+                                            .saturating_add(MAX_SYNC_BLOCKS.saturating_sub(1))
+                                            .min(tip_h);
+                                        for h in from_height..=last {
+                                            if let Ok(Some(b)) = state.store.get_block(h) {
+                                                blocks.push(b);
+                                            }
                                         }
                                     }
                                     if let Ok(s) = serde_json::to_string(&P2pMessage::Blocks(blocks)) {
@@ -180,7 +194,9 @@ fn apply_received_blocks(state: &NodeState, blocks: &[Block]) {
         return;
     }
     if blocks[0].header.height == 0 {
-        let _ = state.store.try_reorg_full_chain(blocks);
+        if state.store.try_reorg_full_chain(blocks).unwrap_or(false) {
+            state.revalidate_mempool();
+        }
     } else {
         for blk in blocks {
             if state.store.commit_block(blk).is_err() {

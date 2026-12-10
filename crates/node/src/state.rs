@@ -29,6 +29,8 @@ pub const MAX_TX_BYTES: usize = 100_000;
 pub const MAX_MEMPOOL_TXS: usize = 10_000;
 /// Mempool byte ceiling (canonical encoding).
 pub const MAX_MEMPOOL_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum distinct job payloads retained on disk.
+pub const MAX_JOB_PAYLOADS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy)]
 struct MempoolMeta {
@@ -77,7 +79,7 @@ impl NodeState {
         })
     }
 
-    pub fn ensure_genesis(&self, genesis_addr: Hash) -> Result<()> {
+    pub fn ensure_genesis(&self, _genesis_addr: Hash) -> Result<()> {
         if self.store.tip()?.is_some() {
             return Ok(());
         }
@@ -85,12 +87,14 @@ impl NodeState {
             .set_target_block_time(self.target_block_time_secs)?;
         let mut easy = [0xffu8; 32];
         easy[0] = 0x1f;
+        // Genesis is chain data, not node-local: the zero-value coinbase uses a
+        // fixed burn address so every node computes the same genesis hash.
         let cb = Transaction {
             kind: TxKind::Coinbase { height: 0 },
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(0),
-                lock: OutputLock::PqcHash(genesis_addr),
+                lock: OutputLock::PqcHash([0u8; 32]),
             }],
         };
         let genesis = Block {
@@ -119,22 +123,33 @@ impl NodeState {
         let headers = self.store.recent_headers(LWMA_WINDOW + 1)?;
         Ok(retarget_difficulty_target(
             &headers,
-            self.target_block_time_secs,
+            consensus::TARGET_BLOCK_TIME_SECS,
         ))
     }
 
     pub fn add_to_mempool(&self, tx: Transaction) -> Result<Hash> {
-        self.insert_mempool_tx(tx, false)
+        self.insert_mempool_tx(tx, false, false)
     }
 
     /// Insert a job-fraud challenge that the watcher has already proved by
     /// re-executing the claim. Ordinary mempool validation cannot prove fraud
     /// without the job payload, so this is the only path that accepts one.
     pub fn add_verified_job_challenge(&self, tx: Transaction) -> Result<Hash> {
-        self.insert_mempool_tx(tx, true)
+        self.insert_mempool_tx(tx, false, true)
     }
 
-    fn insert_mempool_tx(&self, tx: Transaction, job_fraud_verified: bool) -> Result<Hash> {
+    /// Insert a block-fraud proof that the watcher has already verified by
+    /// re-executing the challenged block.
+    pub fn add_verified_block_challenge(&self, tx: Transaction) -> Result<Hash> {
+        self.insert_mempool_tx(tx, true, false)
+    }
+
+    fn insert_mempool_tx(
+        &self,
+        tx: Transaction,
+        block_fraud_verified: bool,
+        job_fraud_verified: bool,
+    ) -> Result<Hash> {
         let txid = tx.txid();
         let size = tx.canonical_size() as u64;
         anyhow::ensure!(size > 0, "empty transaction");
@@ -153,16 +168,24 @@ impl NodeState {
         // Validate against the chain plus every mempool tx, so conflicting
         // spends of the same outpoint cannot both enter the pool.
         for existing in pool.iter() {
+            let existing_block = matches!(existing.kind, TxKind::BlockChallenge { .. });
             let existing_job = matches!(existing.kind, TxKind::Challenge { .. });
-            utxos.apply_tx_with_fraud(existing, height, 0, false, existing_job)?;
+            utxos.apply_tx_with_fraud(existing, height, 0, existing_block, existing_job)?;
         }
-        let outcome = utxos.apply_tx_with_fraud(&tx, height, 0, false, job_fraud_verified)?;
+        let outcome =
+            utxos.apply_tx_with_fraud(&tx, height, 0, block_fraud_verified, job_fraud_verified)?;
         let paid = outcome.fee.saturating_add(outcome.burned);
-        let min_fee = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
-        anyhow::ensure!(
-            paid >= min_fee,
-            "relay fee {paid} below {min_fee} (1 nacre/byte)"
+        let is_fraud_proof = matches!(
+            tx.kind,
+            TxKind::Challenge { .. } | TxKind::BlockChallenge { .. }
         );
+        if !is_fraud_proof {
+            let min_fee = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+            anyhow::ensure!(
+                paid >= min_fee,
+                "relay fee {paid} below {min_fee} (1 nacre/byte)"
+            );
+        }
 
         let mut meta = self.mempool_meta.lock().unwrap();
         let mut bytes = self.mempool_bytes.load(Ordering::Relaxed);
@@ -236,6 +259,54 @@ impl NodeState {
         if changed {
             self.bump_mempool_revision();
         }
+        self.revalidate_mempool();
+    }
+
+    /// Re-apply every mempool tx against the current chain tip and drop any that
+    /// no longer validate (orphaned children, reorg conflicts, spent parents).
+    /// Without this, one orphan makes every later insertion fail.
+    pub fn revalidate_mempool(&self) {
+        let Ok(mut utxos) = self.store.load_utxo_set() else {
+            return;
+        };
+        let height = self
+            .store
+            .tip()
+            .ok()
+            .flatten()
+            .map(|(h, _, _)| h + 1)
+            .unwrap_or(1);
+        let mut pool = self.mempool.lock().unwrap();
+        let mut meta = self.mempool_meta.lock().unwrap();
+        let mut kept = Vec::with_capacity(pool.len());
+        let mut bytes = 0u64;
+        for tx in pool.drain(..) {
+            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
+            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
+            if utxos
+                .apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
+                .is_ok()
+            {
+                let txid = tx.txid();
+                let size = meta
+                    .get(&txid)
+                    .map(|m| m.size)
+                    .unwrap_or_else(|| tx.canonical_size() as u64);
+                meta.entry(txid).or_insert(MempoolMeta { size, fee: 0 });
+                bytes = bytes.saturating_add(size);
+                kept.push(tx);
+            } else {
+                meta.remove(&tx.txid());
+            }
+        }
+        let changed = kept.len() != pool.len();
+        *pool = kept;
+        self.mempool_bytes.store(bytes, Ordering::Relaxed);
+        drop(meta);
+        drop(pool);
+        if changed {
+            self.bump_mempool_revision();
+        }
     }
 
     #[allow(dead_code)]
@@ -277,8 +348,16 @@ impl NodeState {
         payload: ComputeJobPayload,
         gossip: bool,
     ) -> Result<(Hash, Hash)> {
+        payload.validate()?;
         let model_hash = payload.model_hash();
         let input_hash = payload.input_hash();
+        let existing = self
+            .store
+            .get_job_index(&model_hash, &input_hash)?
+            .is_some();
+        if !existing && self.store.list_job_index()?.len() >= MAX_JOB_PAYLOADS {
+            anyhow::bail!("job payload registry is full ({MAX_JOB_PAYLOADS} entries)");
+        }
         let bytes = serde_json::to_vec(&payload)?;
         // Keep the content-addressed blob for large model distribution, and the
         // redb copy so consensus can prove claims without the blob directory.
@@ -362,7 +441,8 @@ mod tests {
 
         let key = SigningKey::generate();
         let addr = key.address();
-        let other = SigningKey::generate().address();
+        let other_key = SigningKey::generate();
+        let other = other_key.address();
 
         let state = NodeState::new(store, blobs, 60);
         state.store.set_coinbase_bond_required(false).unwrap();
@@ -417,10 +497,22 @@ mod tests {
 
         // First spend enters the pool; the conflicting second spend must be rejected.
         state.add_to_mempool(tx1.clone()).unwrap();
+        // A child of the mempool parent must also become an orphan if the parent
+        // is mined alone.
+        let child = transfer(
+            OutPoint {
+                txid: tx1.txid(),
+                vout: 0,
+            },
+            output.amount / 8,
+            &other_key,
+            addr,
+        );
+        state.add_to_mempool(child).unwrap();
         assert!(state.add_to_mempool(tx2.clone()).is_err());
-        assert_eq!(state.mempool_snapshot().len(), 1);
+        assert_eq!(state.mempool_snapshot().len(), 2);
 
-        // A block including tx1 clears it from the pool.
+        // A block including tx1 clears it and the orphaned child from the pool.
         let genesis = state.store.get_block(0).unwrap().unwrap();
         state.on_block_committed(&Block {
             header: genesis.header.clone(),
@@ -437,6 +529,33 @@ mod tests {
         assert!(state.mempool_snapshot().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_genesis_is_identical_across_node_keys() {
+        let root =
+            std::env::temp_dir().join(format!("pearlite_genesis_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let make = |name: &str, key: &SigningKey| {
+            let dir = root.join(name);
+            let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+            let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+            let state = NodeState::new(store, blobs, 60);
+            state.ensure_genesis(key.address()).unwrap();
+            state
+                .store
+                .get_block(0)
+                .unwrap()
+                .unwrap()
+                .header
+                .block_hash()
+        };
+        let a = make("a", &SigningKey::generate());
+        let b = make("b", &SigningKey::generate());
+        assert_eq!(a, b, "genesis must not depend on the local node key");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

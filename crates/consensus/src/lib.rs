@@ -3,6 +3,8 @@ use primitive_types::{U256, U512};
 use serde::{Deserialize, Serialize};
 use utxo::{canonical_tx_bytes, Hash, Transaction};
 
+pub use utxo::ComputeJobPayload;
+
 pub use utxo::CHALLENGE_WINDOW;
 
 pub const SPOT_CHECK_COUNT: usize = 8;
@@ -513,56 +515,6 @@ pub fn retarget_difficulty_target(
     out
 }
 
-/// A deterministic multi-layer INT8 compute job payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComputeJobPayload {
-    pub dim: u32,
-    pub layers: u32,
-    pub weights_a: Vec<i8>,
-    pub input_b: Vec<i8>,
-}
-
-impl ComputeJobPayload {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(self.dim > 0, "job dimension must be non-zero");
-        ensure!(self.layers > 0, "job must have at least one layer");
-        let expected = (self.dim as usize)
-            .checked_mul(self.dim as usize)
-            .ok_or_else(|| anyhow::anyhow!("job dimension overflow"))?;
-        ensure!(
-            self.weights_a.len() == expected,
-            "weights_a length {} != {}",
-            self.weights_a.len(),
-            expected
-        );
-        ensure!(
-            self.input_b.len() == expected,
-            "input_b length {} != {}",
-            self.input_b.len(),
-            expected
-        );
-        Ok(())
-    }
-
-    pub fn model_hash(&self) -> Hash {
-        let mut h = blake3::Hasher::new();
-        h.update(b"PRLT-JOB-MODEL-V1");
-        h.update(&self.dim.to_le_bytes());
-        h.update(&self.layers.to_le_bytes());
-        let bytes: Vec<u8> = self.weights_a.iter().map(|&v| v as u8).collect();
-        h.update(&bytes);
-        *h.finalize().as_bytes()
-    }
-
-    pub fn input_hash(&self) -> Hash {
-        let mut h = blake3::Hasher::new();
-        h.update(b"PRLT-JOB-INPUT-V1");
-        let bytes: Vec<u8> = self.input_b.iter().map(|&v| v as u8).collect();
-        h.update(&bytes);
-        *h.finalize().as_bytes()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobExecution {
     pub output_hash: Hash,
@@ -771,6 +723,33 @@ mod tests {
         let working_set = n * n * 2 // two INT8 matrices
             + n * n * 4; // INT32 output
         assert!(working_set <= MAX_MINING_WORKING_SET_BYTES);
+    }
+
+    #[test]
+    fn test_job_payload_bounds_are_enforced() {
+        let too_many_layers = ComputeJobPayload {
+            dim: 1,
+            layers: utxo::MAX_JOB_LAYERS + 1,
+            weights_a: vec![1],
+            input_b: vec![1],
+        };
+        assert!(too_many_layers.validate().is_err());
+
+        let too_wide = ComputeJobPayload {
+            dim: utxo::MAX_JOB_DIM + 1,
+            layers: 1,
+            weights_a: vec![1; ((utxo::MAX_JOB_DIM + 1) * (utxo::MAX_JOB_DIM + 1)) as usize],
+            input_b: vec![1; ((utxo::MAX_JOB_DIM + 1) * (utxo::MAX_JOB_DIM + 1)) as usize],
+        };
+        assert!(too_wide.validate().is_err());
+
+        let valid = ComputeJobPayload {
+            dim: 1,
+            layers: 1,
+            weights_a: vec![1],
+            input_b: vec![1],
+        };
+        assert!(valid.validate().is_ok());
     }
 
     #[test]
