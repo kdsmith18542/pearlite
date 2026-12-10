@@ -239,7 +239,7 @@ impl ComputeBackend {
                         encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, &bufs.bind_group, &[]);
-                    let wg = dim.div_ceil(16);
+                    let wg = dim.div_ceil(64);
                     pass.dispatch_workgroups(wg, wg, 1);
                 }
                 encoder.copy_buffer_to_buffer(&bufs.c, 0, &bufs.staging, 0, out_size);
@@ -453,6 +453,9 @@ mod tests {
         assert!(run_benchmark(&backend, 32, 1).bit_exact_cpu_match);
         // Non-multiple of 16 tile size
         assert!(run_benchmark(&backend, 37, 1).bit_exact_cpu_match);
+        // Ragged edges across multiple 64-wide workgroup blocks
+        assert!(run_benchmark(&backend, 65, 1).bit_exact_cpu_match);
+        assert!(run_benchmark(&backend, 100, 1).bit_exact_cpu_match);
     }
 
     #[test]

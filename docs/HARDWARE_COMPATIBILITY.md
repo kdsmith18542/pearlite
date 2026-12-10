@@ -17,7 +17,7 @@ A primary goal of this project is **avoiding Pearl v4's hardware lock-in** (wher
 ## Pascal (`GTX 10-series`) Compatibility Review
 * **Recommended Backend:** `wgpu` over **Vulkan** (no CUDA toolkit required; standard NVIDIA driver works out of the box).
 * **Kernel Fit:** The 16×16 shared-memory tiled WGSL kernel (`256` threads/workgroup, `2 KB` workgroup shared memory) fits comfortably within Pascal's `1024`-thread workgroup limit and `48 KB` SM shared memory.
-* **Observed Baseline (`GTX 1080`, Vulkan):** `87.095 GOPS` at `256×256` (100 iters), `129.925 GOPS` at `512×512` (20 iters), **100% bit-exact CPU match**. Reusable GPU buffers (allocated once per matrix dimension) removed per-nonce allocation overhead, a ~6-14× improvement over the initial `9.204 GOPS` kernel.
+* **Observed Baseline (`GTX 1080`, Vulkan):** `113.544 GOPS` at `256×256` (100 iters), `269.638 GOPS` at `512×512` (20 iters), **100% bit-exact CPU match**. Reusable GPU buffers (allocated once per matrix dimension) removed per-nonce allocation overhead; 4×4 register blocking per thread (64×64 output block) cut shared-memory traffic. Together that is a ~29× improvement over the initial `9.204 GOPS` kernel.
 * **Recommended Devnet/Test Parameters:** Use `--dim 64` or `--dim 128` for fast block times without triggering GPU driver timeouts.
 
 ## Mining Throughput vs. "Hash Rate"
@@ -27,10 +27,10 @@ Each mining nonce costs one `dim³` GEMM (`2 · dim³` integer ops), so nonce ra
 
 | Matrix dim | GEMM throughput | Approx. nonces/s |
 | :--- | :--- | :--- |
-| `64` | `~6.5 GOPS` | `~7,000` (measured end-to-end on GTX 1080) |
+| `64` | `~5.1 GOPS` | `~5,900` (measured end-to-end on GTX 1080) |
 | `128` | `~30 GOPS` | `~7,200` |
-| `256` | `~87 GOPS` | `~2,600` |
-| `512` | `~130 GOPS` | `~500` |
+| `256` | `~114 GOPS` | `~3,400` |
+| `512` | `~270 GOPS` | `~1,000` |
 
 A comparison with Pearl's `13-14 TH/s` on the same card is **not apples-to-apples**: that figure is denominated in Pearl's own PoW unit, while ours is denominated in INT8 tensor work. The GTX 1080's Pascal `dp4a` INT8 hardware can reach tens of TOPS with a specialized kernel, so the portable WGSL baseline still has large headroom (dot4 packed math, register blocking, larger tiles).
 

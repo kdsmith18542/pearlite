@@ -21,7 +21,7 @@
 - [x] **Job-Priority Block Weight:** `consensus::block_work` gives `PaidJob` blocks a 2× work-credit bonus over `FallbackGemm`, so verified AI compute is preferred under the heaviest-work rule.
 
 ## Phase 3: GPU Kernel Optimization & Pool Ecosystem
-- [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling in `gemm_int8.wgsl` with reusable GPU buffers (`87.095 GOPS` at 256×256, `129.925 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
+- [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling with 4×4 register blocking per thread (64×64 output block) and reusable GPU buffers (`113.544 GOPS` at 256×256, `269.638 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
 - [x] **4× `i8` Packing (`extractBits`):** Matrices upload as packed `u32` words (4× `i8` each) and are unpacked in-kernel.
 - [ ] **Optional CUDA/ROCm Backends:** Further throughput gains via `cudarc` / ROCm behind feature flags.
 - [x] **Stratum-PoUW Pool Protocol:** Pool server (`node pool`) + worker miner (`node pool-mine`) in `crates/node/src/pool.rs` with work-template validation, share accounting, and block submission.

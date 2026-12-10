@@ -7,10 +7,13 @@ struct Params {
 @group(0) @binding(2) var<storage, read> mat_b: array<u32>;
 @group(0) @binding(3) var<storage, read_write> mat_c: array<i32>;
 
-const TILE: u32 = 16u;
+// Workgroup computes a BLOCK x BLOCK output tile: 16 x 16 threads, each thread
+// produces a 4 x 4 sub-tile (4 x 4 = 16 accumulators) to maximize shared-memory reuse.
+const BLOCK: u32 = 64u;
+const KTILE: u32 = 16u;
 
-var<workgroup> tile_a: array<i32, 256>;
-var<workgroup> tile_b: array<i32, 256>;
+var<workgroup> tile_a: array<i32, 1024>; // [BLOCK][KTILE]
+var<workgroup> tile_b: array<i32, 1024>; // [KTILE][BLOCK]
 
 fn read_packed_a(idx: u32) -> i32 {
     let word = mat_a[idx >> 2u];
@@ -24,46 +27,96 @@ fn read_packed_b(idx: u32) -> i32 {
     return extractBits(i32(word), shift, 8u);
 }
 
+fn store4(row: u32, col: u32, n: u32, acc: vec4<i32>) {
+    // `acc` holds four consecutive rows for a single output column.
+    if (col < n) {
+        if (row < n) {
+            mat_c[row * n + col] = acc.x;
+        }
+        if (row + 1u < n) {
+            mat_c[(row + 1u) * n + col] = acc.y;
+        }
+        if (row + 2u < n) {
+            mat_c[(row + 2u) * n + col] = acc.z;
+        }
+        if (row + 3u < n) {
+            mat_c[(row + 3u) * n + col] = acc.w;
+        }
+    }
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let row = gid.x;
-    let col = gid.y;
-    let lr = lid.x;
-    let lc = lid.y;
     let n = params.dim;
+    let tid = lid.y * 16u + lid.x;
+    let row0 = wid.y * BLOCK;
+    let col0 = wid.x * BLOCK;
+    let base_r = row0 + lid.y * 4u;
+    let base_c = col0 + lid.x * 4u;
 
-    var acc: i32 = 0;
-    let num_tiles = (n + TILE - 1u) / TILE;
+    var acc0 = vec4<i32>(0);
+    var acc1 = vec4<i32>(0);
+    var acc2 = vec4<i32>(0);
+    var acc3 = vec4<i32>(0);
+
+    let num_tiles = (n + KTILE - 1u) / KTILE;
 
     for (var t: u32 = 0u; t < num_tiles; t = t + 1u) {
-        let a_col = t * TILE + lc;
-        let b_row = t * TILE + lr;
+        let k0 = t * KTILE;
 
-        if (row < n && a_col < n) {
-            tile_a[lr * TILE + lc] = read_packed_a(row * n + a_col);
-        } else {
-            tile_a[lr * TILE + lc] = 0;
+        // Cooperative load of the A (BLOCK x KTILE) and B (KTILE x BLOCK) panels.
+        for (var idx = tid; idx < 1024u; idx = idx + 256u) {
+            let r = idx / KTILE;
+            let kk = idx % KTILE;
+            let gr = row0 + r;
+            let gk = k0 + kk;
+            if (gr < n && gk < n) {
+                tile_a[idx] = read_packed_a(gr * n + gk);
+            } else {
+                tile_a[idx] = 0;
+            }
         }
-
-        if (b_row < n && col < n) {
-            tile_b[lr * TILE + lc] = read_packed_b(b_row * n + col);
-        } else {
-            tile_b[lr * TILE + lc] = 0;
+        for (var idx = tid; idx < 1024u; idx = idx + 256u) {
+            let kk = idx / BLOCK;
+            let c = idx % BLOCK;
+            let gk = k0 + kk;
+            let gc = col0 + c;
+            if (gk < n && gc < n) {
+                tile_b[idx] = read_packed_b(gk * n + gc);
+            } else {
+                tile_b[idx] = 0;
+            }
         }
 
         workgroupBarrier();
 
-        for (var k: u32 = 0u; k < TILE; k = k + 1u) {
-            acc = acc + tile_a[lr * TILE + k] * tile_b[k * TILE + lc];
+        for (var k: u32 = 0u; k < KTILE; k = k + 1u) {
+            let av = vec4<i32>(
+                tile_a[(lid.y * 4u) * KTILE + k],
+                tile_a[(lid.y * 4u + 1u) * KTILE + k],
+                tile_a[(lid.y * 4u + 2u) * KTILE + k],
+                tile_a[(lid.y * 4u + 3u) * KTILE + k],
+            );
+            let bv = vec4<i32>(
+                tile_b[k * BLOCK + lid.x * 4u],
+                tile_b[k * BLOCK + lid.x * 4u + 1u],
+                tile_b[k * BLOCK + lid.x * 4u + 2u],
+                tile_b[k * BLOCK + lid.x * 4u + 3u],
+            );
+            acc0 = acc0 + av * bv.x;
+            acc1 = acc1 + av * bv.y;
+            acc2 = acc2 + av * bv.z;
+            acc3 = acc3 + av * bv.w;
         }
 
         workgroupBarrier();
     }
 
-    if (row < n && col < n) {
-        mat_c[row * n + col] = acc;
-    }
+    store4(base_r, base_c, n, acc0);
+    store4(base_r, base_c + 1u, n, acc1);
+    store4(base_r, base_c + 2u, n, acc2);
+    store4(base_r, base_c + 3u, n, acc3);
 }

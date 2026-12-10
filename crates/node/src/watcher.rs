@@ -38,23 +38,8 @@ pub fn start_challenge_watcher(
                     continue;
                 }
 
-                // Look up matching payload if we have it registered
-                let maybe_payload = {
-                    let payloads = state.job_payloads.lock().unwrap();
-                    payloads
-                        .values()
-                        .find(|_| {
-                            // In Phase 2, any matching registered payload for this job can be verified.
-                            // Check if we can match job_txid via block scan if needed.
-                            let _ = job_txid;
-                            false
-                        })
-                        .cloned()
-                };
-
-                // Also check if the job_txid's JobEscrow transaction is in our chain history
-                let payload = maybe_payload.or_else(|| find_payload_for_job(&state, job_txid));
-                let Some(payload) = payload else {
+                // Match the job's escrow parameters against registered payloads.
+                let Some(payload) = find_payload_for_job(&state, job_txid) else {
                     continue;
                 };
 
