@@ -219,16 +219,17 @@ pub fn gemm_full_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
     c
 }
 
-/// Full consensus verification: re-execute the entire GEMM and compare the output
-/// commitment, then apply the normal certificate and difficulty checks.
+/// Returns `Ok(true)` when the header's claimed commitment does not match the
+/// GEMM output re-executed from its seed — i.e. the miner forged the commitment.
 ///
-/// At `POUW_MATRIX_DIM = 64` this costs ~262k MACs, which is affordable for every
-/// node per block, and it removes the forgery gap in the O(N) spot-check path.
-pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
-    verify_pouw_certificate(header)?;
-
+/// This is the proof predicate for the block-reward challenge game.
+pub fn commitment_is_forged(header: &BlockHeader) -> Result<bool> {
     let seed = header.work_seed();
     let dim = header.pouw_cert.matrix_dim;
+    ensure!(
+        dim == POUW_MATRIX_DIM,
+        "matrix_dim must be {POUW_MATRIX_DIM}, got {dim}"
+    );
     let (a, b) = generate_matrices(&seed, dim);
     let output = gemm_full_cpu(&a, &b, dim);
     let mut h = blake3::Hasher::new();
@@ -236,8 +237,18 @@ pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
         h.update(&v.to_le_bytes());
     }
     let commitment = *h.finalize().as_bytes();
+    Ok(commitment != header.pouw_cert.output_commitment)
+}
+
+/// Full consensus verification: re-execute the entire GEMM and compare the output
+/// commitment, then apply the normal certificate and difficulty checks.
+///
+/// At `POUW_MATRIX_DIM = 64` this costs ~262k MACs, which is affordable for every
+/// node per block, and it removes the forgery gap in the O(N) spot-check path.
+pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
+    verify_pouw_certificate(header)?;
     ensure!(
-        commitment == header.pouw_cert.output_commitment,
+        !commitment_is_forged(header)?,
         "full GEMM commitment mismatch at height {}",
         header.height
     );

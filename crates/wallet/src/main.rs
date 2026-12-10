@@ -141,6 +141,7 @@ fn select_utxos(
         let spendable = match e.output.lock {
             OutputLock::PubKeyHash(_) => true,
             OutputLock::ChallengeLocked { unlock_height, .. } => current_height >= unlock_height,
+            OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
             _ => false,
         };
         if !spendable {

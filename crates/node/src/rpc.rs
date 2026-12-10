@@ -219,6 +219,9 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                     OutputLock::ChallengeLocked {
                         miner_pubkey_hash, ..
                     } => *miner_pubkey_hash == addr,
+                    OutputLock::BlockReward {
+                        miner_pubkey_hash, ..
+                    } => *miner_pubkey_hash == addr,
                     _ => false,
                 })
                 .map(|(op, out)| json!({ "outpoint": op, "output": out }))

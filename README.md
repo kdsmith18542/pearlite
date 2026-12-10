@@ -54,6 +54,8 @@ cargo run -j 8 --release -p node -- devnet --blocks 4
 
 # Run a persistent full node with P2P, JSON-RPC, LWMA retargeting, and GPU mining
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine
+# Light mode: skip per-block full GEMM verification, rely on bonded block challenges
+cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine --light-verify
 
 # Optional CUDA backend (requires the CUDA toolkit; ~2x faster than the portable WGSL kernel)
 cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100

@@ -69,6 +69,10 @@ enum Commands {
         block_time: u64,
         #[arg(long)]
         miner_key: Option<String>,
+        /// Skip full O(N^3) PoUW verification of incoming blocks and rely on the
+        /// bonded block-reward challenge game instead (for large matrix dimensions).
+        #[arg(long, default_value_t = false)]
+        light_verify: bool,
     },
     /// Run a Stratum-PoUW pool server that hands out work templates and tracks worker shares.
     Pool {
@@ -371,6 +375,7 @@ fn main() -> Result<()> {
             mine,
             block_time,
             miner_key,
+            light_verify,
         } => {
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
@@ -379,6 +384,12 @@ fn main() -> Result<()> {
             let miner_addr = pubkey_hash(&node_key.verifying_key().to_bytes());
             let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis(miner_addr)?;
+            if light_verify {
+                state.store.set_full_verification(false)?;
+                println!(
+                    "Light verification: relying on bonded block-reward challenges for fraud detection"
+                );
+            }
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
@@ -457,7 +468,11 @@ fn main() -> Result<()> {
                             inputs: vec![],
                             outputs: vec![TxOutput {
                                 amount: block_reward(height).saturating_add(fees),
-                                lock: OutputLock::PubKeyHash(miner_addr),
+                                lock: OutputLock::BlockReward {
+                                    miner_pubkey_hash: miner_addr,
+                                    unlock_height: height + CHALLENGE_WINDOW,
+                                    block_height: height,
+                                },
                             }],
                         }];
                         txs.extend(included);

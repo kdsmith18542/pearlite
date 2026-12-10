@@ -7,7 +7,7 @@ use consensus::{
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::path::Path;
-use utxo::{Hash, OutPoint, TxOutput, UtxoSet};
+use utxo::{Hash, OutPoint, TxKind, TxOutput, UtxoSet};
 
 const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const HASH_TO_HEIGHT_TABLE: TableDefinition<&[u8; 32], u64> =
@@ -17,11 +17,15 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Maps `model_hash || input_hash` to the BLAKE3 blob hash holding the serialized job payload.
 const JOB_INDEX_TABLE: TableDefinition<&[u8], &[u8; 32]> =
     TableDefinition::new("job_payload_index");
+/// Maps a coinbase txid to the height of the block that included it.
+const COINBASE_INDEX_TABLE: TableDefinition<&[u8; 32], u64> =
+    TableDefinition::new("coinbase_index");
 
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
 const META_TOTAL_WORK: &str = "total_work";
 const META_TARGET_BLOCK_TIME: &str = "target_block_time";
+const META_FULL_VERIFY: &str = "full_verify";
 
 pub struct ChainStore {
     db: Database,
@@ -42,6 +46,7 @@ impl ChainStore {
             let _ = write_txn.open_table(UTXOS_TABLE)?;
             let _ = write_txn.open_table(META_TABLE)?;
             let _ = write_txn.open_table(JOB_INDEX_TABLE)?;
+            let _ = write_txn.open_table(COINBASE_INDEX_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -66,6 +71,37 @@ impl ChainStore {
             .get(META_TARGET_BLOCK_TIME)?
             .and_then(|v| v.value().try_into().ok().map(u64::from_le_bytes))
             .unwrap_or(TARGET_BLOCK_TIME_SECS))
+    }
+
+    /// Enable or disable full (O(N^3)) PoUW verification of incoming blocks.
+    ///
+    /// With full verification on (default), a forged commitment can never enter the
+    /// chain. With it off, light verification is used and security rests on the
+    /// bonded block-reward challenge game.
+    pub fn set_full_verification(&self, enabled: bool) -> Result<()> {
+        let w = self.db.begin_write()?;
+        {
+            let mut meta = w.open_table(META_TABLE)?;
+            meta.insert(META_FULL_VERIFY, [u8::from(enabled)].as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn full_verification_enabled(&self) -> Result<bool> {
+        let r = self.db.begin_read()?;
+        let meta = r.open_table(META_TABLE)?;
+        Ok(meta
+            .get(META_FULL_VERIFY)?
+            .map(|v| v.value() != [0u8])
+            .unwrap_or(true))
+    }
+
+    /// Height of the block whose coinbase has this txid, if known.
+    pub fn coinbase_height(&self, coinbase_txid: &Hash) -> Result<Option<u64>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(COINBASE_INDEX_TABLE)?;
+        Ok(table.get(coinbase_txid)?.map(|v| v.value()))
     }
 
     pub fn tip(&self) -> Result<Option<(u64, Hash, u128)>> {
@@ -211,7 +247,11 @@ impl ChainStore {
             "merkle_root mismatch"
         );
         if expected_height > 0 {
-            verify_pouw_full(&block.header)?;
+            if self.full_verification_enabled()? {
+                verify_pouw_full(&block.header)?;
+            } else {
+                consensus::verify_pouw_certificate(&block.header)?;
+            }
             // The claimed target must equal the LWMA-retargeted value for this height.
             let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
             let expected = retarget_difficulty_target(&recent, self.target_block_time()?);
@@ -221,9 +261,27 @@ impl ChainStore {
             );
         }
 
+        // Prove every block challenge in this block against the stored chain.
+        let verified_challenges = {
+            let mut verified = std::collections::HashSet::new();
+            for tx in &block.txs {
+                if let TxKind::BlockChallenge { block_height } = tx.kind {
+                    let target = self.get_block(block_height)?.ok_or_else(|| {
+                        anyhow::anyhow!("block challenge references unknown height {block_height}")
+                    })?;
+                    ensure!(
+                        consensus::commitment_is_forged(&target.header)?,
+                        "block challenge at height {block_height} is invalid: commitment is correct"
+                    );
+                    verified.insert(tx.txid());
+                }
+            }
+            verified
+        };
+
         let mut utxos = self.load_utxo_set()?;
         let reward = block_reward(block.header.height);
-        apply_block_txs(&mut utxos, block, reward)?;
+        apply_block_txs(&mut utxos, block, reward, &verified_challenges)?;
 
         let block_bytes = serde_json::to_vec(block)?;
         let block_hash = block.header.block_hash();
@@ -236,6 +294,9 @@ impl ChainStore {
 
             let mut idx = w.open_table(HASH_TO_HEIGHT_TABLE)?;
             idx.insert(&block_hash, block.header.height)?;
+
+            let mut cbi = w.open_table(COINBASE_INDEX_TABLE)?;
+            cbi.insert(&block.txs[0].txid(), block.header.height)?;
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
             clear_table(&mut utxo_tbl)?;
@@ -282,15 +343,42 @@ impl ChainStore {
                 "merkle_root mismatch in reorg"
             );
             if i > 0 {
-                verify_pouw_full(&blk.header)?;
+                if self.full_verification_enabled()? {
+                    verify_pouw_full(&blk.header)?;
+                } else {
+                    consensus::verify_pouw_certificate(&blk.header)?;
+                }
                 let expected = retarget_difficulty_target(&headers, target_time);
                 ensure!(
                     blk.header.difficulty_target == expected,
                     "difficulty target mismatch in reorg at height {i}"
                 );
             }
+            let verified_challenges = {
+                let mut verified = std::collections::HashSet::new();
+                for tx in &blk.txs {
+                    if let TxKind::BlockChallenge { block_height } = tx.kind {
+                        let target = blocks.get(block_height as usize).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "block challenge references unknown height {block_height}"
+                            )
+                        })?;
+                        ensure!(
+                            consensus::commitment_is_forged(&target.header)?,
+                            "block challenge at height {block_height} is invalid: commitment is correct"
+                        );
+                        verified.insert(tx.txid());
+                    }
+                }
+                verified
+            };
             headers.push(blk.header.clone());
-            apply_block_txs(&mut utxos, blk, block_reward(blk.header.height))?;
+            apply_block_txs(
+                &mut utxos,
+                blk,
+                block_reward(blk.header.height),
+                &verified_challenges,
+            )?;
             prev = blk.header.block_hash();
         }
 
@@ -303,11 +391,14 @@ impl ChainStore {
             clear_u64_table(&mut blk_tbl)?;
             let mut idx_tbl = w.open_table(HASH_TO_HEIGHT_TABLE)?;
             clear_hash_table(&mut idx_tbl)?;
+            let mut cb_tbl = w.open_table(COINBASE_INDEX_TABLE)?;
+            clear_hash_table(&mut cb_tbl)?;
 
             for blk in blocks {
                 let bytes = serde_json::to_vec(blk)?;
                 blk_tbl.insert(blk.header.height, bytes.as_slice())?;
                 idx_tbl.insert(&blk.header.block_hash(), blk.header.height)?;
+                cb_tbl.insert(&blk.txs[0].txid(), blk.header.height)?;
             }
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
@@ -331,11 +422,17 @@ impl ChainStore {
     }
 }
 
-fn apply_block_txs(utxos: &mut UtxoSet, block: &Block, reward: u64) -> Result<()> {
+fn apply_block_txs(
+    utxos: &mut UtxoSet,
+    block: &Block,
+    reward: u64,
+    verified_challenges: &std::collections::HashSet<Hash>,
+) -> Result<()> {
     ensure!(!block.txs.is_empty(), "block must contain coinbase tx");
     let mut fees = 0u64;
     for tx in block.txs.iter().skip(1) {
-        fees += utxos.apply_tx(tx, block.header.height, 0)?;
+        let verified = verified_challenges.contains(&tx.txid());
+        fees += utxos.apply_tx_verified(tx, block.header.height, 0, verified)?;
     }
     utxos.apply_tx(&block.txs[0], block.header.height, reward + fees)?;
     Ok(())
@@ -381,7 +478,7 @@ mod tests {
         compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
         BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
     };
-    use utxo::{OutputLock, Transaction, TxKind, TxOutput};
+    use utxo::{OutputLock, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW};
 
     #[test]
     fn test_persistent_chain_store_roundtrip() {
@@ -523,6 +620,298 @@ mod tests {
         assert_eq!(store.tip().unwrap().unwrap().0, 1);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Build a block that bonds its coinbase, optionally with a forged commitment.
+    fn build_bonded_block(
+        height: u64,
+        prev_hash: Hash,
+        difficulty_target: Hash,
+        timestamp: u64,
+        miner_addr: Hash,
+        forged: bool,
+    ) -> Block {
+        let coinbase = Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: block_reward(height),
+                lock: OutputLock::BlockReward {
+                    miner_pubkey_hash: miner_addr,
+                    unlock_height: height + CHALLENGE_WINDOW,
+                    block_height: height,
+                },
+            }],
+        };
+        let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));
+        let dim = consensus::POUW_MATRIX_DIM;
+
+        let mut nonce = 0u64;
+        loop {
+            let mut header = BlockHeader {
+                height,
+                prev_hash,
+                merkle_root,
+                timestamp,
+                difficulty_target,
+                nonce,
+                pouw_cert: PouwCertificate {
+                    mode: PouwMode::FallbackGemm,
+                    matrix_dim: dim,
+                    output_commitment: [0u8; 32],
+                    spot_checks: vec![],
+                    work_hash: [0u8; 32],
+                },
+            };
+            if height > 0 {
+                let seed = header.work_seed();
+                let (a, b) = generate_matrices(&seed, dim);
+                let commitment = if forged {
+                    // Fake commitment + only the spot-check entries derived from it.
+                    let fake = [0x5au8; 32];
+                    header.pouw_cert.spot_checks =
+                        derive_spot_check_indices(&seed, &fake, dim, SPOT_CHECK_COUNT)
+                            .into_iter()
+                            .map(|(row, col)| SpotCheck {
+                                row,
+                                col,
+                                value: compute_spot_check_dot(&a, &b, dim, row, col),
+                            })
+                            .collect();
+                    fake
+                } else {
+                    let n = dim as usize;
+                    let mut c = vec![0i32; n * n];
+                    for r in 0..n {
+                        for col in 0..n {
+                            c[r * n + col] =
+                                compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
+                        }
+                    }
+                    let mut h = blake3::Hasher::new();
+                    for v in &c {
+                        h.update(&v.to_le_bytes());
+                    }
+                    *h.finalize().as_bytes()
+                };
+                let work_hash = compute_work_hash(&seed, &commitment);
+                if work_hash > difficulty_target {
+                    nonce += 1;
+                    continue;
+                }
+                if !forged {
+                    let n = dim as usize;
+                    let mut c = vec![0i32; n * n];
+                    for r in 0..n {
+                        for col in 0..n {
+                            c[r * n + col] =
+                                compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
+                        }
+                    }
+                    header.pouw_cert.spot_checks =
+                        derive_spot_check_indices(&seed, &commitment, dim, SPOT_CHECK_COUNT)
+                            .into_iter()
+                            .map(|(row, col)| SpotCheck {
+                                row,
+                                col,
+                                value: c[row as usize * n + col as usize],
+                            })
+                            .collect();
+                }
+                header.pouw_cert.output_commitment = commitment;
+                header.pouw_cert.work_hash = work_hash;
+            }
+            return Block {
+                header,
+                txs: vec![coinbase],
+            };
+        }
+    }
+
+    #[test]
+    fn test_fallback_block_challenge_slashes_forgery() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_bond_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let miner_addr = [9u8; 32];
+        let genesis = build_block(0, [0u8; 32], [0xffu8; 32], 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+
+        // Light mode: a forged block would be accepted (this is what the game defends).
+        store.set_full_verification(false).unwrap();
+        let target1 = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let forged = build_bonded_block(
+            1,
+            genesis.header.block_hash(),
+            target1,
+            1_700_000_001,
+            miner_addr,
+            true,
+        );
+        store.commit_block(&forged).unwrap();
+        assert!(
+            consensus::commitment_is_forged(&forged.header).unwrap(),
+            "test fixture must actually be forged"
+        );
+
+        // A challenge against an honest block is rejected regardless of signatures.
+        let challenger = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let challenger_addr = utxo::pubkey_hash(&challenger.verifying_key().to_bytes());
+        let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let honest = build_bonded_block(
+            2,
+            forged.header.block_hash(),
+            target2,
+            1_700_000_002,
+            [8u8; 32],
+            false,
+        );
+        store.commit_block(&honest).unwrap();
+
+        let mut bogus = Transaction {
+            kind: TxKind::BlockChallenge { block_height: 2 },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: honest.txs[0].txid(),
+                    vout: 0,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: honest.txs[0].outputs[0].amount,
+                lock: OutputLock::PubKeyHash(challenger_addr),
+            }],
+        };
+        bogus.sign_all(&challenger);
+        let target3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let bogus_block = build_block_with_txs(
+            3,
+            honest.header.block_hash(),
+            target3,
+            1_700_000_003,
+            vec![bogus],
+        );
+        let err = store.commit_block(&bogus_block).unwrap_err().to_string();
+        assert!(
+            err.contains("invalid: commitment is correct"),
+            "invalid challenge must be rejected, got: {err}"
+        );
+
+        // A valid challenge against the forged block slash-pays the challenger.
+        let mut slash = Transaction {
+            kind: TxKind::BlockChallenge { block_height: 1 },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: forged.txs[0].txid(),
+                    vout: 0,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: forged.txs[0].outputs[0].amount,
+                lock: OutputLock::PubKeyHash(challenger_addr),
+            }],
+        };
+        slash.sign_all(&challenger);
+        let target3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let slash_block = build_block_with_txs(
+            3,
+            honest.header.block_hash(),
+            target3,
+            1_700_000_003,
+            vec![slash],
+        );
+        store.commit_block(&slash_block).unwrap();
+
+        let utxos = store.load_utxo_set().unwrap();
+        assert_eq!(
+            utxos.balance_of(&challenger_addr),
+            forged.txs[0].outputs[0].amount
+        );
+        assert_eq!(
+            utxos.balance_of(&miner_addr),
+            0,
+            "forged reward must be slashed"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Build a block at `height` whose non-coinbase txs are supplied by the caller.
+    fn build_block_with_txs(
+        height: u64,
+        prev_hash: Hash,
+        difficulty_target: Hash,
+        timestamp: u64,
+        txs: Vec<Transaction>,
+    ) -> Block {
+        let coinbase = Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: block_reward(height),
+                lock: OutputLock::PubKeyHash([3u8; 32]),
+            }],
+        };
+        let mut all = vec![coinbase];
+        all.extend(txs);
+        let merkle_root = compute_merkle_root(&all);
+        let dim = consensus::POUW_MATRIX_DIM;
+
+        let mut nonce = 0u64;
+        loop {
+            let mut header = BlockHeader {
+                height,
+                prev_hash,
+                merkle_root,
+                timestamp,
+                difficulty_target,
+                nonce,
+                pouw_cert: PouwCertificate {
+                    mode: PouwMode::FallbackGemm,
+                    matrix_dim: dim,
+                    output_commitment: [0u8; 32],
+                    spot_checks: vec![],
+                    work_hash: [0u8; 32],
+                },
+            };
+            let seed = header.work_seed();
+            let (a, b) = generate_matrices(&seed, dim);
+            let n = dim as usize;
+            let mut c = vec![0i32; n * n];
+            for r in 0..n {
+                for col in 0..n {
+                    c[r * n + col] = compute_spot_check_dot(&a, &b, dim, r as u32, col as u32);
+                }
+            }
+            let mut h = blake3::Hasher::new();
+            for v in &c {
+                h.update(&v.to_le_bytes());
+            }
+            let commitment = *h.finalize().as_bytes();
+            let work_hash = compute_work_hash(&seed, &commitment);
+            if work_hash > difficulty_target {
+                nonce += 1;
+                continue;
+            }
+            header.pouw_cert.spot_checks =
+                derive_spot_check_indices(&seed, &commitment, dim, SPOT_CHECK_COUNT)
+                    .into_iter()
+                    .map(|(row, col)| SpotCheck {
+                        row,
+                        col,
+                        value: c[row as usize * n + col as usize],
+                    })
+                    .collect();
+            header.pouw_cert.output_commitment = commitment;
+            header.pouw_cert.work_hash = work_hash;
+            return Block { header, txs: all };
+        }
     }
 
     #[test]

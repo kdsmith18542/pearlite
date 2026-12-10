@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
-use utxo::{pubkey_hash, Hash, OutputLock, Transaction, TxInput, TxKind, TxOutput};
+use utxo::{
+    pubkey_hash, Hash, OutputLock, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PoolMessage {
@@ -169,7 +171,11 @@ async fn handle_worker(
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(height).saturating_add(fees),
-                lock: OutputLock::PubKeyHash(pool_addr),
+                lock: OutputLock::BlockReward {
+                    miner_pubkey_hash: pool_addr,
+                    unlock_height: height + CHALLENGE_WINDOW,
+                    block_height: height,
+                },
             }],
         };
         let mut txs = vec![cb];
@@ -433,10 +439,17 @@ pub fn run_pool_payout(
 
     let raw = rpc_call(rpc, "getutxos", json!([hex::encode(pool_addr)]))?;
     let entries: Vec<PoolUtxo> = serde_json::from_value(raw)?;
+    let info = rpc_call(rpc, "getinfo", json!([]))?;
+    let current_height = info["height"].as_u64().unwrap_or(0) + 1;
     let mut inputs = Vec::new();
     let mut balance = 0u64;
     for e in entries {
-        if matches!(e.output.lock, OutputLock::PubKeyHash(_)) {
+        let spendable = match e.output.lock {
+            OutputLock::PubKeyHash(_) => true,
+            OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
+            _ => false,
+        };
+        if spendable {
             balance = balance.saturating_add(e.output.amount);
             inputs.push(TxInput {
                 prev_out: e.outpoint,
