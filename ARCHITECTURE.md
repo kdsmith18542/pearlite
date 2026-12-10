@@ -44,10 +44,12 @@ staying cross-vendor `INT8` instead of Hopper/Blackwell-only FP8 (AGENTS.md #2).
 | :--- | :--- |
 | `cuPOW` / `NoisyGEMM` | `FallbackGemm` / `PaidJob` GEMM (`gemm_int8`, `verify_pouw_full`) |
 | Jackpot policy/checks | Sensitivity rule + `BlockChallenge` / `Challenge` game (P0.2) |
-| `grain` (1e-8 PRL) | base unit (1e-6 `PRLT`) |
+| `grain` (1e-8 PRL) | **nacre** (1e-6 `PRLT`) — 1 PRLT = 1,000,000 nacre |
 | `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address (Ed25519 today → ML-DSA-44, P0.5) |
 | `pearld`, `oyster`, cert versions | `node`, `wallet`, `PouwCertificate` + `pouw_meta`-style binding |
 | FP8-only mining (v4/PIP-3) | **Not ported by design** — consensus requires only `INT8×INT8→INT32` |
+| pool protocol (generic Stratum) | **Stratum-PRLT** (`pool` / `pool-mine` / `pool-payout`; a share is a valid `PouwCertificate` under the network target) |
+| hashrate unit | **PRLT H/s**: 1 H = 1 INT8 MAC (`N³` per attempt); never quote in Pearl's H/s |
 
 Rule: if a Pearl term must appear (e.g. comparing designs or citing a result),
 always write "Pearl's X" with the source link. New Pearlite concepts get
@@ -101,5 +103,5 @@ Each block header commits to:
 * **Job Fees:** 95% to miner, **5% burned** (after the P0.1 `PaidJob` fix).
 * **Fee Market:** 2 MB max block, 100 jobs/block max, 1 base-unit/byte minimum relay, fee-rate ordering (T5, not yet enforced).
 * **Challenge Window:** `720` blocks / 12h (code still at 10; see T7).
-* **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 base units.
+* **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 **nacre** (the minor unit; never "grain", "satoshi", or any Pearl name).
 * **Funding:** no treasury, no premine; opt-in **1% pool fee** (default-on, operator-overridable).

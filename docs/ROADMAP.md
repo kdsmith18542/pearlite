@@ -57,7 +57,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [ ] **T1–T8 implement:** raise start reward to ~347 PRLT, add 10 PRLT tail + 30k ramp + 5% burn, LWMA 60, timestamp rules, fee market, 720-block lock, retarget emission test to 1B.
 
 **P2 — useful, GPU-bound work**
-- [ ] **INT8 Komargodski–Weinstein PoUW** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from the matmul transcript, consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
+- [ ] **INT8 Komargodski–Weinstein PoUW (research vision only — never "cuPOW")** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from our **forge transcript ticket** (Pearlite-native name for the transcript lottery), consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
 - [ ] **Integer-only inference spec** (fixed-point nonlinearities) before accepting non-GEMM paid jobs.
 - [ ] **GTX 1080 floor card:** consensus requires only `INT8 × INT8 → INT32`; every PoW parameter change publishes GTX 1080 Vulkan + CUDA benchmarks.
 - [ ] **Two-tier VRAM rule:** mining working set ≤ 512 MB by consensus (with a test), so 4–6 GB cards stay eligible; paid jobs declare `min_vram_mb` in `JobEscrow` and miners only take jobs that fit (6 GB default policy leaves ~2 GB headroom on 8 GB cards).

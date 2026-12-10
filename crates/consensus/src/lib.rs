@@ -4,11 +4,11 @@ use utxo::{Hash, Transaction};
 
 pub const SPOT_CHECK_COUNT: usize = 8;
 
-/// Decimal places in one PRLT. Amounts are stored as integer base units.
+/// Decimal places in one PRLT. Amounts are stored as integer minor units ("nacre").
 pub const DECIMALS: u32 = 6;
-/// Base units per whole PRLT (`10^DECIMALS`).
+/// Base units ("nacre") per whole PRLT (`10^DECIMALS`). 1 PRLT = 1,000,000 nacre.
 pub const BASE_UNITS_PER_PRLT: u64 = 1_000_000;
-/// Initial block reward: 50 PRLT in base units.
+/// Initial block reward: 50 PRLT in nacre.
 pub const INITIAL_BLOCK_REWARD: u64 = 50 * BASE_UNITS_PER_PRLT;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

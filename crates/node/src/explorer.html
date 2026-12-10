@@ -131,7 +131,7 @@ async function showAddress(addr) {
     </tr>`).join('');
     el('view').innerHTML = `<h3>Address</h3>
       <p class="mono">${esc(addr)}</p>
-      <p>Balance: <b>${prlt(r.balance)} PRLT</b> <span class="dim">(${fmt(r.balance)} base units)</span></p>
+      <p>Balance: <b>${prlt(r.balance)} PRLT</b> <span class="dim">(${fmt(r.balance)} nacre)</span></p>
       <table><tr><th>Height</th><th>Txid</th></tr>${rows || '<tr><td colspan="2" class="dim">no history</td></tr>'}</table>`;
   } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
