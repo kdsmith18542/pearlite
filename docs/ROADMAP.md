@@ -52,14 +52,8 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 **P1 — economics & pool**
 - [x] **Pool share replay:** reject duplicate submitted headers and randomise the worker nonce start (`crates/node/src/pool.rs`).
 - [ ] **Pool share forgery:** fully verify shares (`verify_pouw_full`) or a random sample with bans, not spot checks only.
-- [ ] **T1 Supply mismatch (partial):** emission-sum test added; the 1B-vs-144M decision is still open.
-- [ ] **T2 Security budget:** decide permanent block reward (~0.5–1%/yr) vs fees-only, and document the choice.
-- [ ] **T3 Launch protection:** slow-start reward ramp over the first few weeks; publicly announced launch with binaries and genesis published first.
-- [ ] **T4 LWMA window 45–90 blocks** plus timestamp rules, with a test that skewed timestamps can't speed up issuance.
-- [ ] **T5 Fee market:** consensus max block size and job count; minimum relay fee rate; fee-rate ordering in templates.
-- [ ] **T6 Job fee burn** (5–10%), only after the `PaidJob` weight fix.
-- [ ] **T7 Pool payouts vs longer reward lock:** document pool float needs.
-- [ ] **T8 Pre-genesis decisions:** project funding model (none, opt-in pool dev fee, or treasury). Decimals are recorded as 6; 8 is a pre-genesis option only.
+- [x] **T1–T8 tokenomics DECIDED** (code pending): 1B cap / ~347 PRLT start; 10 PRLT tail; 30k-block ramp; LWMA 60 + timestamp rules; 2 MB / 100 jobs / 1 unit-per-byte fees, fee-rate ordering; 5% job burn after P0.1; `CHALLENGE_WINDOW` 720; 6 decimals; no treasury, opt-in 1% pool fee. Details in IMPROVEMENT_PLAN §P1-Tokenomics.
+- [ ] **T1–T8 implement:** raise start reward to ~347 PRLT, add 10 PRLT tail + 30k ramp + 5% burn, LWMA 60, timestamp rules, fee market, 720-block lock, retarget emission test to 1B.
 
 **P2 — useful, GPU-bound work**
 - [ ] **INT8 Komargodski–Weinstein PoUW** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from the matmul transcript, consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.

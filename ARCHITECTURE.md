@@ -71,14 +71,14 @@ Each block header commits to:
 
 ---
 
-## 5. Tokenomics (Initial Devnet Parameters)
+## 5. Tokenomics (Decided — code pending)
 
 * **Target Block Time:** `60s` (devnet configurable down to `1–5s`).
-* **Difficulty Retarget:** LWMA / moving-window adjustment every `10` blocks.
-* **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees.
-* **Max Supply:** documented target `1,000,000,000` tokens. The current curve
-  (`INITIAL_BLOCK_REWARD = 50 PRLT`, halving every 2,000,000 blocks) instead sums
-  to ~144.7M; the cap is under review in
-  [IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md) T1, and either the schedule or
-  this number must change before genesis.
+* **Difficulty Retarget:** LWMA over `60` blocks (code still at `10`; see T4).
+* **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**—100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
+* **Max Supply:** `1,000,000,000` target. Start at **~347 PRLT/block**, halving every 2,000,000 blocks, plus a **10 PRLT/block permanent tail** (~0.5%/yr). Current code still uses 50 PRLT with no tail — see T1/T2.
+* **Job Fees:** 95% to miner, **5% burned** (after the P0.1 `PaidJob` fix).
+* **Fee Market:** 2 MB max block, 100 jobs/block max, 1 base-unit/byte minimum relay, fee-rate ordering (T5, not yet enforced).
+* **Challenge Window:** `720` blocks / 12h (code still at 10; see T7).
 * **Decimals:** `6` (`consensus::DECIMALS`), i.e. 1 PRLT = 1,000,000 base units.
+* **Funding:** no treasury, no premine; opt-in **1% pool fee** (default-on, operator-overridable).
