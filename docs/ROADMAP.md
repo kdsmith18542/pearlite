@@ -90,7 +90,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 **Entry criteria** (all must hold before opening the testnet; full scope in [AUDIT_SCOPE.md](AUDIT_SCOPE.md), drills in [DRILLS.md](DRILLS.md)):
 - [x] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
 - [x] **P1** closed (pool forgery, mempool/P2P limits, `Cargo.lock`/`--locked`, T1–T8).
-- [ ] Genesis parameters frozen: supply, emission schedule, decimals, `CHALLENGE_WINDOW`, block time, `POUW_MATRIX_DIM` (code defaults are in place; freeze at launch).
+- [ ] Genesis parameters frozen: candidate values and the freeze checklist are in [GENESIS.md](GENESIS.md); set the launch timestamp and publish the final hash.
 - [x] `node verify` passes on the live chain (20/20 blocks re-executed); reorg/restart/pool-restart drills documented in [DRILLS.md](DRILLS.md). Repeat on the frozen genesis candidate before launch.
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 

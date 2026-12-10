@@ -16,7 +16,7 @@ criteria and the work that cannot be closed from the repository alone.
 - [x] `Cargo.lock` tracked; CI builds/tests with `--locked`.
 - [ ] Independent cryptographic & consensus audit completed.
 - [ ] Public incentivized multi-vendor testnet completed.
-- [ ] Genesis parameters frozen and published before launch.
+- [ ] Genesis parameters frozen and published before launch (candidate in [GENESIS.md](GENESIS.md)).
 
 ## 2. Audit scope to agree
 
