@@ -8,10 +8,10 @@
 - [x] Local single-node devnet & GPU benchmark CLI
 
 ## Phase 1: Persistent Node, P2P & Difficulty Retargeting
-- [ ] **Persistent Storage:** Replace in-memory `UtxoSet` with `sled` or `rocksdb` block/UTXO/header store + chain reorg handling (longest-chain / heaviest-work rule).
-- [ ] **P2P Networking:** `libp2p` gossipsub for block headers, transactions, and `JobEscrow` mempool propagation.
-- [ ] **LWMA Difficulty Retargeting:** Per-block / 10-block Linearly Weighted Moving Average difficulty adjustment targeting `60s` block intervals.
-- [ ] **JSON-RPC / HTTP API:** Standard node RPC for wallet balance queries, raw transaction submission, and block explorer indexing.
+- [x] **Persistent Storage:** `redb` block/UTXO/header store (`crates/storage`) + chain reorg handling (heaviest-work rule).
+- [x] **P2P Networking:** Async TCP gossip (`crates/node/src/p2p.rs`) for block headers, block sync, new blocks, and `JobEscrow` mempool propagation.
+- [x] **LWMA Difficulty Retargeting:** 10-block Linearly Weighted Moving Average difficulty adjustment targeting `60s` block intervals.
+- [x] **JSON-RPC / HTTP API:** Node RPC (`getinfo`, `getblock`, `getbalance`, `getmempool`, `sendrawtx`) in `crates/node/src/rpc.rs`.
 
 ## Phase 2: Real AI Inference Pipeline & Fraud Proofs
 - [ ] **Off-Chain Payload Registry:** Content-addressed model/input fetching (IPFS / HTTP / peer-to-peer blob transfer) keyed by `model_hash` and `input_hash`.

@@ -193,6 +193,59 @@ pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
     Ok(())
 }
 
+pub const TARGET_BLOCK_TIME_SECS: u64 = 60;
+pub const LWMA_WINDOW: usize = 10;
+
+/// Approximate cumulative chain work for a given 256-bit target (using top 64 bits).
+pub fn target_to_work(target: &Hash) -> u128 {
+    let prefix = u64::from_be_bytes(target[..8].try_into().unwrap()).max(1);
+    u128::MAX / (prefix as u128)
+}
+
+/// Linearly Weighted Moving Average (LWMA) difficulty retargeting.
+/// Returns the next `difficulty_target` given recent headers ordered oldest -> newest.
+pub fn retarget_difficulty_target(
+    recent_headers: &[BlockHeader],
+    target_block_time_secs: u64,
+) -> Hash {
+    let Some(last) = recent_headers.last() else {
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        return easy;
+    };
+
+    if recent_headers.len() < 2 {
+        return last.difficulty_target;
+    }
+
+    let window_start = recent_headers.len().saturating_sub(LWMA_WINDOW + 1);
+    let slice = &recent_headers[window_start..];
+    let n = slice.len() - 1;
+    let max_solve = target_block_time_secs.saturating_mul(6).max(1);
+
+    let mut weighted_solve: u128 = 0;
+    let mut weight_sum: u128 = 0;
+    for i in 1..=n {
+        let dt = slice[i]
+            .timestamp
+            .saturating_sub(slice[i - 1].timestamp)
+            .clamp(1, max_solve);
+        let w = i as u128;
+        weighted_solve += dt as u128 * w;
+        weight_sum += w;
+    }
+
+    let expected = (target_block_time_secs.max(1) as u128) * weight_sum;
+    let ratio = ((weighted_solve as f64) / (expected as f64)).clamp(0.5, 2.0);
+
+    let prefix = u64::from_be_bytes(last.difficulty_target[..8].try_into().unwrap()).max(1);
+    let new_prefix = ((prefix as f64) * ratio).clamp(1.0, u64::MAX as f64) as u64;
+
+    let mut next = [0xffu8; 32];
+    next[..8].copy_from_slice(&new_prefix.to_be_bytes());
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +298,43 @@ mod tests {
         header.pouw_cert.work_hash = compute_work_hash(&seed, &commitment);
 
         verify_pouw_certificate(&header).unwrap();
+    }
+
+    fn dummy_header(height: u64, timestamp: u64, target: Hash) -> BlockHeader {
+        BlockHeader {
+            height,
+            prev_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            timestamp,
+            difficulty_target: target,
+            nonce: 0,
+            pouw_cert: PouwCertificate {
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: 8,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        }
+    }
+
+    #[test]
+    fn test_lwma_retarget_faster_and_slower_blocks() {
+        let mut target = [0xffu8; 32];
+        target[0] = 0x10;
+
+        // Fast blocks (10s vs 60s target) -> target should decrease (harder)
+        let fast: Vec<BlockHeader> = (0..=5)
+            .map(|i| dummy_header(i, 1000 + i * 10, target))
+            .collect();
+        let harder = retarget_difficulty_target(&fast, 60);
+        assert!(harder < target);
+
+        // Slow blocks (180s vs 60s target) -> target should increase (easier)
+        let slow: Vec<BlockHeader> = (0..=5)
+            .map(|i| dummy_header(i, 1000 + i * 180, target))
+            .collect();
+        let easier = retarget_difficulty_target(&slow, 60);
+        assert!(easier > target);
     }
 }

@@ -1,10 +1,21 @@
+mod p2p;
+mod rpc;
+mod state;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use consensus::{block_reward, compute_merkle_root, verify_pouw_certificate, Block, PouwMode};
+use consensus::{
+    block_reward, compute_merkle_root, verify_pouw_certificate, Block, PouwMode,
+    TARGET_BLOCK_TIME_SECS,
+};
 use ed25519_dalek::SigningKey;
 use pouw_miner::{mine_header, run_benchmark, ComputeBackend, MineParams};
 use rand::rngs::OsRng;
+use state::{NodeState, P2pMessage};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use storage::ChainStore;
 use utxo::{
     pubkey_hash, OutPoint, OutputLock, Transaction, TxInput, TxKind, TxOutput, UtxoSet,
     CHALLENGE_WINDOW,
@@ -32,6 +43,23 @@ enum Commands {
         blocks: u64,
         #[arg(long, default_value_t = 64)]
         dim: u32,
+    },
+    /// Run a persistent full node with P2P gossip, JSON-RPC, LWMA retargeting, and optional mining.
+    Run {
+        #[arg(long, default_value = "./data/chain.redb")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:9333")]
+        p2p: String,
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        mine: bool,
+        #[arg(long, default_value_t = 64)]
+        dim: u32,
+        #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
+        block_time: u64,
     },
 }
 
@@ -227,6 +255,82 @@ fn main() -> Result<()> {
                 utxos.balance_of(&miner_addr),
                 utxos.balance_of(&buyer_addr)
             );
+        }
+        Commands::Run {
+            data_dir,
+            p2p,
+            rpc,
+            peers,
+            mine,
+            dim,
+            block_time,
+        } => {
+            let store = ChainStore::open(&data_dir)?;
+            let node_key = SigningKey::generate(&mut OsRng);
+            let miner_addr = pubkey_hash(&node_key.verifying_key().to_bytes());
+            let state = NodeState::new(store, block_time);
+            state.ensure_genesis(miner_addr)?;
+
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async {
+                p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
+                rpc::start_rpc(rpc, Arc::clone(&state)).await?;
+
+                println!(
+                    "Node running | Backend: {} | Miner addr: {}",
+                    backend.description(),
+                    hex::encode(miner_addr)
+                );
+
+                if mine {
+                    let backend = Arc::new(backend);
+                    let st = Arc::clone(&state);
+                    tokio::task::spawn_blocking(move || loop {
+                        let Ok(Some((tip_h, tip_hash, _))) = st.store.tip() else {
+                            continue;
+                        };
+                        let height = tip_h + 1;
+                        let target = st.next_difficulty_target().unwrap_or([0x1f; 32]);
+                        let mut txs = vec![Transaction {
+                            kind: TxKind::Coinbase { height },
+                            inputs: vec![],
+                            outputs: vec![TxOutput {
+                                amount: block_reward(height),
+                                lock: OutputLock::PubKeyHash(miner_addr),
+                            }],
+                        }];
+                        txs.extend(st.drain_mempool());
+                        let merkle_root = compute_merkle_root(&txs);
+                        let header = mine_header(
+                            &backend,
+                            MineParams {
+                                height,
+                                prev_hash: tip_hash,
+                                merkle_root,
+                                timestamp: now_secs(),
+                                difficulty_target: target,
+                                mode: PouwMode::FallbackGemm,
+                                matrix_dim: dim,
+                            },
+                        );
+                        let block = Block { header, txs };
+                        if let Err(e) = st.store.commit_block(&block) {
+                            eprintln!("Block #{height} commit skipped: {e}");
+                        } else {
+                            let h = block.header.block_hash();
+                            println!(
+                                "Mined Block #{height} | hash={}.. | nonce={}",
+                                hex::encode(&h[..6]),
+                                block.header.nonce
+                            );
+                            let _ = st.gossip_tx.send(P2pMessage::NewBlock(Box::new(block)));
+                        }
+                    });
+                }
+
+                tokio::signal::ctrl_c().await?;
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
     }
 
