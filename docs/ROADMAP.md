@@ -14,15 +14,16 @@
 - [x] **JSON-RPC / HTTP API:** Node RPC (`getinfo`, `getblock`, `getbalance`, `getmempool`, `sendrawtx`) in `crates/node/src/rpc.rs`.
 
 ## Phase 2: Real AI Inference Pipeline & Fraud Proofs
-- [ ] **Off-Chain Payload Registry:** Content-addressed model/input fetching (IPFS / HTTP / peer-to-peer blob transfer) keyed by `model_hash` and `input_hash`.
-- [ ] **Deterministic Quantized Inference Runner:** Integrate a deterministic `INT8` LLM/embedding inference kernel (e.g., `candle` or custom `wgpu` quantized matmul) so `JobClaim` proofs bind to real model outputs.
-- [ ] **Challenge Execution:** Complete `ChallengeTx` verification logic so verifiers can deterministically re-execute disputed `JobClaim` outputs and slash invalid miners within `CHALLENGE_WINDOW`.
-- [ ] **Job-Priority Block Weight:** Give blocks containing verified `PaidJob` claims a protocol-defined work-credit bonus so miners always prefer paid buyer jobs over `FallbackGemm`.
+- [x] **Deterministic Quantized Compute Runner:** Multi-layer deterministic `INT8 × INT8 → INT32` compute job execution (`ComputeJobPayload` + `execute_compute_job`) with automatic `PaidJob` mining in `node run --mine` and `wallet submit-job`.
+- [x] **Node/P2P Job Payload Registry:** JSON-RPC (`submitjobpayload`, `getjobs`, `getutxos`) and P2P gossip (`NewJobPayload`) for distributing job inputs/weights.
+- [ ] **External Model Registry (IPFS / Blob Store):** Content-addressed large model weight streaming beyond inline RPC payloads.
+- [ ] **Automated Challenge Watcher:** Background verifier daemon that re-executes `JobClaim`s and broadcasts `ChallengeTx` on mismatch.
+- [ ] **Job-Priority Block Weight:** Protocol-defined work-credit bonus for blocks containing verified `PaidJob` claims.
 
 ## Phase 3: GPU Kernel Optimization & Pool Ecosystem
-- [ ] **Tiled / Shared-Memory WGSL Kernel:** Optimize `gemm_int8.wgsl` with `var<workgroup>` shared memory tiling + 4x `i8` packing (`extractBits`) for 5–10x speedup on consumer GPUs.
-- [ ] **Optional Vendor Backends:** Add `cudarc` (NVIDIA CUDA) and ROCm backends behind Cargo feature flags, while keeping `wgpu` as the universal zero-setup baseline.
-- [ ] **Stratum-PoUW Pool Protocol:** Open-source pool server + miner client protocol so smaller consumer-GPU rigs can pool hashrate and share `JobEscrow` + block rewards.
+- [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling in `gemm_int8.wgsl` (`9.204 GOPS` on Pascal GTX 1080, bit-exact CPU match).
+- [ ] **4× `i8` Packing (`extractBits`) + Optional CUDA/ROCm Backends:** Further throughput gains via `cudarc` / ROCm behind feature flags.
+- [ ] **Stratum-PoUW Pool Protocol:** Open-source pool server + miner client protocol for smaller consumer-GPU rigs.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.

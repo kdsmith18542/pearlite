@@ -10,5 +10,6 @@ blake3.workspace = true
 bytemuck.workspace = true
 consensus = { path = "../consensus" }
 pollster.workspace = true
+serde.workspace = true
 utxo = { path = "../utxo" }
 wgpu.workspace = true

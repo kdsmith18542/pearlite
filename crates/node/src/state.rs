@@ -3,11 +3,13 @@ use consensus::{
     block_reward, compute_merkle_root, retarget_difficulty_target, Block, BlockHeader,
     PouwCertificate, PouwMode, LWMA_WINDOW,
 };
+use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use storage::ChainStore;
 use tokio::sync::broadcast;
-use utxo::{Hash, OutputLock, Transaction, TxKind, TxOutput};
+use utxo::{Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum P2pMessage {
@@ -16,11 +18,13 @@ pub enum P2pMessage {
     Blocks(Vec<Block>),
     NewBlock(Box<Block>),
     NewTx(Transaction),
+    NewJobPayload(ComputeJobPayload),
 }
 
 pub struct NodeState {
     pub store: ChainStore,
     pub mempool: Mutex<Vec<Transaction>>,
+    pub job_payloads: Mutex<HashMap<(Hash, Hash), ComputeJobPayload>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
     pub target_block_time_secs: u64,
@@ -32,6 +36,7 @@ impl NodeState {
         Arc::new(Self {
             store,
             mempool: Mutex::new(Vec::new()),
+            job_payloads: Mutex::new(HashMap::new()),
             gossip_tx,
             peer_count: Mutex::new(0),
             target_block_time_secs,
@@ -99,5 +104,35 @@ impl NodeState {
     pub fn drain_mempool(&self) -> Vec<Transaction> {
         let mut pool = self.mempool.lock().unwrap();
         std::mem::take(&mut *pool)
+    }
+
+    pub fn register_job_payload(&self, payload: ComputeJobPayload, gossip: bool) -> (Hash, Hash) {
+        let key = (payload.model_hash(), payload.input_hash());
+        let mut map = self.job_payloads.lock().unwrap();
+        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(key) {
+            e.insert(payload.clone());
+            if gossip {
+                let _ = self.gossip_tx.send(P2pMessage::NewJobPayload(payload));
+            }
+        }
+        key
+    }
+
+    pub fn find_claimable_job(&self) -> Option<(OutPoint, u64, ComputeJobPayload)> {
+        let utxos = self.store.load_utxo_set().ok()?;
+        let payloads = self.job_payloads.lock().unwrap();
+        for (op, out) in &utxos.entries {
+            if let OutputLock::JobEscrow {
+                model_hash,
+                input_hash,
+                ..
+            } = out.lock
+            {
+                if let Some(payload) = payloads.get(&(model_hash, input_hash)) {
+                    return Some((*op, out.amount, payload.clone()));
+                }
+            }
+        }
+        None
     }
 }

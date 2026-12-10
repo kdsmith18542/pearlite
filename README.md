@@ -39,17 +39,24 @@ Existing PoUW networks like Pearl (PRL / PearlHash) demonstrated that GPU matrix
 > Requires Rust toolchain (`cargo`) and a Vulkan/Metal/DX12-capable GPU (falls back to CPU automatically if none is detected).
 
 ```bash
-# Run workspace unit tests
-cargo test
+# Run workspace unit tests (use -j 8 to limit CPU heat)
+cargo test -j 8 --workspace
 
 # Benchmark cross-vendor INT8 GEMM on your GPU (and verify bit-exact CPU match)
-cargo run --release -p node -- bench --dim 256 --iters 10
+cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
 
 # Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
-cargo run --release -p node -- devnet --blocks 4 --dim 64
+cargo run -j 8 --release -p node -- devnet --blocks 4 --dim 64
 
-# Generate a wallet keypair
-cargo run -p wallet -- keygen
+# Run a persistent full node with P2P, JSON-RPC, LWMA retargeting, and GPU mining
+cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine --dim 64
+
+# Wallet CLI: keygen, balance, send, and submit a deterministic AI compute job
+cargo run -j 8 -p wallet -- keygen --out buyer.key
+cargo run -j 8 -p wallet -- balance --address <HEX_ADDR>
+cargo run -j 8 -p wallet -- send --key ./data/chain.key --to <HEX_ADDR> --amount 1000000
+cargo run -j 8 -p wallet -- submit-job --key buyer.key --amount 500000 --dim 32 --layers 2
+cargo run -j 8 -p wallet -- jobs
 ```
 
 ---

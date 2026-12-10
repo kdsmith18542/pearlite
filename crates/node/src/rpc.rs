@@ -1,11 +1,12 @@
 use crate::state::NodeState;
 use anyhow::Result;
+use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use utxo::{Hash, Transaction};
+use utxo::{Hash, OutputLock, Transaction};
 
 #[derive(Deserialize)]
 struct RpcRequest {
@@ -139,6 +140,67 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
             let tx: Transaction = serde_json::from_value(tx_val)?;
             let txid = state.add_to_mempool(tx)?;
             Ok(json!({ "txid": hex::encode(txid) }))
+        }
+        "getutxos" => {
+            let addr_hex = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing address hex param"))?;
+            let bytes = hex::decode(addr_hex)?;
+            let addr: Hash = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("address must be 32 bytes"))?;
+            let utxos = state.store.load_utxo_set()?;
+            let matching: Vec<Value> = utxos
+                .entries
+                .into_iter()
+                .filter(|(_, out)| match &out.lock {
+                    OutputLock::PubKeyHash(h) => *h == addr,
+                    OutputLock::ChallengeLocked {
+                        miner_pubkey_hash, ..
+                    } => *miner_pubkey_hash == addr,
+                    _ => false,
+                })
+                .map(|(op, out)| json!({ "outpoint": op, "output": out }))
+                .collect();
+            Ok(json!(matching))
+        }
+        "getjobs" => {
+            let utxos = state.store.load_utxo_set()?;
+            let jobs: Vec<Value> = utxos
+                .entries
+                .into_iter()
+                .filter_map(|(op, out)| match out.lock {
+                    OutputLock::JobEscrow {
+                        model_hash,
+                        input_hash,
+                        work_units,
+                        expiry_height,
+                        ..
+                    } => Some(json!({
+                        "outpoint": op,
+                        "amount": out.amount,
+                        "model_hash": hex::encode(model_hash),
+                        "input_hash": hex::encode(input_hash),
+                        "work_units": work_units,
+                        "expiry_height": expiry_height,
+                    })),
+                    _ => None,
+                })
+                .collect();
+            Ok(json!(jobs))
+        }
+        "submitjobpayload" => {
+            let payload_val = params
+                .get(0)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing payload param"))?;
+            let payload: ComputeJobPayload = serde_json::from_value(payload_val)?;
+            let (model_hash, input_hash) = state.register_job_payload(payload, true);
+            Ok(json!({
+                "model_hash": hex::encode(model_hash),
+                "input_hash": hex::encode(input_hash),
+            }))
         }
         _ => Err(anyhow::anyhow!("unknown method: {method}")),
     }

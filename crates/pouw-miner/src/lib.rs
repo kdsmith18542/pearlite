@@ -3,6 +3,7 @@ use consensus::{
     compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
     BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
 };
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use utxo::Hash;
 use wgpu::util::DeviceExt;
@@ -353,6 +354,52 @@ pub fn run_benchmark(backend: &ComputeBackend, dim: u32, iters: u32) -> Benchmar
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeJobPayload {
+    pub dim: u32,
+    pub layers: u32,
+    pub weights_a: Vec<i8>,
+    pub input_b: Vec<i8>,
+}
+
+impl ComputeJobPayload {
+    pub fn model_hash(&self) -> Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.dim.to_le_bytes());
+        h.update(&self.layers.to_le_bytes());
+        let bytes: &[u8] = bytemuck::cast_slice(&self.weights_a);
+        h.update(bytes);
+        *h.finalize().as_bytes()
+    }
+
+    pub fn input_hash(&self) -> Hash {
+        let bytes: &[u8] = bytemuck::cast_slice(&self.input_b);
+        *blake3::hash(bytes).as_bytes()
+    }
+}
+
+/// Execute a multi-layer deterministic INT8 compute job on the active GPU/CPU backend.
+/// Returns `(output_hash, final_output_i32)`.
+pub fn execute_compute_job(
+    backend: &ComputeBackend,
+    payload: &ComputeJobPayload,
+) -> (Hash, Vec<i32>) {
+    let mut current_b = payload.input_b.clone();
+    let mut last_c = Vec::new();
+    let layers = payload.layers.max(1);
+
+    for _ in 0..layers {
+        last_c = backend.gemm_int8(&payload.weights_a, &current_b, payload.dim);
+        current_b = last_c.iter().map(|&v| (v >> 8) as i8).collect();
+    }
+
+    let mut h = blake3::Hasher::new();
+    for v in &last_c {
+        h.update(&v.to_le_bytes());
+    }
+    (*h.finalize().as_bytes(), last_c)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,7 +407,25 @@ mod tests {
     #[test]
     fn test_backend_matches_cpu_exact() {
         let backend = ComputeBackend::new_auto();
-        let report = run_benchmark(&backend, 32, 1);
-        assert!(report.bit_exact_cpu_match);
+        assert!(run_benchmark(&backend, 32, 1).bit_exact_cpu_match);
+        // Non-multiple of 16 tile size
+        assert!(run_benchmark(&backend, 37, 1).bit_exact_cpu_match);
+    }
+
+    #[test]
+    fn test_compute_job_determinism() {
+        let backend = ComputeBackend::new_auto();
+        let dim = 16u32;
+        let (a, b) = generate_matrices(&[7u8; 32], dim);
+        let payload = ComputeJobPayload {
+            dim,
+            layers: 3,
+            weights_a: a,
+            input_b: b,
+        };
+        let (gpu_hash, gpu_out) = execute_compute_job(&backend, &payload);
+        let (cpu_hash, cpu_out) = execute_compute_job(&ComputeBackend::CpuFallback, &payload);
+        assert_eq!(gpu_hash, cpu_hash);
+        assert_eq!(gpu_out, cpu_out);
     }
 }

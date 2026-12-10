@@ -90,6 +90,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>) {
                                 P2pMessage::NewTx(tx) => {
                                     let _ = state.add_to_mempool(tx);
                                 }
+                                P2pMessage::NewJobPayload(payload) => {
+                                    state.register_job_payload(payload, false);
+                                }
                             }
                         }
                     }

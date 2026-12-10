@@ -1,11 +1,18 @@
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
+use consensus::generate_matrices;
 use ed25519_dalek::SigningKey;
+use pouw_miner::ComputeJobPayload;
 use rand::rngs::OsRng;
-use utxo::pubkey_hash;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use utxo::{pubkey_hash, OutPoint, OutputLock, Transaction, TxInput, TxKind, TxOutput};
 
 #[derive(Parser)]
-#[command(name = "wallet", about = "PoUW L1 CLI Wallet")]
+#[command(name = "wallet", about = "Pearlite (PRLT) CLI Wallet")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -14,19 +21,249 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Generate a new Ed25519 keypair and address.
-    Keygen,
+    Keygen {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Query balance for a 32-byte hex address via JSON-RPC.
+    Balance {
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long)]
+        address: String,
+    },
+    /// Send PRLT to a recipient address.
+    Send {
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long, default_value_t = 1000)]
+        fee: u64,
+    },
+    /// Submit a deterministic INT8 AI compute job + JobEscrow transaction.
+    SubmitJob {
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        amount: u64,
+        #[arg(long, default_value_t = 32)]
+        dim: u32,
+        #[arg(long, default_value_t = 2)]
+        layers: u32,
+        #[arg(long, default_value_t = 1000)]
+        fee: u64,
+    },
+    /// List open JobEscrow tasks on the node.
+    Jobs {
+        #[arg(long, default_value = "127.0.0.1:9332")]
+        rpc: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct UtxoEntry {
+    outpoint: OutPoint,
+    output: TxOutput,
+}
+
+fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
+    let body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))?;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(addr)?;
+    stream.write_all(req.as_bytes())?;
+    let mut resp_str = String::new();
+    stream.read_to_string(&mut resp_str)?;
+    let resp_body = resp_str
+        .split("\r\n\r\n")
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("malformed HTTP response"))?;
+    let v: Value = serde_json::from_str(resp_body)?;
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        anyhow::bail!("RPC error: {err}");
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn load_key(key_or_path: &str) -> Result<SigningKey> {
+    let hex_str = if std::path::Path::new(key_or_path).exists() {
+        std::fs::read_to_string(key_or_path)?.trim().to_string()
+    } else {
+        key_or_path.trim().to_string()
+    };
+    let bytes: [u8; 32] = hex::decode(hex_str)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("secret key must be 32 bytes hex"))?;
+    Ok(SigningKey::from_bytes(&bytes))
+}
+
+fn select_utxos(
+    rpc: &str,
+    addr_hex: &str,
+    needed: u64,
+    current_height: u64,
+) -> Result<(Vec<TxInput>, u64)> {
+    let raw = rpc_call(rpc, "getutxos", json!([addr_hex]))?;
+    let entries: Vec<UtxoEntry> = serde_json::from_value(raw)?;
+    let mut inputs = Vec::new();
+    let mut total = 0u64;
+
+    for e in entries {
+        let spendable = match e.output.lock {
+            OutputLock::PubKeyHash(_) => true,
+            OutputLock::ChallengeLocked { unlock_height, .. } => current_height >= unlock_height,
+            _ => false,
+        };
+        if !spendable {
+            continue;
+        }
+        inputs.push(TxInput {
+            prev_out: e.outpoint,
+            pubkey: [0; 32],
+            signature: vec![],
+        });
+        total += e.output.amount;
+        if total >= needed {
+            break;
+        }
+    }
+    ensure!(
+        total >= needed,
+        "insufficient spendable balance: have {total}, need {needed}"
+    );
+    Ok((inputs, total))
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Keygen => {
+        Commands::Keygen { out } => {
             let key = SigningKey::generate(&mut OsRng);
             let pk = key.verifying_key().to_bytes();
             let addr = pubkey_hash(&pk);
-            println!("Secret Key: {}", hex::encode(key.to_bytes()));
+            let sk_hex = hex::encode(key.to_bytes());
+            if let Some(path) = out {
+                std::fs::write(&path, &sk_hex)?;
+                println!("Saved secret key to {}", path.display());
+            } else {
+                println!("Secret Key: {sk_hex}");
+            }
             println!("Public Key: {}", hex::encode(pk));
             println!("Address:    {}", hex::encode(addr));
+        }
+        Commands::Balance { rpc, address } => {
+            let res = rpc_call(&rpc, "getbalance", json!([address]))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Send {
+            rpc,
+            key,
+            to,
+            amount,
+            fee,
+        } => {
+            let sk = load_key(&key)?;
+            let my_addr = pubkey_hash(&sk.verifying_key().to_bytes());
+            let my_hex = hex::encode(my_addr);
+            let to_bytes: [u8; 32] = hex::decode(to)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("recipient address must be 32 bytes hex"))?;
+            let info = rpc_call(&rpc, "getinfo", json!([]))?;
+            let height = info["height"].as_u64().unwrap_or(0) + 1;
+
+            let needed = amount + fee;
+            let (inputs, total_in) = select_utxos(&rpc, &my_hex, needed, height)?;
+            let mut outputs = vec![TxOutput {
+                amount,
+                lock: OutputLock::PubKeyHash(to_bytes),
+            }];
+            if total_in > needed {
+                outputs.push(TxOutput {
+                    amount: total_in - needed,
+                    lock: OutputLock::PubKeyHash(my_addr),
+                });
+            }
+
+            let mut tx = Transaction {
+                kind: TxKind::Transfer,
+                inputs,
+                outputs,
+            };
+            tx.sign_all(&sk);
+            let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::SubmitJob {
+            rpc,
+            key,
+            amount,
+            dim,
+            layers,
+            fee,
+        } => {
+            let sk = load_key(&key)?;
+            let my_addr = pubkey_hash(&sk.verifying_key().to_bytes());
+            let my_hex = hex::encode(my_addr);
+            let info = rpc_call(&rpc, "getinfo", json!([]))?;
+            let height = info["height"].as_u64().unwrap_or(0) + 1;
+
+            let seed: [u8; 32] = rand::random();
+            let (a, b) = generate_matrices(&seed, dim);
+            let payload = ComputeJobPayload {
+                dim,
+                layers,
+                weights_a: a,
+                input_b: b,
+            };
+            let model_hash = payload.model_hash();
+            let input_hash = payload.input_hash();
+            let _ = rpc_call(&rpc, "submitjobpayload", json!([payload]))?;
+
+            let needed = amount + fee;
+            let (inputs, total_in) = select_utxos(&rpc, &my_hex, needed, height)?;
+            let mut outputs = vec![TxOutput {
+                amount,
+                lock: OutputLock::JobEscrow {
+                    model_hash,
+                    input_hash,
+                    work_units: 2 * (dim as u64).pow(3) * (layers as u64),
+                    expiry_height: height + 100,
+                    buyer_pubkey_hash: my_addr,
+                },
+            }];
+            if total_in > needed {
+                outputs.push(TxOutput {
+                    amount: total_in - needed,
+                    lock: OutputLock::PubKeyHash(my_addr),
+                });
+            }
+
+            let mut tx = Transaction {
+                kind: TxKind::JobEscrow,
+                inputs,
+                outputs,
+            };
+            tx.sign_all(&sk);
+            let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Jobs { rpc } => {
+            let res = rpc_call(&rpc, "getjobs", json!([]))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
         }
     }
     Ok(())

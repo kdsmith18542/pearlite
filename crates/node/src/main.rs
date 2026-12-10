@@ -9,7 +9,7 @@ use consensus::{
     TARGET_BLOCK_TIME_SECS,
 };
 use ed25519_dalek::SigningKey;
-use pouw_miner::{mine_header, run_benchmark, ComputeBackend, MineParams};
+use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
 use rand::rngs::OsRng;
 use state::{NodeState, P2pMessage};
 use std::path::PathBuf;
@@ -60,7 +60,37 @@ enum Commands {
         dim: u32,
         #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
         block_time: u64,
+        #[arg(long)]
+        miner_key: Option<String>,
     },
+}
+
+fn load_or_create_key(
+    data_dir: &std::path::Path,
+    hex_override: Option<&str>,
+) -> Result<SigningKey> {
+    if let Some(h) = hex_override {
+        let bytes: [u8; 32] = hex::decode(h)?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("miner_key must be 32 bytes hex"))?;
+        return Ok(SigningKey::from_bytes(&bytes));
+    }
+    let key_path = data_dir.with_extension("key");
+    if key_path.exists() {
+        let content = std::fs::read_to_string(&key_path)?;
+        let bytes: [u8; 32] = hex::decode(content.trim())?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("corrupt keyfile"))?;
+        return Ok(SigningKey::from_bytes(&bytes));
+    }
+    if let Some(parent) = key_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let key = SigningKey::generate(&mut OsRng);
+    std::fs::write(&key_path, hex::encode(key.to_bytes()))?;
+    Ok(key)
 }
 
 fn now_secs() -> u64 {
@@ -264,9 +294,10 @@ fn main() -> Result<()> {
             mine,
             dim,
             block_time,
+            miner_key,
         } => {
             let store = ChainStore::open(&data_dir)?;
-            let node_key = SigningKey::generate(&mut OsRng);
+            let node_key = load_or_create_key(&data_dir, miner_key.as_deref())?;
             let miner_addr = pubkey_hash(&node_key.verifying_key().to_bytes());
             let state = NodeState::new(store, block_time);
             state.ensure_genesis(miner_addr)?;
@@ -300,6 +331,35 @@ fn main() -> Result<()> {
                             }],
                         }];
                         txs.extend(st.drain_mempool());
+
+                        let mut mode = PouwMode::FallbackGemm;
+                        if let Some((op, amount, payload)) = st.find_claimable_job() {
+                            let (output_hash, _) = execute_compute_job(&backend, &payload);
+                            let mut claim_tx = Transaction {
+                                kind: TxKind::JobClaim { output_hash },
+                                inputs: vec![TxInput {
+                                    prev_out: op,
+                                    pubkey: [0; 32],
+                                    signature: vec![],
+                                }],
+                                outputs: vec![TxOutput {
+                                    amount,
+                                    lock: OutputLock::ChallengeLocked {
+                                        miner_pubkey_hash: miner_addr,
+                                        unlock_height: height + CHALLENGE_WINDOW,
+                                        job_txid: op.txid,
+                                        claimed_output_hash: output_hash,
+                                    },
+                                }],
+                            };
+                            claim_tx.sign_all(&node_key);
+                            mode = PouwMode::PaidJob {
+                                job_txid: op.txid,
+                                output_hash,
+                            };
+                            txs.push(claim_tx);
+                        }
+
                         let merkle_root = compute_merkle_root(&txs);
                         let header = mine_header(
                             &backend,
@@ -309,7 +369,7 @@ fn main() -> Result<()> {
                                 merkle_root,
                                 timestamp: now_secs(),
                                 difficulty_target: target,
-                                mode: PouwMode::FallbackGemm,
+                                mode: mode.clone(),
                                 matrix_dim: dim,
                             },
                         );
@@ -319,9 +379,10 @@ fn main() -> Result<()> {
                         } else {
                             let h = block.header.block_hash();
                             println!(
-                                "Mined Block #{height} | hash={}.. | nonce={}",
+                                "Mined Block #{height} | hash={}.. | nonce={} | mode={:?}",
                                 hex::encode(&h[..6]),
-                                block.header.nonce
+                                block.header.nonce,
+                                mode
                             );
                             let _ = st.gossip_tx.send(P2pMessage::NewBlock(Box::new(block)));
                         }

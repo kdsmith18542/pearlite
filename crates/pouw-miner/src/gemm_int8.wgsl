@@ -7,19 +7,51 @@ struct Params {
 @group(0) @binding(2) var<storage, read> mat_b: array<i32>;
 @group(0) @binding(3) var<storage, read_write> mat_c: array<i32>;
 
+const TILE: u32 = 16u;
+
+var<workgroup> tile_a: array<i32, 256>;
+var<workgroup> tile_b: array<i32, 256>;
+
 @compute @workgroup_size(16, 16, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
     let row = gid.x;
     let col = gid.y;
+    let lr = lid.x;
+    let lc = lid.y;
     let n = params.dim;
 
-    if (row >= n || col >= n) {
-        return;
+    var acc: i32 = 0;
+    let num_tiles = (n + TILE - 1u) / TILE;
+
+    for (var t: u32 = 0u; t < num_tiles; t = t + 1u) {
+        let a_col = t * TILE + lc;
+        let b_row = t * TILE + lr;
+
+        if (row < n && a_col < n) {
+            tile_a[lr * TILE + lc] = mat_a[row * n + a_col];
+        } else {
+            tile_a[lr * TILE + lc] = 0;
+        }
+
+        if (b_row < n && col < n) {
+            tile_b[lr * TILE + lc] = mat_b[b_row * n + col];
+        } else {
+            tile_b[lr * TILE + lc] = 0;
+        }
+
+        workgroupBarrier();
+
+        for (var k: u32 = 0u; k < TILE; k = k + 1u) {
+            acc = acc + tile_a[lr * TILE + k] * tile_b[k * TILE + lc];
+        }
+
+        workgroupBarrier();
     }
 
-    var acc: i32 = 0;
-    for (var k: u32 = 0u; k < n; k = k + 1u) {
-        acc = acc + mat_a[row * n + k] * mat_b[k * n + col];
+    if (row < n && col < n) {
+        mat_c[row * n + col] = acc;
     }
-    mat_c[row * n + col] = acc;
 }
