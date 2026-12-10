@@ -24,6 +24,7 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 * [docs/FORGE_TICKET.md](docs/FORGE_TICKET.md) — P2 forge-transcript-ticket research design (not consensus yet)
 * [docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md) — Phase 4 audit/testnet entry criteria
 * [docs/GENESIS.md](docs/GENESIS.md) — Candidate genesis parameters and freeze checklist
+* [docs/RELEASE.md](docs/RELEASE.md) — Reproducible release build, checksums, testnet/mainnet gates
 * [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) — Hosting the website, explorer and pool on a single VPS (includes the live reference deployment)
 * [docs/IMPROVEMENT_PLAN.md](docs/IMPROVEMENT_PLAN.md) — Consensus/tokenomics review with per-item status
 

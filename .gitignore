@@ -20,3 +20,6 @@ data/
 *.pool.key
 *.shares.json
 *.shares.json.tmp
+
+# Release artifacts
+dist/

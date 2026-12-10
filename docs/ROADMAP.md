@@ -94,6 +94,6 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] `node verify` passes on the live chain (19/19 blocks re-executed); reorg/restart/pool-restart drills documented in [DRILLS.md](DRILLS.md). Repeat on the frozen genesis candidate before launch.
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 
-- [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
+- [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance. Release packaging is ready in [RELEASE.md](RELEASE.md).
 - [ ] **Public Incentivized Testnet:** Multi-vendor GPU stress test (GTX 10-series Pascal, RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc).
 - [ ] **Fair-Launch Mainnet Genesis:** 0% premine, 0% VC allocation, 100% mined via PoUW + real AI compute fees.
