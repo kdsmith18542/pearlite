@@ -134,6 +134,13 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// A template timestamp that is strictly greater than median-time-past even when
+/// several shares/blocks are found in the same wall-clock second.
+fn template_timestamp(recent: &[BlockHeader], now: u64) -> u64 {
+    let mtp = median_time_past(recent).unwrap_or(0);
+    now.max(mtp.saturating_add(1))
+}
+
 pub async fn start_pool_server(
     listen_addr: String,
     state: Arc<NodeState>,
@@ -244,8 +251,7 @@ async fn handle_worker(
             .store
             .recent_headers(MEDIAN_TIME_PAST_WINDOW)
             .unwrap_or_default();
-        let mtp = median_time_past(&recent).unwrap_or(0);
-        let timestamp = now_secs().max(mtp.saturating_add(1));
+        let timestamp = template_timestamp(&recent, now_secs());
         *cached = Some((height, tip_hash, rev, timestamp));
         *cached_txs = txs.clone();
         *cached_target = network_target;
@@ -601,6 +607,31 @@ pub fn run_pool_payout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_template_timestamp_is_strictly_above_mtp() {
+        // Eleven headers with several repeated timestamps: the median can equal
+        // the newest timestamp, so a template must advance by at least one second.
+        let headers: Vec<BlockHeader> = (0..11)
+            .map(|i| BlockHeader {
+                height: i,
+                prev_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                timestamp: 1_000,
+                difficulty_target: [0xffu8; 32],
+                nonce: 0,
+                pouw_cert: consensus::PouwCertificate {
+                    mode: PouwMode::FallbackGemm,
+                    matrix_dim: POUW_MATRIX_DIM,
+                    output_commitment: [0u8; 32],
+                    spot_checks: vec![],
+                    work_hash: [0u8; 32],
+                },
+            })
+            .collect();
+        assert_eq!(template_timestamp(&headers, 999), 1_001);
+        assert_eq!(template_timestamp(&headers, 2_000), 2_000);
+    }
 
     #[test]
     fn test_forged_share_is_rejected_by_full_verification() {

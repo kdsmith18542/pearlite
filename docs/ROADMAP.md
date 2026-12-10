@@ -61,7 +61,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 **P1 — economics & pool**
 - [x] **Pool share replay:** reject duplicate submitted headers and randomise the worker nonce start (`crates/node/src/pool.rs`).
 - [x] **Pool share forgery:** every share is fully re-executed (`verify_share` → `verify_pouw_full_work`). Regression: `test_forged_share_is_rejected_by_full_verification`.
-- [x] **T1–T8 tokenomics DECIDED** (code pending): 1B cap / ~347 PRLT start; 10 PRLT tail; 30k-block ramp; LWMA 60 + timestamp rules; 2 MB / 100 jobs / 1 unit-per-byte fees, fee-rate ordering; 5% job burn after P0.1; `CHALLENGE_WINDOW` 720; 6 decimals; no treasury, opt-in 1% pool fee. Details in IMPROVEMENT_PLAN §P1-Tokenomics.
+- [x] **T1–T8 tokenomics DONE:** 1B cap / ~347 PRLT start; 10 PRLT tail; 30k-block ramp; LWMA 60 + timestamp rules; 2 MB / 100 jobs / 1 unit-per-byte fees, fee-rate ordering; 5% job burn after P0.1; `CHALLENGE_WINDOW` 720; 6 decimals; no treasury, opt-in 1% pool fee. Details in IMPROVEMENT_PLAN §P1-Tokenomics.
 - [x] **T1–T8 implement:** 347 PRLT start, 10 PRLT tail, 30k ramp, 5% job burn, LWMA 60, timestamp rules, 2 MB/100-job caps, 1 nacre/byte relay floor + fee-rate ordering, 720-block lock, integer emission test to the 1B band. Pool fee defaults to 1% (`--pool-fee-bps`).
 
 **P2 — useful, GPU-bound work**
@@ -82,7 +82,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 ## Phase 3.6: Hosted Pool & Explorer (done)
 - [x] **Single-VPS deployment:** `pearlite-pool.service` on an a small VPS serving P2P `9333`, pool `9340`, public read-only RPC `9334` behind nginx, and the built-in explorer at `/`.
 - [x] **Operational hardening:** ufw (22/80/443/9333/9340), systemd restart policy, loopback-only write RPC, read-only public listener.
-- [x] **End-to-end proof:** a GTX 1080 worker mined 62 shares into the hosted pool, producing 15 blocks; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
+- [x] **End-to-end proof:** a GTX 1080 worker mined 63 shares into the hosted pool, producing 20 blocks; `node verify` re-executed 20/20; runbook in [DEPLOY_VPS.md](DEPLOY_VPS.md).
 - [ ] **TLS + domain:** planned domain **example.org** (availability checked, order pending); certbot once pointed at the host, then link the explorer from the README.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
@@ -91,7 +91,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
 - [x] **P1** closed (pool forgery, mempool/P2P limits, `Cargo.lock`/`--locked`, T1–T8).
 - [ ] Genesis parameters frozen: supply, emission schedule, decimals, `CHALLENGE_WINDOW`, block time, `POUW_MATRIX_DIM` (code defaults are in place; freeze at launch).
-- [ ] `node verify` passes on the full chain; reorg, restart and pool-restart drills documented.
+- [ ] `node verify` passes on the full chain; reorg, restart and pool-restart drills documented (live check: 20/20 blocks verified on the hosted chain).
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
