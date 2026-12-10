@@ -1434,6 +1434,60 @@ mod tests {
     }
 
     #[test]
+    fn test_reorg_to_heavier_chain_rebuilds_utxos_and_indexes() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_reorg_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let addr_a = [0xa1u8; 32];
+        let addr_b = [0xb2u8; 32];
+
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a);
+        store.commit_block(&genesis).unwrap();
+        let t1 = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let b1 = build_block_to(1, genesis.header.block_hash(), t1, 1_700_000_060, addr_a);
+        store.commit_block(&b1).unwrap();
+        let t2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
+        let b2 = build_block_to(2, b1.header.block_hash(), t2, 1_700_000_120, addr_a);
+        store.commit_block(&b2).unwrap();
+        let old_txid = b2.txs[0].txid();
+
+        // Heavier alternative chain: same genesis, four new blocks to addr_b.
+        let mut alt = vec![genesis.clone()];
+        let mut headers = vec![genesis.header.clone()];
+        for i in 1..=4u64 {
+            let target = retarget_difficulty_target(&headers, 60);
+            let blk = build_block_to(
+                i,
+                alt.last().unwrap().header.block_hash(),
+                target,
+                1_700_000_000 + i * 60,
+                addr_b,
+            );
+            headers.push(blk.header.clone());
+            alt.push(blk);
+        }
+        assert!(store.try_reorg_full_chain(&alt).unwrap());
+        assert_eq!(store.tip().unwrap().unwrap().0, 4);
+        assert_eq!(store.tip().unwrap().unwrap().1, alt[4].header.block_hash());
+        assert_eq!(store.tx_height(&old_txid).unwrap(), None);
+        assert_eq!(
+            store.balance_of(&addr_b).unwrap(),
+            alt[1..]
+                .iter()
+                .map(|b| b.txs[0].outputs[0].amount)
+                .sum::<u64>()
+        );
+        assert_eq!(store.balance_of(&addr_a).unwrap(), 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_paid_job_relabel_is_rejected_at_commit() {
         let path =
             std::env::temp_dir().join(format!("pearlite_relabel_test_{}.redb", std::process::id()));

@@ -87,11 +87,11 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
 
-**Entry criteria** (all must hold before opening the testnet; full scope in [AUDIT_SCOPE.md](AUDIT_SCOPE.md)):
+**Entry criteria** (all must hold before opening the testnet; full scope in [AUDIT_SCOPE.md](AUDIT_SCOPE.md), drills in [DRILLS.md](DRILLS.md)):
 - [x] Every Phase 3.5 **P0** item closed, with a regression test per exploit.
 - [x] **P1** closed (pool forgery, mempool/P2P limits, `Cargo.lock`/`--locked`, T1–T8).
 - [ ] Genesis parameters frozen: supply, emission schedule, decimals, `CHALLENGE_WINDOW`, block time, `POUW_MATRIX_DIM` (code defaults are in place; freeze at launch).
-- [ ] `node verify` passes on the full chain; reorg, restart and pool-restart drills documented (live check: 20/20 blocks verified on the hosted chain).
+- [x] `node verify` passes on the live chain (20/20 blocks re-executed); reorg/restart/pool-restart drills documented in [DRILLS.md](DRILLS.md). Repeat on the frozen genesis candidate before launch.
 - [ ] Audit scope agreed and scheduled (code freeze date set).
 
 - [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
