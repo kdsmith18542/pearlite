@@ -52,9 +52,9 @@ instruction directly.
 | :--- | :--- | :--- |
 | NVIDIA Vulkan (wgpu) | measured | GTX 1080 table above |
 | NVIDIA CUDA `dp4a` | measured | GTX 1080 table above |
-| AMD ROCm/HIP | **not verified** | no AMD GPU on the build host; feature-gated backend still open |
+| AMD ROCm/HIP | **deferred** | no AMD GPU on the build host; maintainer accepted deferral 2026-12-10 |
 | AMD Vulkan (wgpu) | expected | same WGSL kernel, not benchmarked here |
-| Intel Arc (Vulkan) | expected | same WGSL kernel, not benchmarked here |
+| Intel Arc (Vulkan) | **deferred** | no Intel GPU on the build host; maintainer accepted deferral 2026-12-10 |
 | Apple Metal (wgpu) | expected | same WGSL kernel, not benchmarked here |
 | CPU fallback | measured | bit-exact reference on every test run |
 

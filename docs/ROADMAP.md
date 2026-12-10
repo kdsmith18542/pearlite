@@ -27,7 +27,7 @@
 - [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling with 4×4 register blocking per thread (64×64 output block) and reusable GPU buffers (`113.544 GOPS` at 256×256, `269.638 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
 - [x] **4× `i8` Packing (`extractBits`):** Matrices upload as packed `u32` words (4× `i8` each) and are unpacked in-kernel.
 - [x] **Optional CUDA Backend:** Feature-gated `cuda` backend (`nvcc` + `__dp4a`) in `crates/pouw-miner/src/gemm_cuda.cu`; `559-576 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match.
-- [ ] **Optional ROCm/HIP Backend:** AMD equivalent of the CUDA path behind a feature flag.
+- [ ] **Optional ROCm/HIP Backend:** AMD equivalent of the CUDA path behind a feature flag. **Deferred by maintainer decision 2026-12-10** (no AMD hardware to compile/verify).
 - [x] **Stratum-PRLT Pool Protocol:** Pool node (`node pool`, full P2P + JSON-RPC + pool), worker miner (`node pool-mine`), and pro-rata payout (`node pool-payout`) in `crates/node/src/pool.rs`. Shares persist to `<data_dir>.pool.shares.json` across restarts (batched every 5 s); templates include mempool txs and claim their fees.
 - [x] **Built-in Explorer & Web UI:** `GET /` serves a self-contained explorer; new RPC surface `getchainstats`, `getblockhash`, `gettransaction`, `getaddresshistory` backed by `tx_location` / `address_history` indexes in `crates/storage`. Deployment guide in `docs/DEPLOY_VPS.md`.
 
@@ -72,7 +72,7 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] **Hashrate unit (1 H = one INT8 MAC):** `node bench` prints PRLT H/s, `getnetworkhashps` derives it from the tip target, and [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) defines the unit.
 - [x] **Pascal `dp4a` / WGSL tuning:** measured **644.7 GOPS** CUDA (`__dp4a`, 512×512) and **286.3 GOPS** WGSL after raising `KTILE` to 32 (bit-exact); `dot4I8Packed` is absent from wgpu/naga 22. Further tuning toward the ~35 TOPS peak is optional backlog.
 - [x] **Pascal driver/toolkit pinning:** R580 legacy + `sm_61` toolkit guidance recorded in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
-- [ ] **Cross-vendor tensor path:** evaluated in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md); optional only if bit-exact. ROCm/HIP remains blocked on AMD hardware.
+- [ ] **Cross-vendor tensor path:** evaluated in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md); optional only if bit-exact. **Deferred by maintainer decision 2026-12-10** with ROCm/HIP/Intel hardware unavailable.
 
 **P3 — docs & positioning**
 - [x] **Correct PIP-3 claims:** draft status, certificate-version wording, and the disputed GPU list are qualified/cited; unsourced "ZK tax" and "`noise_rank` exploit" claims are softened in IMPROVEMENT_PLAN §P3.
