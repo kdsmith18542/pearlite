@@ -33,12 +33,17 @@
   .net { display:none; font-size:11px; font-weight:700; letter-spacing:1px; text-transform:uppercase; color:#1b1300; background:var(--warn); border-radius:4px; padding:2px 7px; }
   .notice { display:none; background:#2a1f0a; color:var(--warn); border-bottom:1px solid #5a4214; padding:9px 20px; text-align:center; }
   .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+  nav a { margin-right:12px; color:var(--dim); }
+  nav a.on { color:var(--fg); }
+  .rules { color:var(--dim); padding-left:20px; }
+  .rules li { margin-bottom:4px; }
 </style>
 </head>
 <body>
 <header>
   <h1>Pearlite <span>PRLT</span></h1>
   <span id="net" class="net"></span>
+  <nav><a id="nav-chain" onclick="go('overview')">Chain</a><a id="nav-pool" onclick="go('pool')">Pool</a></nav>
   <div class="grow"></div>
   <input id="q" placeholder="height, block hash, txid or address" size="42">
   <button onclick="doSearch()">Search</button>
@@ -75,17 +80,24 @@ function showNetwork(name) {
   document.title = `Pearlite Explorer (${label})`;
 }
 
-async function loadOverview() {
-  try {
-    const s = await RPC('getchainstats');
-    if (typeof s.decimals === 'number') DECIMALS = s.decimals;
-    showNetwork(s.network);
-    el('stats').innerHTML = `
+// Chain stats strip shown above every page.
+async function loadStatsOnly() {
+  const s = await RPC('getchainstats');
+  if (typeof s.decimals === 'number') DECIMALS = s.decimals;
+  showNetwork(s.network);
+  el('stats').innerHTML = `
       <div class="stat"><b>${fmt(s.height)}</b><small>block height</small></div>
       <div class="stat"><b>${fmt(s.mempool_size)}</b><small>mempool txs</small></div>
       <div class="stat"><b>${fmt(s.utxo_count)}</b><small>UTXOs</small></div>
       <div class="stat"><b>${prlt(s.circulating_supply)}</b><small>circulating PRLT</small></div>
       <div class="stat"><b>${fmt(s.peer_count)}</b><small>peers</small></div>`;
+  return s;
+}
+
+async function loadOverview() {
+  setView('overview');
+  try {
+    const s = await loadStatsOnly();
     const rows = [];
     const top = Math.max(0, s.height - 14);
     for (let h = s.height; h >= top; h--) {
@@ -108,6 +120,7 @@ async function loadOverview() {
 }
 
 async function showBlock(h) {
+  setView('detail');
   try {
     const b = await RPC('getblock', [h]);
     const txs = b.txs.map((t, i) => `<tr>
@@ -127,6 +140,7 @@ async function showBlock(h) {
 
 async function showTx(txid) {
   if (!txid) return;
+  setView('detail');
   try {
     const r = await RPC('gettransaction', [txid]);
     el('view').innerHTML = `<h3>Transaction ${short(txid)}</h3>
@@ -137,6 +151,7 @@ async function showTx(txid) {
 }
 
 async function showAddress(addr) {
+  setView('detail');
   try {
     const r = await RPC('getaddresshistory', [addr]);
     const rows = r.history.map(x => `<tr>
@@ -147,6 +162,92 @@ async function showAddress(addr) {
       <p class="mono">${esc(addr)}</p>
       <p>Balance: <b>${prlt(r.balance)} PRLT</b> <span class="dim">(${fmt(r.balance)} nacre)</span></p>
       <table><tr><th>Height</th><th>Txid</th></tr>${rows || '<tr><td colspan="2" class="dim">no history</td></tr>'}</table>`;
+  } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+// The view on screen. The timer refreshes only the overview and pool pages,
+// so a block, transaction or address being read is never replaced.
+let VIEW = 'overview';
+function setView(name) {
+  VIEW = name;
+  el('nav-chain').className = name === 'pool' || name === 'worker' ? '' : 'on';
+  el('nav-pool').className = name === 'pool' || name === 'worker' ? 'on' : '';
+}
+function go(name) {
+  if (name === 'pool') { location.hash = 'pool'; return showPool(); }
+  history.replaceState(null, '', location.pathname);
+  return loadOverview();
+}
+
+async function showPool() {
+  setView('pool');
+  try {
+    const p = await RPC('getpoolstats');
+    if (!p.pool_running) {
+      el('view').innerHTML = '<h3>Pool</h3><p class="dim">This node does not run a pool.</p>';
+      return;
+    }
+    const host = location.hostname || '<pool host>';
+    const blocks = p.recent_blocks.map(b => `<tr>
+      <td><a onclick="showBlock(${Number(b.height)})">${fmt(b.height)}</a></td>
+      <td>${fmt(b.shares)}</td>
+      <td>${fmt(b.workers)}</td>
+      <td>${fmt(b.unlock_height)}</td>
+      <td>${b.unlocked ? '<span style="color:var(--ok)">unlocked</span>' : '<span class="dim">locked</span>'}</td>
+    </tr>`).join('');
+    el('view').innerHTML = `<h3>Pool</h3>
+      <div class="stats">
+        <div class="stat"><b>${fmt(p.round_workers)}</b><small>workers this round</small></div>
+        <div class="stat"><b>${fmt(p.round_shares)}</b><small>shares this round</small></div>
+        <div class="stat"><b>${fmt(p.blocks_found)}</b><small>blocks found</small></div>
+        <div class="stat"><b>${fmt(p.rounds_locked)}</b><small>rounds awaiting unlock</small></div>
+        <div class="stat"><b>${p.next_unlock_height == null ? '-' : fmt(p.next_unlock_height)}</b><small>next unlock height</small></div>
+      </div>
+      <h3>Start mining</h3>
+      <pre class="mono">cargo run --release -p wallet -- keygen --out worker.key
+cargo run --release -p node -- pool-mine \\
+  --pool ${esc(host)}:${Number(p.stratum_port)} \\
+  --worker-key-file worker.key</pre>
+      <p class="dim">Payouts go to the address printed by <code>keygen</code>. Mining uses the GPU through
+        Vulkan, Metal or DX12 and falls back to the CPU.</p>
+      <h3>Payout rules</h3>
+      <ul class="rules">
+        <li>Each block the pool finds closes a round. That block's reward is split by the shares submitted in that round.</li>
+        <li>Block rewards are locked for ${fmt(p.challenge_window)} blocks (about 12 hours). A round is paid in the first payout run after its block unlocks.</li>
+        <li>The operator may take a pool fee (1% by default) and set a minimum payout; smaller amounts carry over.</li>
+        <li>Payouts appear in your address history.</li>
+      </ul>
+      <h3>Your shares</h3>
+      <div class="row"><input id="waddr" placeholder="your payout address (64 hex)" size="70">
+        <button onclick="showWorker(el('waddr').value.trim())">Look up</button></div>
+      <h3>Recent pool blocks</h3>
+      <table><tr><th>Height</th><th>Shares</th><th>Workers</th><th>Unlock height</th><th>Status</th></tr>
+      ${blocks || '<tr><td colspan="5" class="dim">no blocks yet</td></tr>'}</table>`;
+  } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+async function showWorker(addr) {
+  setView('worker');
+  try {
+    const w = await RPC('getpoolworker', [addr]);
+    const rows = w.recent_rounds.map(r => `<tr>
+      <td><a onclick="showBlock(${Number(r.height)})">${fmt(r.height)}</a></td>
+      <td>${fmt(r.shares)} / ${fmt(r.round_shares)}</td>
+      <td>${(100 * r.shares / Math.max(1, r.round_shares)).toFixed(2)}%</td>
+      <td>${fmt(r.unlock_height)}</td>
+      <td>${r.unlocked ? '<span style="color:var(--ok)">unlocked</span>' : '<span class="dim">locked</span>'}</td>
+    </tr>`).join('');
+    el('view').innerHTML = `<h3>Worker</h3>
+      <p class="mono">${esc(w.address)}</p>
+      <div class="stats">
+        <div class="stat"><b>${fmt(w.round_shares)}</b><small>shares this round</small></div>
+        <div class="stat"><b>${fmt(w.total_shares)}</b><small>shares all time</small></div>
+      </div>
+      <h3>Rounds you shared in <span class="dim">(last ${fmt(w.recent_rounds_window)} pool blocks)</span></h3>
+      <table><tr><th>Block</th><th>Your shares</th><th>Your part</th><th>Unlock height</th><th>Status</th></tr>
+      ${rows || '<tr><td colspan="5" class="dim">none in recent rounds</td></tr>'}</table>
+      <p><a onclick="showAddress('${esc(w.address)}')">Payouts and balance for this address</a> ·
+        <a onclick="go('pool')">← pool</a></p>`;
   } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 
@@ -163,8 +264,11 @@ async function doSearch() {
   el('view').innerHTML = '<p class="err">Enter a block height, a 64-char txid or address.</p>';
 }
 el('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
-loadOverview();
-setInterval(loadOverview, 15000);
+if (location.hash === '#pool') { loadStatsOnly().catch(() => {}); showPool(); } else { loadOverview(); }
+setInterval(() => {
+  if (VIEW === 'overview') loadOverview();
+  else if (VIEW === 'pool') { loadStatsOnly().catch(() => {}); showPool(); }
+}, 15000);
 </script>
 </body>
 </html>

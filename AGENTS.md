@@ -8,8 +8,10 @@ Pearlite (`PRLT`) is a Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Lay
   ```bash
   cargo fmt --all -- --check
   cargo clippy -j 8 --locked --workspace --all-targets -- -D warnings
-  cargo test -j 8 --locked --workspace
+  cargo test -j 8 --locked --workspace -- --test-threads=4
   ```
+- `-j` limits compiling only; `cargo test` otherwise runs one test per hardware thread, and the mining, GEMM and ML-DSA tests keep every core busy. Keep `--test-threads=4` (lower it if the CPU runs hot). The dev profile is lightly optimized for the same reason.
+- A mining test that never finishes usually means a GPU path is not bit-exact with the CPU reference (rule 1): every nonce fails verification, so the search never ends. Run `cargo test -j 8 -p pouw-miner` first.
 
 ## Workspace Crates
 - `crates/utxo`: UTXO types, ML-DSA-44 (FIPS 204) signatures with legacy Ed25519 sunset, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants.

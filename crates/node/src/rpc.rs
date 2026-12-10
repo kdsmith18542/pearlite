@@ -521,39 +521,27 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
         "getpoolstats" => {
             // Read-only aggregate for the pool page. No worker connection details.
             let tip_h = state.store.tip()?.map(|t| t.0).unwrap_or(0);
-            match state.pool_stats.lock().unwrap().clone() {
-                Some(ps) => Ok(json!({
-                    "workers": ps.workers,
-                    "total_shares": ps.total_shares,
-                    "blocks_found": ps.blocks_found,
-                    "tip_height": tip_h,
-                    "challenge_window": utxo::CHALLENGE_WINDOW,
-                    "next_unlock_height": tip_h.saturating_add(utxo::CHALLENGE_WINDOW),
-                })),
-                None => Ok(json!({
-                    "workers": 0,
-                    "total_shares": 0,
-                    "blocks_found": 0,
-                    "tip_height": tip_h,
-                    "challenge_window": utxo::CHALLENGE_WINDOW,
+            Ok(match state.pool.get() {
+                Some(view) => view.stats_json(tip_h),
+                None => json!({
                     "pool_running": false,
-                })),
-            }
+                    "tip_height": tip_h,
+                    "challenge_window": utxo::CHALLENGE_WINDOW,
+                }),
+            })
         }
         "getpoolworker" => {
-            // Per-worker lookup by address: shares only, no connection details.
+            // Per-worker lookup by payout address: shares only, no connection details.
             let addr_hex = params
                 .get(0)
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing address param"))?;
-            let stats = state.pool_stats.lock().unwrap().clone().unwrap_or_default();
-            let shares = stats.shares.get(addr_hex).copied().unwrap_or(0);
-            Ok(json!({
-                "address": addr_hex,
-                "shares": shares,
-                "total_shares": stats.total_shares,
-                "blocks_found": stats.blocks_found,
-            }))
+            let view = state
+                .pool
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("this node is not running a pool"))?;
+            let tip_h = state.store.tip()?.map(|t| t.0).unwrap_or(0);
+            view.worker_json(addr_hex, tip_h)
         }
         _ => Err(anyhow::anyhow!("unknown method: {method}")),
     }

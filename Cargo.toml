@@ -31,3 +31,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.40", features = ["net", "rt-multi-thread", "macros", "io-util", "sync", "time", "signal"] }
 wgpu = "22.1"
+
+# Tests mine blocks, verify GEMMs and sign with ML-DSA. Unoptimized, they keep
+# every core busy for many minutes; light optimization keeps test runs short.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

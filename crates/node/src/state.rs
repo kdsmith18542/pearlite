@@ -145,14 +145,6 @@ impl MempoolMeta {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PoolStats {
-    pub total_shares: u64,
-    pub workers: usize,
-    pub blocks_found: u64,
-    pub shares: HashMap<String, u64>,
-}
-
 pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
@@ -179,9 +171,9 @@ pub struct NodeState {
     pub target_block_time_secs: u64,
     /// Worker VRAM budget in MB; jobs declaring more are not claimed.
     pub miner_vram_mb: AtomicU64,
-    /// Pool accounting snapshot for `getpoolstats`/`getpoolworker` (pool mode only).
-    /// Contains share counts only, never worker connection details.
-    pub pool_stats: Mutex<Option<PoolStats>>,
+    /// Pool view for `getpoolstats`/`getpoolworker`, set when the pool server
+    /// starts. It holds share counts by payout address, never connection details.
+    pub pool: std::sync::OnceLock<crate::pool::PoolView>,
 }
 
 impl NodeState {
@@ -202,12 +194,8 @@ impl NodeState {
             inbound_peers: Mutex::new(HashMap::new()),
             target_block_time_secs,
             miner_vram_mb: AtomicU64::new(utxo::DEFAULT_MIN_VRAM_MB),
-            pool_stats: Mutex::new(None),
+            pool: std::sync::OnceLock::new(),
         })
-    }
-
-    pub fn set_pool_stats(&self, stats: PoolStats) {
-        *self.pool_stats.lock().unwrap() = Some(stats);
     }
 
     #[cfg(test)]

@@ -8,7 +8,7 @@ use consensus::{
 use pouw_miner::{mine_header_until, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -98,6 +98,179 @@ fn round_shares(
             (d > 0).then(|| (w.clone(), d))
         })
         .collect()
+}
+
+/// Pool blocks kept for `getpoolstats`: more than one reward lock's worth, so
+/// every round still awaiting its unlock is counted.
+pub const POOL_BLOCK_HISTORY: usize = 1024;
+/// Rounds kept with their per-worker shares, for `getpoolworker`.
+pub const POOL_RECENT_ROUNDS: usize = 32;
+/// Blocks listed by `getpoolstats`.
+const POOL_STATS_BLOCKS: usize = 10;
+
+/// One block found by the pool, without its per-worker shares.
+#[derive(Debug, Clone, PartialEq)]
+struct PoolBlockSummary {
+    height: u64,
+    hash: String,
+    shares: u64,
+    workers: usize,
+}
+
+/// Read-only view of the running pool for the public RPC. It shares the live
+/// accounting with the pool server and keeps a bounded history of rounds, so
+/// answering a query never reads the rounds file. Nothing in it identifies a
+/// worker's connection; workers are known only by payout address.
+pub struct PoolView {
+    /// Port the pool protocol listens on, shown in the connect command.
+    stratum_port: u16,
+    accounting: Arc<Mutex<PoolAccounting>>,
+    blocks: Mutex<VecDeque<PoolBlockSummary>>,
+    recent: Mutex<VecDeque<RoundRecord>>,
+}
+
+impl PoolView {
+    /// Build the view from the live accounting and the rounds recorded so far.
+    pub fn new(
+        stratum_port: u16,
+        accounting: Arc<Mutex<PoolAccounting>>,
+        rounds: &[RoundRecord],
+    ) -> Self {
+        let view = Self {
+            stratum_port,
+            accounting,
+            blocks: Mutex::new(VecDeque::new()),
+            recent: Mutex::new(VecDeque::new()),
+        };
+        let start = rounds.len().saturating_sub(POOL_BLOCK_HISTORY);
+        for record in &rounds[start..] {
+            view.record_round(record.clone());
+        }
+        view
+    }
+
+    /// Add a newly recorded round. The legacy migration record (`hash: None`)
+    /// stands for many blocks at once and is not listed.
+    pub fn record_round(&self, record: RoundRecord) {
+        let Some(hash) = record.hash.clone() else {
+            return;
+        };
+        {
+            let mut blocks = self.blocks.lock().unwrap();
+            blocks.push_back(PoolBlockSummary {
+                height: record.height,
+                hash,
+                shares: record.shares.values().sum(),
+                workers: record.shares.len(),
+            });
+            while blocks.len() > POOL_BLOCK_HISTORY {
+                blocks.pop_front();
+            }
+        }
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back(record);
+        while recent.len() > POOL_RECENT_ROUNDS {
+            recent.pop_front();
+        }
+    }
+
+    /// Aggregate pool statistics at chain tip `tip`.
+    pub fn stats_json(&self, tip: u64) -> Value {
+        let (total_shares, blocks_found, workers_all_time, round_workers, round_shares) = {
+            let acc = self.accounting.lock().unwrap();
+            let empty = HashMap::new();
+            let start = acc.round_start.as_ref().unwrap_or(&empty);
+            let (mut rw, mut rs) = (0usize, 0u64);
+            for (w, n) in &acc.shares {
+                let d = n.saturating_sub(*start.get(w).unwrap_or(&0));
+                if d > 0 {
+                    rw += 1;
+                    rs += d;
+                }
+            }
+            (acc.total_shares, acc.blocks_found, acc.shares.len(), rw, rs)
+        };
+        let blocks = self.blocks.lock().unwrap();
+        let locked: Vec<u64> = blocks
+            .iter()
+            .map(|b| b.height.saturating_add(CHALLENGE_WINDOW))
+            .filter(|&unlock| unlock > tip)
+            .collect();
+        let recent_blocks: Vec<Value> = blocks
+            .iter()
+            .rev()
+            .take(POOL_STATS_BLOCKS)
+            .map(|b| {
+                let unlock = b.height.saturating_add(CHALLENGE_WINDOW);
+                json!({
+                    "height": b.height,
+                    "hash": b.hash,
+                    "shares": b.shares,
+                    "workers": b.workers,
+                    "unlock_height": unlock,
+                    "unlocked": unlock <= tip,
+                })
+            })
+            .collect();
+        json!({
+            "pool_running": true,
+            "stratum_port": self.stratum_port,
+            "tip_height": tip,
+            "challenge_window": CHALLENGE_WINDOW,
+            "total_shares": total_shares,
+            "blocks_found": blocks_found,
+            "workers_all_time": workers_all_time,
+            "round_workers": round_workers,
+            "round_shares": round_shares,
+            "rounds_locked": locked.len(),
+            "next_unlock_height": locked.iter().min(),
+            "recent_blocks": recent_blocks,
+        })
+    }
+
+    /// Shares and recent rounds for one payout address (64 hex characters).
+    pub fn worker_json(&self, addr: &str, tip: u64) -> Result<Value> {
+        ensure!(
+            addr.len() == 64 && addr.bytes().all(|c| c.is_ascii_hexdigit()),
+            "address must be 64 hex characters"
+        );
+        let addr = addr.to_ascii_lowercase();
+        let (total, round) = {
+            let acc = self.accounting.lock().unwrap();
+            let total = acc.shares.get(&addr).copied().unwrap_or(0);
+            let start = acc
+                .round_start
+                .as_ref()
+                .and_then(|s| s.get(&addr))
+                .copied()
+                .unwrap_or(0);
+            (total, total.saturating_sub(start))
+        };
+        let recent = self.recent.lock().unwrap();
+        let rounds: Vec<Value> = recent
+            .iter()
+            .rev()
+            .filter_map(|r| {
+                let mine = *r.shares.get(&addr)?;
+                let unlock = r.height.saturating_add(CHALLENGE_WINDOW);
+                Some(json!({
+                    "height": r.height,
+                    "hash": r.hash,
+                    "shares": mine,
+                    "round_shares": r.shares.values().sum::<u64>(),
+                    "unlock_height": unlock,
+                    "unlocked": unlock <= tip,
+                }))
+            })
+            .collect();
+        Ok(json!({
+            "address": addr,
+            "total_shares": total,
+            "round_shares": round,
+            "recent_rounds": rounds,
+            "recent_rounds_window": POOL_RECENT_ROUNDS,
+        }))
+    }
 }
 
 impl PoolAccounting {
@@ -256,14 +429,20 @@ pub async fn start_pool_server(
         loaded.save(&shares_path)?;
     }
     let accounting = Arc::new(Mutex::new(loaded));
+    let rounds = read_rounds(&shares_path).unwrap_or_else(|e| {
+        eprintln!("Pool: could not read the rounds file for stats: {e}");
+        Vec::new()
+    });
+    if state
+        .pool
+        .set(PoolView::new(
+            listener.local_addr()?.port(),
+            accounting.clone(),
+            &rounds,
+        ))
+        .is_err()
     {
-        let acc = accounting.lock().unwrap();
-        state.set_pool_stats(crate::state::PoolStats {
-            total_shares: acc.total_shares,
-            workers: acc.shares.len(),
-            blocks_found: acc.blocks_found,
-            shares: acc.shares.clone(),
-        });
+        eprintln!("Pool: stats view was already set");
     }
     let seen_shares: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
     let connections = Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS));
@@ -499,15 +678,8 @@ async fn handle_worker(
                                     }
                                     last_flush = Instant::now();
                                 }
-                                let snapshot = crate::state::PoolStats {
-                                    total_shares: acc.total_shares,
-                                    workers: acc.shares.len(),
-                                    blocks_found: acc.blocks_found,
-                                    shares: acc.shares.clone(),
-                                };
                                 let ts = acc.total_shares;
                                 drop(acc);
-                                state.set_pool_stats(snapshot);
                                 (ws, ts)
                             };
                             if work_hash <= current_net_target {
@@ -527,24 +699,26 @@ async fn handle_worker(
                                             hash: Some(hex::encode(block.header.block_hash())),
                                             shares: round_shares(&acc.shares, &start),
                                         };
-                                        match append_round(&shares_path, &record) {
-                                            Ok(()) => acc.round_start = Some(acc.shares.clone()),
+                                        let recorded = match append_round(&shares_path, &record) {
+                                            Ok(()) => {
+                                                acc.round_start = Some(acc.shares.clone());
+                                                true
+                                            }
                                             // The shares stay in the open round and are
                                             // paid with the next block.
                                             Err(e) => {
-                                                eprintln!("Pool: failed to record round: {e}")
+                                                eprintln!("Pool: failed to record round: {e}");
+                                                false
                                             }
-                                        }
+                                        };
                                         let _ = acc.save(&shares_path);
                                         last_flush = Instant::now();
-                                        let snapshot = crate::state::PoolStats {
-                                            total_shares: acc.total_shares,
-                                            workers: acc.shares.len(),
-                                            blocks_found: acc.blocks_found,
-                                            shares: acc.shares.clone(),
-                                        };
                                         drop(acc);
-                                        state.set_pool_stats(snapshot);
+                                        if recorded {
+                                            if let Some(view) = state.pool.get() {
+                                                view.record_round(record);
+                                            }
+                                        }
                                         let _ = state
                                             .gossip_tx
                                             .send(P2pMessage::NewBlock(Box::new(block)));
@@ -1552,5 +1726,97 @@ mod tests {
         assert_eq!(round.get("aa"), Some(&3));
         assert_eq!(round.get("bb"), Some(&2));
         assert_eq!(round_shares(&now, &now).len(), 0);
+    }
+
+    fn addr(c: char) -> String {
+        std::iter::repeat_n(c, 64).collect()
+    }
+
+    fn round(height: u64, hash: Option<&str>, shares: &[(&str, u64)]) -> RoundRecord {
+        RoundRecord {
+            height,
+            hash: hash.map(str::to_string),
+            shares: shares.iter().map(|(w, n)| (w.to_string(), *n)).collect(),
+        }
+    }
+
+    #[test]
+    fn test_pool_view_reports_open_round_and_locked_rounds() {
+        let (a, b) = (addr('a'), addr('b'));
+        let acc = PoolAccounting {
+            shares: HashMap::from([(a.clone(), 10), (b.clone(), 4)]),
+            total_shares: 14,
+            blocks_found: 2,
+            round_start: Some(HashMap::from([(a.clone(), 7)])),
+        };
+        let rounds = [
+            round(50, None, &[(a.as_str(), 5)]),
+            round(100, Some("h100"), &[(a.as_str(), 2)]),
+            round(900, Some("h900"), &[(a.as_str(), 1)]),
+        ];
+        let view = PoolView::new(9340, Arc::new(Mutex::new(acc)), &rounds);
+        let s = view.stats_json(1000);
+        assert_eq!(s["stratum_port"], 9340);
+        assert_eq!(s["total_shares"], 14);
+        assert_eq!(s["workers_all_time"], 2);
+        // Open round: 3 new shares from a, 4 from b (not in round_start).
+        assert_eq!(s["round_workers"], 2);
+        assert_eq!(s["round_shares"], 7);
+        // The legacy record is not listed; block 100 unlocked at 820.
+        assert_eq!(s["recent_blocks"].as_array().unwrap().len(), 2);
+        assert_eq!(s["recent_blocks"][0]["height"], 900);
+        assert_eq!(s["recent_blocks"][0]["unlocked"], false);
+        assert_eq!(s["recent_blocks"][1]["unlocked"], true);
+        assert_eq!(s["rounds_locked"], 1);
+        assert_eq!(s["next_unlock_height"], 900 + CHALLENGE_WINDOW);
+
+        view.record_round(round(1000, Some("h1000"), &[(b.as_str(), 4)]));
+        let s = view.stats_json(1000);
+        assert_eq!(s["rounds_locked"], 2);
+        assert_eq!(s["next_unlock_height"], 900 + CHALLENGE_WINDOW);
+        assert_eq!(s["recent_blocks"][0]["workers"], 1);
+    }
+
+    #[test]
+    fn test_pool_view_worker_lookup() {
+        let a = addr('a');
+        let acc = PoolAccounting {
+            shares: HashMap::from([(a.clone(), 10)]),
+            total_shares: 10,
+            blocks_found: 1,
+            round_start: Some(HashMap::from([(a.clone(), 6)])),
+        };
+        let view = PoolView::new(
+            9340,
+            Arc::new(Mutex::new(acc)),
+            &[round(5, Some("h5"), &[(a.as_str(), 6), ("other", 2)])],
+        );
+        assert!(view.worker_json("zz", 10).is_err());
+        assert!(view.worker_json(&"g".repeat(64), 10).is_err());
+        let w = view.worker_json(&a.to_uppercase(), 10).unwrap();
+        assert_eq!(w["address"], a);
+        assert_eq!(w["total_shares"], 10);
+        assert_eq!(w["round_shares"], 4);
+        assert_eq!(w["recent_rounds"][0]["shares"], 6);
+        assert_eq!(w["recent_rounds"][0]["round_shares"], 8);
+        assert_eq!(w["recent_rounds"][0]["unlocked"], false);
+        let none = view.worker_json(&addr('c'), 10).unwrap();
+        assert_eq!(none["total_shares"], 0);
+        assert_eq!(none["recent_rounds"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_pool_view_history_is_bounded() {
+        let view = PoolView::new(9340, Arc::new(Mutex::new(PoolAccounting::default())), &[]);
+        let total = POOL_BLOCK_HISTORY as u64 + 5;
+        for h in 1..=total {
+            view.record_round(round(h, Some("x"), &[("w", 1)]));
+        }
+        assert_eq!(view.blocks.lock().unwrap().len(), POOL_BLOCK_HISTORY);
+        assert_eq!(view.recent.lock().unwrap().len(), POOL_RECENT_ROUNDS);
+        assert_eq!(view.recent.lock().unwrap().back().unwrap().height, total);
+        // Every round within the lock is still counted.
+        let s = view.stats_json(total);
+        assert_eq!(s["rounds_locked"], CHALLENGE_WINDOW);
     }
 }
