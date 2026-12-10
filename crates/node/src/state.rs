@@ -308,15 +308,17 @@ impl NodeState {
     pub fn find_claimable_job(&self) -> Option<(OutPoint, u64, ComputeJobPayload)> {
         let utxos = self.store.load_utxo_set().ok()?;
         let budget = self.miner_vram_mb.load(Ordering::Relaxed);
+        let next_height = self.store.tip().ok().flatten().map(|(h, _, _)| h + 1)?;
         for (op, out) in &utxos.entries {
             if let OutputLock::JobEscrow {
                 model_hash,
                 input_hash,
                 min_vram_mb,
+                expiry_height,
                 ..
             } = out.lock
             {
-                if min_vram_mb > budget {
+                if expiry_height < next_height || min_vram_mb > budget {
                     continue;
                 }
                 if let Some(payload) = self.get_job_payload(&model_hash, &input_hash) {

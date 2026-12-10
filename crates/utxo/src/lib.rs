@@ -569,7 +569,14 @@ impl UtxoSet {
                     );
                     verify_sig(input, &digest, block_height)?;
                 }
-                (TxKind::JobClaim { output_hash, .. }, OutputLock::JobEscrow { .. }) => {
+                (
+                    TxKind::JobClaim { output_hash, .. },
+                    OutputLock::JobEscrow { expiry_height, .. },
+                ) => {
+                    ensure!(
+                        block_height <= *expiry_height,
+                        "job escrow expired at height {expiry_height}"
+                    );
                     // Miner claims the job into a ChallengeLocked output that names
                     // the escrow txid and the committed final output.
                     ensure!(
@@ -1209,6 +1216,37 @@ mod tests {
         refund.sign_all(&buyer);
         // Before expiry must fail
         assert!(utxos.apply_tx(&refund, 10, 0).is_err());
+
+        // A miner cannot claim an expired escrow; the buyer gets it back.
+        let miner = SigningKey::generate();
+        let mut late_claim = Transaction {
+            kind: TxKind::JobClaim {
+                output_hash: [9; 32],
+                layer_roots: vec![[9; 32]],
+            },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: escrow.txid(),
+                    vout: 0,
+                },
+                sig_type: SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                amount: 237,
+                lock: OutputLock::ChallengeLocked {
+                    miner_pubkey_hash: miner.address(),
+                    unlock_height: 11 + CHALLENGE_WINDOW,
+                    job_txid: escrow.txid(),
+                    claimed_output_hash: [9; 32],
+                },
+            }],
+        };
+        late_claim.sign_all(&miner);
+        let err = utxos.apply_tx(&late_claim, 11, 0).unwrap_err().to_string();
+        assert!(err.contains("expired"), "unexpected error: {err}");
+
         // After expiry succeeds
         utxos.apply_tx(&refund, 11, 0).unwrap();
         assert_eq!(utxos.balance_of(&buyer_addr), 250);
