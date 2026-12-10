@@ -378,6 +378,7 @@ impl NodeState {
             .get_job_payload(model_hash, input_hash)
             .ok()
             .flatten()
+            .filter(|payload| payload.validate().is_ok())
     }
 
     pub fn set_miner_vram_mb(&self, mb: u64) {
