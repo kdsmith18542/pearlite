@@ -91,11 +91,23 @@ pub fn is_new_share(seen: &mut HashSet<Hash>, work_hash: Hash) -> bool {
     seen.insert(work_hash)
 }
 
+/// Shares already credited at the current share height. A share is only worth
+/// anything at the newest height (an older one can never become a block), so
+/// the set is cleared whenever the height advances and stays bounded.
+pub type SeenShares = Arc<Mutex<(u64, HashSet<Hash>)>>;
+
 /// Global (cross-connection) replay check. A worker can reconnect, but the pool
-/// must not credit the same header twice.
-pub fn is_new_global_share(seen: &Arc<Mutex<HashSet<Hash>>>, work_hash: Hash) -> bool {
+/// must not credit the same header twice. Shares below the newest height seen
+/// are stale and rejected.
+pub fn is_new_global_share(seen: &SeenShares, height: u64, work_hash: Hash) -> bool {
     let mut seen = seen.lock().unwrap();
-    is_new_share(&mut seen, work_hash)
+    if height < seen.0 {
+        return false;
+    }
+    if height > seen.0 {
+        *seen = (height, HashSet::new());
+    }
+    is_new_share(&mut seen.1, work_hash)
 }
 
 /// Pro-rata payout split: `distributable` is shared by weight, dropping dust below `min_payout`.
@@ -164,7 +176,7 @@ pub async fn start_pool_server(
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
     let accounting = Arc::new(Mutex::new(PoolAccounting::load(&shares_path)));
-    let seen_shares = Arc::new(Mutex::new(HashSet::new()));
+    let seen_shares: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
     let connections = Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS));
     println!(
         "Stratum-PRLT Pool listening on {listen_addr} (shares: {})",
@@ -196,7 +208,7 @@ async fn handle_worker(
     accounting: Arc<Mutex<PoolAccounting>>,
     pool_addr: Hash,
     shares_path: PathBuf,
-    seen_shares: Arc<Mutex<HashSet<Hash>>>,
+    seen_shares: SeenShares,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -364,12 +376,12 @@ async fn handle_worker(
                 let share_target = make_share_target(&current_net_target);
                 let res = match verify_share(&header, &share_target) {
                     Ok(work_hash) => {
-                        if !is_new_global_share(&seen_shares, work_hash) {
-                            // Replaying an identical header must not earn extra credit.
+                        if !is_new_global_share(&seen_shares, header.height, work_hash) {
+                            // Replaying an identical (or stale) header must not earn credit.
                             let acc = accounting.lock().unwrap();
                             PoolMessage::ShareResult {
                                 accepted: false,
-                                reason: "duplicate share".to_string(),
+                                reason: "duplicate or stale share".to_string(),
                                 worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
                                 total_shares: acc.total_shares,
                             }
@@ -520,7 +532,65 @@ pub async fn run_pool_miner(
 #[derive(Deserialize)]
 struct PoolSharesFile {
     shares: HashMap<String, u64>,
-    total_shares: u64,
+}
+
+/// Payout ledger kept next to the shares file. The pool server only ever adds
+/// to cumulative share counts, so each payout pays the shares earned since the
+/// last one: `current - paid_through`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PayoutLedger {
+    /// Cumulative share count already paid for, per worker (mined payouts only).
+    pub paid_through: HashMap<String, u64>,
+    /// A sent payout not yet seen in a block. Its counts are only applied to
+    /// `paid_through` once mined, so a dropped payout loses nobody's shares.
+    pub pending: Option<PendingPayout>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingPayout {
+    pub txid: String,
+    pub paid_through: HashMap<String, u64>,
+}
+
+impl PayoutLedger {
+    fn path(shares_path: &Path) -> PathBuf {
+        shares_path.with_extension("paid.json")
+    }
+
+    fn load(shares_path: &Path) -> Result<Self> {
+        match std::fs::read(Self::path(shares_path)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn save(&self, shares_path: &Path) -> Result<()> {
+        let path = Self::path(shares_path);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Shares earned since the last payout, per worker, and their total.
+pub fn unpaid_shares(
+    current: &HashMap<String, u64>,
+    paid_through: &HashMap<String, u64>,
+) -> (HashMap<String, u64>, u64) {
+    let unpaid: HashMap<String, u64> = current
+        .iter()
+        .map(|(w, n)| {
+            (
+                w.clone(),
+                n.saturating_sub(*paid_through.get(w).unwrap_or(&0)),
+            )
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let total = unpaid.values().fold(0u64, |acc, n| acc.saturating_add(*n));
+    (unpaid, total)
 }
 
 #[derive(Deserialize)]
@@ -563,11 +633,50 @@ pub fn run_pool_payout(
     fee: u64,
     min_payout: u64,
     pool_fee_bps: u64,
+    fee_address: Option<Hash>,
 ) -> Result<()> {
     ensure!(pool_fee_bps <= 10_000, "pool fee must be at most 100%");
     let pool_addr = pool_key.address();
+    // The fee must leave the pool address: anything paid back to it is spendable
+    // pool balance and would be split among workers on the next payout.
+    let fee_address = if pool_fee_bps > 0 {
+        let addr = fee_address
+            .ok_or_else(|| anyhow!("--fee-address is required when --pool-fee-bps is above 0"))?;
+        ensure!(
+            addr != pool_addr,
+            "--fee-address must differ from the pool address, or the fee is paid out again"
+        );
+        Some(addr)
+    } else {
+        None
+    };
     let shares: PoolSharesFile = serde_json::from_slice(&std::fs::read(shares_path)?)?;
-    ensure!(shares.total_shares > 0, "no shares recorded yet");
+    let mut ledger = PayoutLedger::load(shares_path)?;
+    if let Some(pending) = ledger.pending.take() {
+        let mined = rpc_call(rpc, "gettransaction", json!([pending.txid]))
+            .map(|v| v.get("height").is_some_and(|h| !h.is_null()))
+            .unwrap_or(false);
+        if mined {
+            ledger.paid_through = pending.paid_through;
+        } else {
+            let in_mempool = rpc_call(rpc, "getmempool", json!([]))
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<Transaction>>(v).ok())
+                .is_some_and(|txs| txs.iter().any(|tx| hex::encode(tx.txid()) == pending.txid));
+            ensure!(
+                !in_mempool,
+                "previous payout {} is still in the mempool; run again once it is mined",
+                pending.txid
+            );
+            eprintln!(
+                "Pool payout: previous payout {} was dropped; its shares stay unpaid",
+                pending.txid
+            );
+        }
+        ledger.save(shares_path)?;
+    }
+    let (unpaid, unpaid_total) = unpaid_shares(&shares.shares, &ledger.paid_through);
+    ensure!(unpaid_total > 0, "no new shares since the last payout");
 
     let raw = rpc_call(rpc, "getutxos", json!([hex::encode(pool_addr)]))?;
     let entries: Vec<PoolUtxo> = serde_json::from_value(raw)?;
@@ -599,16 +708,12 @@ pub fn run_pool_payout(
     let gross = balance - fee;
     let pool_fee = gross.saturating_mul(pool_fee_bps) / 10_000;
     let distributable = gross - pool_fee;
-    let payouts = split_payouts(
-        &shares.shares,
-        shares.total_shares,
-        distributable,
-        min_payout,
-    );
+    let payouts = split_payouts(&unpaid, unpaid_total, distributable, min_payout);
     ensure!(!payouts.is_empty(), "nothing to pay out");
 
     let mut outputs = Vec::new();
     let mut paid = 0u64;
+    let mut paid_workers: Vec<&String> = Vec::new();
     for (addr_hex, amount) in &payouts {
         let Ok(bytes) = hex::decode(addr_hex) else {
             eprintln!("Pool payout: skipping invalid worker address {addr_hex}");
@@ -623,11 +728,12 @@ pub fn run_pool_payout(
             lock: OutputLock::PqcHash(addr),
         });
         paid = paid.saturating_add(*amount);
+        paid_workers.push(addr_hex);
     }
-    if pool_fee > 0 {
+    if let (true, Some(addr)) = (pool_fee > 0, fee_address) {
         outputs.push(TxOutput {
             amount: pool_fee,
-            lock: OutputLock::PqcHash(pool_addr),
+            lock: OutputLock::PqcHash(addr),
         });
     }
     let change = balance - paid - fee - pool_fee;
@@ -645,6 +751,19 @@ pub fn run_pool_payout(
     };
     tx.sign_all(pool_key);
     let res = rpc_call(rpc, "sendrawtx", json!([tx]))?;
+    // Only workers who received an output become paid up; dust-only workers
+    // keep their shares for the next payout (their amount stayed as change).
+    // Applied to `paid_through` by the next run once this tx is mined.
+    let mut after = ledger.paid_through.clone();
+    for worker in paid_workers {
+        let through = *shares.shares.get(worker).unwrap_or(&0);
+        after.insert(worker.clone(), through);
+    }
+    ledger.pending = Some(PendingPayout {
+        txid: hex::encode(tx.txid()),
+        paid_through: after,
+    });
+    ledger.save(shares_path)?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
@@ -741,12 +860,38 @@ mod tests {
 
     #[test]
     fn test_replayed_share_is_rejected_across_connections() {
-        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let seen: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
         let work = [0x5au8; 32];
-        assert!(is_new_global_share(&seen, work));
+        assert!(is_new_global_share(&seen, 10, work));
         // A second connection shares the same set.
-        assert!(!is_new_global_share(&seen, work));
-        assert!(is_new_global_share(&seen, [0x5bu8; 32]));
+        assert!(!is_new_global_share(&seen, 10, work));
+        assert!(is_new_global_share(&seen, 10, [0x5bu8; 32]));
+        // A new height clears the set, so it stays bounded...
+        assert!(is_new_global_share(&seen, 11, [0x5cu8; 32]));
+        assert_eq!(seen.lock().unwrap().1.len(), 1);
+        // ...and shares for an older height are stale, so replays stay rejected.
+        assert!(!is_new_global_share(&seen, 10, [0x5du8; 32]));
+    }
+
+    #[test]
+    fn test_payouts_cover_only_shares_since_the_last_payout() {
+        let mut current = HashMap::new();
+        current.insert("aa".to_string(), 10);
+        current.insert("bb".to_string(), 30);
+        let mut paid = HashMap::new();
+        paid.insert("aa".to_string(), 10);
+        paid.insert("bb".to_string(), 20);
+        let (unpaid, total) = unpaid_shares(&current, &paid);
+        assert_eq!(total, 10);
+        assert_eq!(unpaid.get("bb"), Some(&10));
+        assert!(
+            !unpaid.contains_key("aa"),
+            "fully paid worker earns nothing more"
+        );
+        assert_eq!(
+            split_payouts(&unpaid, total, 1_000, 1),
+            vec![("bb".to_string(), 1_000)]
+        );
     }
 
     #[test]

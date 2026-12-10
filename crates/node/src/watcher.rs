@@ -631,7 +631,23 @@ mod tests {
             ],
         };
         escrow.sign_all(&buyer);
+
+        // A peer's payload is refused until an escrow pays for it.
+        let err = state
+            .register_peer_job_payload(payload.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no open JobEscrow"), "unexpected error: {err}");
         mine_block(&state, &backend, vec![escrow.clone()], miner_addr);
+        state
+            .register_peer_job_payload(payload.clone())
+            .expect("payload with a confirmed escrow is accepted");
+        assert_eq!(state.open_escrows().unwrap().len(), 1);
+        assert_eq!(
+            state.prune_job_payloads().unwrap(),
+            0,
+            "escrow is still open"
+        );
 
         let height = state.store.tip().unwrap().unwrap().0 + 1;
         let (real_hash, _, real_roots) = execute_compute_job(&backend, &payload);
@@ -679,14 +695,30 @@ mod tests {
         assert!(err.contains("re-execution"), "unexpected error: {err}");
         assert!(state.mempool_snapshot().is_empty());
 
-        // The honest claim is accepted and can be put in a valid template.
+        // Peers may not relay claims (anyone could copy one and re-sign it).
+        let honest = claim(real_hash, real_roots);
+        let err = state.add_peer_tx(honest.clone()).unwrap_err().to_string();
+        assert!(err.contains("not relayed"), "unexpected error: {err}");
+
+        // A local claim is accepted, kept off the gossip channel, and can be put
+        // in a valid template.
+        let mut gossip = state.gossip_tx.subscribe();
         state
-            .add_to_mempool(claim(real_hash, real_roots))
+            .add_to_mempool(honest)
             .expect("honest claim must enter the mempool");
+        assert!(gossip.try_recv().is_err(), "claims must not be broadcast");
         let mut utxos = state.store.load_utxo_set().unwrap();
         let (txs, fees) = state.select_template_txs(&mut utxos, height, 0, 0);
         assert_eq!(txs.len(), 1);
         assert!(fees > 0);
+
+        // Once the claim is mined the escrow is gone and its payload can be pruned.
+        mine_block(&state, &backend, txs, miner_addr);
+        assert!(state.open_escrows().unwrap().is_empty());
+        assert_eq!(state.prune_job_payloads().unwrap(), 1);
+        assert!(state
+            .get_job_payload(&payload.model_hash(), &payload.input_hash())
+            .is_none());
 
         // A zero-value coinbase must never be relayed into templates.
         let coinbase = Transaction {

@@ -123,6 +123,10 @@ enum Commands {
         /// Opt-in pool fee in basis points (default 1%).
         #[arg(long, default_value_t = 100)]
         pool_fee_bps: u64,
+        /// Operator address (hex) that receives the pool fee. Required when the
+        /// fee is above 0; it must not be the pool address.
+        #[arg(long)]
+        fee_address: Option<String>,
     },
 }
 
@@ -620,7 +624,15 @@ fn main() -> Result<()> {
             fee,
             min_payout,
             pool_fee_bps,
+            fee_address,
         } => {
+            let fee_address = fee_address
+                .map(|hex_addr| -> Result<utxo::Hash> {
+                    hex::decode(&hex_addr)?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("--fee-address must be 32 bytes hex"))
+                })
+                .transpose()?;
             let key_path = pool_key_path(&data_dir);
             anyhow::ensure!(
                 pool_key.is_some() || key_path.exists(),
@@ -629,7 +641,15 @@ fn main() -> Result<()> {
             );
             let key = load_or_create_key_at(&key_path, pool_key.as_deref())?;
             let shares_path = data_dir.with_extension("pool.shares.json");
-            pool::run_pool_payout(&rpc, &key, &shares_path, fee, min_payout, pool_fee_bps)?;
+            pool::run_pool_payout(
+                &rpc,
+                &key,
+                &shares_path,
+                fee,
+                min_payout,
+                pool_fee_bps,
+                fee_address,
+            )?;
         }
     }
 

@@ -267,7 +267,6 @@ fn main() -> Result<()> {
             };
             let model_hash = payload.model_hash();
             let input_hash = payload.input_hash();
-            let _ = rpc_call(&rpc, "submitjobpayload", json!([payload]))?;
 
             let needed = amount + fee;
             let (inputs, total_in) = select_utxos(&rpc, &my_hex, needed, height)?;
@@ -295,7 +294,9 @@ fn main() -> Result<()> {
                 outputs,
             };
             tx.sign_all(&sk);
+            // Escrow first: nodes only relay a payload once an escrow pays for it.
             let res = rpc_call(&rpc, "sendrawtx", json!([tx]))?;
+            let _ = rpc_call(&rpc, "submitjobpayload", json!([payload]))?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Jobs { rpc } => {

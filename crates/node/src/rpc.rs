@@ -431,10 +431,10 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
             Ok(json!(matching))
         }
         "getjobs" => {
-            let utxos = state.store.load_utxo_set()?;
-            let jobs: Vec<Value> = utxos
-                .entries
-                .into_iter()
+            // Cached per tip: public callers no longer trigger a full UTXO scan.
+            let escrows = state.open_escrows()?;
+            let jobs: Vec<Value> = escrows
+                .iter()
                 .filter_map(|(op, out)| match out.lock {
                     OutputLock::JobEscrow {
                         model_hash,

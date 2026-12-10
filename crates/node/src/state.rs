@@ -44,13 +44,26 @@ impl Network {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum P2pMessage {
-    Hello { height: u64, tip_hash: Hash },
-    GetBlocks { from_height: u64 },
+    Hello {
+        height: u64,
+        tip_hash: Hash,
+    },
+    GetBlocks {
+        from_height: u64,
+    },
+    /// Ask for blocks after the newest locator hash the peer shares (see
+    /// `ChainStore::block_locator`), so only the fork is sent.
+    GetBlocksLocator {
+        locator: Vec<Hash>,
+    },
     Blocks(Vec<Block>),
     NewBlock(Box<Block>),
     NewTx(Transaction),
     NewJobPayload(ComputeJobPayload),
 }
+
+/// Confirmed `JobEscrow` outputs at one tip.
+pub type EscrowList = Arc<Vec<(OutPoint, TxOutput)>>;
 
 /// Maximum canonical size of one relayed transaction.
 pub const MAX_TX_BYTES: usize = 100_000;
@@ -93,6 +106,10 @@ pub struct NodeState {
     /// built on. Lets an insertion validate one tx instead of re-verifying every
     /// signature in the pool (which made each NewTx cost O(pool) ML-DSA checks).
     mempool_view: Mutex<Option<(Hash, UtxoSet)>>,
+    /// Confirmed `JobEscrow` outputs, keyed by the tip hash they were read at.
+    /// `getjobs`, payload admission and job selection share it instead of each
+    /// loading the whole UTXO set.
+    open_escrows: Mutex<Option<(Hash, EscrowList)>>,
     pub gossip_tx: broadcast::Sender<P2pMessage>,
     pub peer_count: Mutex<usize>,
     pub target_block_time_secs: u64,
@@ -111,6 +128,7 @@ impl NodeState {
             mempool_bytes: AtomicU64::new(0),
             mempool_revision: AtomicU64::new(0),
             mempool_view: Mutex::new(None),
+            open_escrows: Mutex::new(None),
             gossip_tx,
             peer_count: Mutex::new(0),
             target_block_time_secs,
@@ -173,6 +191,19 @@ impl NodeState {
 
     pub fn add_to_mempool(&self, tx: Transaction) -> Result<Hash> {
         self.insert_mempool_tx(tx, false, false)
+    }
+
+    /// A transaction relayed by a P2P peer. Job claims are refused: a claim
+    /// reveals the job output, and anyone who saw it could re-sign the same
+    /// claim with their own key and take the reward. Claims therefore stay with
+    /// the node that will mine them (see `insert_mempool_tx`), and the claim
+    /// only becomes public inside a block.
+    pub fn add_peer_tx(&self, tx: Transaction) -> Result<Hash> {
+        anyhow::ensure!(
+            !matches!(tx.kind, TxKind::JobClaim { .. }),
+            "job claims are not relayed"
+        );
+        self.add_to_mempool(tx)
     }
 
     /// Insert a job-fraud challenge that the watcher has already proved by
@@ -303,7 +334,10 @@ impl NodeState {
         drop(view_guard);
         drop(pool);
         self.bump_mempool_revision();
-        let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
+        // Never broadcast a claim: see `add_peer_tx`.
+        if !matches!(tx.kind, TxKind::JobClaim { .. }) {
+            let _ = self.gossip_tx.send(P2pMessage::NewTx(tx));
+        }
         Ok(txid)
     }
 
@@ -492,7 +526,57 @@ impl NodeState {
         self.mempool_revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Confirmed `JobEscrow` outputs at the current tip (cached per tip).
+    pub fn open_escrows(&self) -> Result<EscrowList> {
+        let Some((_, tip_hash, _)) = self.store.tip()? else {
+            return Ok(Arc::new(Vec::new()));
+        };
+        let mut cache = self.open_escrows.lock().unwrap();
+        if let Some((hash, list)) = &*cache {
+            if *hash == tip_hash {
+                return Ok(Arc::clone(list));
+            }
+        }
+        let mut list: Vec<(OutPoint, TxOutput)> = self
+            .store
+            .load_utxo_set()?
+            .entries
+            .into_iter()
+            .filter(|(_, out)| matches!(out.lock, OutputLock::JobEscrow { .. }))
+            .collect();
+        list.sort_by_key(|(op, _)| (op.txid, op.vout));
+        let list = Arc::new(list);
+        *cache = Some((tip_hash, Arc::clone(&list)));
+        Ok(list)
+    }
+
+    /// Whether a confirmed or mempool `JobEscrow` names this payload.
+    pub fn has_open_escrow(&self, model_hash: &Hash, input_hash: &Hash) -> bool {
+        let names = |out: &TxOutput| {
+            matches!(
+                &out.lock,
+                OutputLock::JobEscrow { model_hash: m, input_hash: i, .. }
+                    if m == model_hash && i == input_hash
+            )
+        };
+        let confirmed = self
+            .open_escrows()
+            .map(|list| list.iter().any(|(_, out)| names(out)))
+            .unwrap_or(false);
+        confirmed
+            || self
+                .mempool
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|tx| tx.outputs.iter().any(names))
+    }
+
     /// Persist a job payload (blob store) and index it by `(model_hash, input_hash)`.
+    ///
+    /// This is the local (loopback RPC) path. The payload is only gossiped once
+    /// an escrow for it is known, because peers refuse payloads without one
+    /// (see [`Self::register_peer_job_payload`]).
     pub fn register_job_payload(
         &self,
         payload: ComputeJobPayload,
@@ -506,17 +590,48 @@ impl NodeState {
             .get_job_index(&model_hash, &input_hash)?
             .is_some();
         if !existing && self.store.list_job_index()?.len() >= MAX_JOB_PAYLOADS {
-            anyhow::bail!("job payload registry is full ({MAX_JOB_PAYLOADS} entries)");
+            self.prune_job_payloads()?;
+            anyhow::ensure!(
+                self.store.list_job_index()?.len() < MAX_JOB_PAYLOADS,
+                "job payload registry is full ({MAX_JOB_PAYLOADS} entries with open escrows)"
+            );
         }
         let bytes = serde_json::to_vec(&payload)?;
         // Keep the content-addressed blob for large model distribution, and the
         // redb copy so consensus can prove claims without the blob directory.
         let _ = self.blobs.put(&bytes)?;
         self.store.put_job_payload(&payload)?;
-        if gossip {
+        if gossip && self.has_open_escrow(&model_hash, &input_hash) {
             let _ = self.gossip_tx.send(P2pMessage::NewJobPayload(payload));
         }
         Ok((model_hash, input_hash))
+    }
+
+    /// A payload relayed by a P2P peer. Only accepted when a confirmed or
+    /// mempool escrow pays for it; otherwise any peer could fill the registry
+    /// with junk and block real jobs.
+    pub fn register_peer_job_payload(&self, payload: ComputeJobPayload) -> Result<(Hash, Hash)> {
+        payload.validate()?;
+        anyhow::ensure!(
+            self.has_open_escrow(&payload.model_hash(), &payload.input_hash()),
+            "no open JobEscrow pays for this payload"
+        );
+        self.register_job_payload(payload, false)
+    }
+
+    /// Free registry entries whose escrow is gone (claimed, refunded or never
+    /// created). Returns how many were removed.
+    pub fn prune_job_payloads(&self) -> Result<usize> {
+        let mut removed = 0;
+        for ((model_hash, input_hash), _) in self.store.list_job_index()? {
+            if !self.has_open_escrow(&model_hash, &input_hash) {
+                if let Some(blob) = self.store.remove_job_payload(&model_hash, &input_hash)? {
+                    let _ = self.blobs.remove(&blob);
+                }
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn get_job_payload(
@@ -536,10 +651,10 @@ impl NodeState {
     }
 
     pub fn find_claimable_job(&self) -> Option<(OutPoint, u64, ComputeJobPayload)> {
-        let utxos = self.store.load_utxo_set().ok()?;
+        let escrows = self.open_escrows().ok()?;
         let budget = self.miner_vram_mb.load(Ordering::Relaxed);
         let next_height = self.store.tip().ok().flatten().map(|(h, _, _)| h + 1)?;
-        for (op, out) in &utxos.entries {
+        for (op, out) in escrows.iter() {
             if let OutputLock::JobEscrow {
                 model_hash,
                 input_hash,

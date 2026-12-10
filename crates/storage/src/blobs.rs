@@ -37,6 +37,14 @@ impl BlobStore {
         Ok(Some(data))
     }
 
+    /// Delete a blob if present.
+    pub fn remove(&self, hash: &Hash) -> Result<()> {
+        match std::fs::remove_file(self.blob_path(hash)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn blob_path(&self, hash: &Hash) -> PathBuf {
         self.dir.join(format!("{}.bin", hex::encode(hash)))
     }

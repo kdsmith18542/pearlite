@@ -214,6 +214,40 @@ impl ChainStore {
         Ok(Some(serde_json::from_slice(val.value())?))
     }
 
+    /// Height of a block hash on the canonical chain (the hash index only holds
+    /// canonical blocks; a reorg rebuilds it).
+    pub fn canonical_height_of(&self, hash: &Hash) -> Result<Option<u64>> {
+        let r = self.db.begin_read()?;
+        let idx = r.open_table(HASH_TO_HEIGHT_TABLE)?;
+        Ok(idx.get(hash)?.map(|h| h.value()))
+    }
+
+    /// Bitcoin-style block locator: the 10 most recent block hashes, then
+    /// exponentially sparser ones, always ending with genesis. A peer finds the
+    /// newest hash it shares and sends blocks from there, so only the fork
+    /// travels.
+    pub fn block_locator(&self) -> Result<Vec<Hash>> {
+        let Some((tip_h, _, _)) = self.tip()? else {
+            return Ok(vec![]);
+        };
+        let mut out = Vec::new();
+        let mut height = tip_h;
+        let mut step = 1u64;
+        loop {
+            if let Some(blk) = self.get_block(height)? {
+                out.push(blk.header.block_hash());
+            }
+            if height == 0 {
+                break;
+            }
+            if out.len() >= 10 {
+                step = step.saturating_mul(2);
+            }
+            height = height.saturating_sub(step);
+        }
+        Ok(out)
+    }
+
     pub fn recent_headers(&self, count: usize) -> Result<Vec<BlockHeader>> {
         let Some((tip_h, _, _)) = self.tip()? else {
             return Ok(vec![]);
@@ -312,6 +346,23 @@ impl ChainStore {
         }
         w.commit()?;
         Ok(blob_hash)
+    }
+
+    /// Drop a stored job payload and its index entry. Returns the blob hash it
+    /// was indexed under, if any. Payloads are not consensus data (claims carry
+    /// their own), so this only frees the node-local registry.
+    pub fn remove_job_payload(&self, model_hash: &Hash, input_hash: &Hash) -> Result<Option<Hash>> {
+        let key = Self::job_key(model_hash, input_hash);
+        let w = self.db.begin_write()?;
+        let blob = {
+            let mut payloads = w.open_table(JOB_PAYLOADS_TABLE)?;
+            payloads.remove(key.as_slice())?;
+            let mut index = w.open_table(JOB_INDEX_TABLE)?;
+            let removed = index.remove(key.as_slice())?.map(|v| *v.value());
+            removed
+        };
+        w.commit()?;
+        Ok(blob)
     }
 
     pub fn get_job_payload(
@@ -928,6 +979,54 @@ impl ChainStore {
     /// Replace the canonical chain if `blocks` (starting from height 0) is valid and has strictly higher work.
     pub fn try_reorg_full_chain(&self, blocks: &[Block]) -> Result<bool> {
         let _write_guard = self.write_lock.lock().unwrap();
+        self.reorg_locked(blocks, 0)
+    }
+
+    /// Replace the canonical chain with a fork that branches off after local
+    /// height `fork_height - 1`: `new_blocks` starts at `fork_height` and its
+    /// first `prev_hash` must be the local block hash at `fork_height - 1`.
+    ///
+    /// Unlike [`Self::try_reorg_full_chain`] the peer only has to send the
+    /// fork, and the comparison is against the whole local chain's work, so a
+    /// fork of any length can win. The shared local prefix was validated when
+    /// it was committed and is replayed without re-verifying its work.
+    pub fn try_reorg_from(&self, fork_height: u64, new_blocks: &[Block]) -> Result<bool> {
+        let _write_guard = self.write_lock.lock().unwrap();
+        if fork_height == 0 {
+            return self.reorg_locked(new_blocks, 0);
+        }
+        ensure!(!new_blocks.is_empty(), "cannot reorg to empty fork");
+        ensure!(
+            new_blocks[0].header.height == fork_height,
+            "fork starts at height {}, expected {fork_height}",
+            new_blocks[0].header.height
+        );
+        let (tip_height, _, _) = self
+            .tip()?
+            .ok_or_else(|| anyhow::anyhow!("no local chain to fork from"))?;
+        ensure!(
+            fork_height <= tip_height + 1,
+            "fork point {fork_height} is beyond the local tip {tip_height}"
+        );
+        let mut full = Vec::with_capacity(fork_height as usize + new_blocks.len());
+        for h in 0..fork_height {
+            full.push(
+                self.get_block(h)?
+                    .ok_or_else(|| anyhow::anyhow!("local block {h} is missing"))?,
+            );
+        }
+        ensure!(
+            new_blocks[0].header.prev_hash == full[full.len() - 1].header.block_hash(),
+            "fork does not connect to the local block at height {}",
+            fork_height - 1
+        );
+        full.extend_from_slice(new_blocks);
+        self.reorg_locked(&full, fork_height as usize)
+    }
+
+    /// Reorg body; the caller holds `write_lock`. The first `trusted_prefix`
+    /// blocks are the local chain's own (already validated) blocks.
+    fn reorg_locked(&self, blocks: &[Block], trusted_prefix: usize) -> Result<bool> {
         ensure!(!blocks.is_empty(), "cannot reorg to empty chain");
         if let Some(stored_genesis) = self.get_block(0)? {
             ensure!(
@@ -952,6 +1051,29 @@ impl ChainStore {
         for (i, blk) in blocks.iter().enumerate() {
             ensure!(blk.header.height == i as u64, "non-contiguous reorg height");
             ensure!(blk.header.prev_hash == prev, "broken prev_hash in reorg");
+            if i < trusted_prefix {
+                // Local block: its PoW, limits and fraud proofs were checked at
+                // commit, so only replay its transactions.
+                let proven = |pred: fn(&TxKind) -> bool| -> HashSet<Hash> {
+                    blk.txs
+                        .iter()
+                        .filter(|tx| pred(&tx.kind))
+                        .map(|tx| tx.txid())
+                        .collect()
+                };
+                let block_proofs = proven(|k| matches!(k, TxKind::BlockChallenge { .. }));
+                let job_proofs = proven(|k| matches!(k, TxKind::Challenge { .. }));
+                headers.push(blk.header.clone());
+                apply_block_txs(
+                    &mut utxos,
+                    blk,
+                    block_reward(blk.header.height),
+                    &block_proofs,
+                    &job_proofs,
+                )?;
+                prev = blk.header.block_hash();
+                continue;
+            }
             ensure!(
                 blk.header.merkle_root == compute_merkle_root(&blk.txs),
                 "merkle_root mismatch in reorg"
@@ -1831,6 +1953,78 @@ mod tests {
                 .sum::<u64>()
         );
         assert_eq!(store.balance_of(&addr_a).unwrap(), 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reorg_from_fork_point_needs_only_the_fork() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_fork_reorg_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let addr_a = [0xa1u8; 32];
+        let addr_b = [0xb2u8; 32];
+        let extend = |chain: &mut Vec<Block>, upto: u64, addr: Hash| {
+            let mut headers: Vec<BlockHeader> = chain.iter().map(|b| b.header.clone()).collect();
+            for i in chain.len() as u64..=upto {
+                let target = retarget_difficulty_target(&headers, 60);
+                let blk = build_block_to(
+                    i,
+                    chain.last().unwrap().header.block_hash(),
+                    target,
+                    1_700_000_000 + i * 60 + if addr == addr_b { 7 } else { 0 },
+                    addr,
+                );
+                headers.push(blk.header.clone());
+                chain.push(blk);
+            }
+        };
+
+        // Local chain: genesis + blocks 1..=3 to A.
+        let mut local = vec![build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a)];
+        extend(&mut local, 3, addr_a);
+        for blk in &local {
+            store.commit_block(blk).unwrap();
+        }
+        let local_tip = local[3].header.block_hash();
+
+        // Fork after height 1: blocks 2..=5 to B (heavier: two more blocks).
+        let mut fork = local[..2].to_vec();
+        extend(&mut fork, 5, addr_b);
+        let fork_blocks = &fork[2..];
+
+        // A fork that does not connect to our block 1 is refused.
+        let mut bad = fork_blocks.to_vec();
+        bad[0].header.prev_hash = [9u8; 32];
+        assert!(store.try_reorg_from(2, &bad).is_err());
+        assert_eq!(store.tip().unwrap().unwrap().1, local_tip);
+
+        // A shorter (lighter) fork does not replace the local chain.
+        assert!(!store.try_reorg_from(2, &fork_blocks[..1]).unwrap());
+        assert_eq!(store.tip().unwrap().unwrap().1, local_tip);
+
+        // The heavier fork wins with only the fork blocks supplied.
+        assert!(store.try_reorg_from(2, fork_blocks).unwrap());
+        assert_eq!(store.tip().unwrap().unwrap().0, 5);
+        assert_eq!(store.tip().unwrap().unwrap().1, fork[5].header.block_hash());
+        // A keeps block 1's reward; blocks 2 and 3 to A were reorged out.
+        assert_eq!(
+            store.balance_of(&addr_a).unwrap(),
+            local[1].txs[0].outputs[0].amount
+        );
+        assert_eq!(
+            store.balance_of(&addr_b).unwrap(),
+            fork_blocks
+                .iter()
+                .map(|b| b.txs[0].outputs[0].amount)
+                .sum::<u64>()
+        );
 
         let _ = std::fs::remove_file(&path);
     }

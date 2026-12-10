@@ -79,7 +79,7 @@ cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100
 # Stratum-PRLT pool: run a pool node, then a worker miner against it
 cargo run -j 8 --release -p node -- pool --listen 127.0.0.1:9340
 cargo run -j 8 --release -p node -- pool-mine --pool 127.0.0.1:9340
-cargo run -j 8 --release -p node -- pool-payout --min-payout 1000
+cargo run -j 8 --release -p node -- pool-payout --min-payout 1000 --fee-address <OPERATOR_HEX_ADDR>
 
 # Wallet CLI: keygen, balance, send, and submit a deterministic AI compute job
 cargo run -j 8 -p wallet -- keygen --out buyer.key   # 32-byte ML-DSA-44 seed file
