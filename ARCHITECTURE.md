@@ -9,7 +9,7 @@ A clean-slate, Rust-native **Layer-1 Proof-of-Useful-Work (PoUW)** blockchain de
 | Area | Pearl / PearlHash (v4 / PIP-3) | This Protocol |
 | :--- | :--- | :--- |
 | **Hardware Support** | v4 targets native FP8 tensor profiles (Hopper/Blackwell), excluding consumer RTX 20/30/40 and AMD/Intel GPUs. | **Cross-vendor baseline (`wgpu`/Vulkan)** using deterministic `INT8` matrix/tensor arithmetic—runs on NVIDIA RTX, AMD RDNA, and Intel Arc. Optional CUDA/ROCm backends for extra throughput. |
-| **Useful Work Model** | Synthetic NoisyGEMM ("AI-shaped PoW"); no native on-chain buyer marketplace. | **Hybrid PoUW:** Miners prioritize **paid AI inference/compute jobs** from the mempool (`JobEscrow` UTXOs) and fall back to deterministic `INT8` GEMM when the job queue is empty. |
+| **Useful Work Model** | Pearl's synthetic NoisyGEMM ("AI-shaped PoW"); no native on-chain buyer marketplace. | **Hybrid PoUW:** Miners prioritize **paid AI inference/compute jobs** from the mempool (`JobEscrow` UTXOs) and fall back to deterministic `INT8` GEMM when the job queue is empty. |
 | **Verification Overhead** | Heavy local Plonky2 ZK proof generation on every block ("ZK tax"). | **Deterministic Spot-Check + Optimistic Challenge:** Fast Freivalds/row-col spot-checks for instant block acceptance, backed by a challenge window (`ChallengeTx`) for full fraud-proof slashing on paid jobs. |
 | **Game Theory** | Vulnerable to `noise_rank` jackpot manipulation (requiring emergency softforks). | **Linear Work Scaling:** Difficulty and block weight scale strictly with verified MACs/FLOPs—no tunable noise-rank multipliers. |
 | **Codebase** | 4-language monorepo (Go + Rust + C FFI + Python/CUDA). | **Unified Rust Workspace** (`Cargo`) for node, consensus, UTXO state, wallet, and GPU miner. |
@@ -17,7 +17,6 @@ A clean-slate, Rust-native **Layer-1 Proof-of-Useful-Work (PoUW)** blockchain de
 ---
 
 ## 2. Workspace Structure
-
 ```text
 pearltypeproj/
 ├── Cargo.toml              # Workspace root
@@ -30,6 +29,29 @@ pearltypeproj/
 │   ├── node/               # Full node, P2P gossip, JSON-RPC, Stratum-PoUW pool, challenge watcher, devnet/benchmark CLI
 │   └── wallet/             # CLI wallet: keygen, balance, send, submit-job, jobs, refund-job
 ```
+
+---
+
+## 2.5 Naming and Lineage (Pearlite Is Not a Pearl Copy)
+
+Pearl papers, whitepapers, and teardown articles are **vision and research
+references only**. Pearlite reuses the *idea* (matrix-multiplication lottery
+with noise, transcript-bound work) but never Pearl's product names, constants,
+or protocol labels — and it deliberately diverges from Pearl v4/PIP-3 by
+staying cross-vendor `INT8` instead of Hopper/Blackwell-only FP8 (AGENTS.md #2).
+
+| Pearl's name (theirs — cite + qualify) | Pearlite's name (ours — use this in code/docs) |
+| :--- | :--- |
+| `cuPOW` / `NoisyGEMM` | `FallbackGemm` / `PaidJob` GEMM (`gemm_int8`, `verify_pouw_full`) |
+| Jackpot policy/checks | Sensitivity rule + `BlockChallenge` / `Challenge` game (P0.2) |
+| `grain` (1e-8 PRL) | base unit (1e-6 `PRLT`) |
+| `prl1p` / Taproot+P2MR address | `BLAKE3(pubkey)` address (Ed25519 today → ML-DSA-44, P0.5) |
+| `pearld`, `oyster`, cert versions | `node`, `wallet`, `PouwCertificate` + `pouw_meta`-style binding |
+| FP8-only mining (v4/PIP-3) | **Not ported by design** — consensus requires only `INT8×INT8→INT32` |
+
+Rule: if a Pearl term must appear (e.g. comparing designs or citing a result),
+always write "Pearl's X" with the source link. New Pearlite concepts get
+Pearlite-native names.
 
 ---
 
