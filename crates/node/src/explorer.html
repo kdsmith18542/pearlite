@@ -66,14 +66,12 @@ const fmt = (n) => Number(n).toLocaleString();
 let DECIMALS = 6; // overridden from getchainstats
 const prlt = (n) => (Number(n) / 10 ** DECIMALS).toFixed(4);
 
-// Anything other than mainnet is a test chain: say so on every page.
+// Anything other than mainnet is a test chain: badge it.
 function showNetwork(name) {
   if (!name || name === 'mainnet') return;
   const label = name.charAt(0).toUpperCase() + name.slice(1);
   el('net').textContent = name;
   el('net').style.display = 'inline-block';
-  el('notice').textContent = `${label}: unaudited and non-incentivized. PRLT on this chain has no value, and the chain may be reset at any time.`;
-  el('notice').style.display = 'block';
   document.title = `Pearlite Explorer (${label})`;
 }
 
