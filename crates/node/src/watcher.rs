@@ -156,7 +156,7 @@ mod tests {
                 timestamp: 1_700_000_000 + height,
                 difficulty_target: target,
                 mode: consensus::PouwMode::FallbackGemm,
-                matrix_dim: 8,
+                matrix_dim: consensus::POUW_MATRIX_DIM,
                 accept_target: None,
             },
         );

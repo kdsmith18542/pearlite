@@ -18,7 +18,7 @@ A primary goal of this project is **avoiding Pearl v4's hardware lock-in** (wher
 * **Recommended Backend:** `wgpu` over **Vulkan** (no CUDA toolkit required; standard NVIDIA driver works out of the box).
 * **Kernel Fit:** The 16×16 shared-memory tiled WGSL kernel (`256` threads/workgroup, `2 KB` workgroup shared memory) fits comfortably within Pascal's `1024`-thread workgroup limit and `48 KB` SM shared memory.
 * **Observed Baseline (`GTX 1080`, Vulkan):** `113.544 GOPS` at `256×256` (100 iters), `269.638 GOPS` at `512×512` (20 iters), **100% bit-exact CPU match**. Reusable GPU buffers (allocated once per matrix dimension) removed per-nonce allocation overhead; 4×4 register blocking per thread (64×64 output block) cut shared-memory traffic. Together that is a ~29× improvement over the initial `9.204 GOPS` kernel.
-* **Recommended Devnet/Test Parameters:** Use `--dim 64` or `--dim 128` for fast block times without triggering GPU driver timeouts.
+* **Block Certificate Dimension:** fixed by consensus at `POUW_MATRIX_DIM = 64` (`consensus::POUW_MATRIX_DIM`), so miners cannot lower their work by choosing a smaller matrix. `--dim` remains available for `bench` only.
 * **Optional CUDA Backend (`--features cuda`):** Requires the CUDA toolkit at build time (`PEARLITE_CUDA_ARCH` selects the target, default `sm_61` for Pascal). The `__dp4a` kernel measured `246.837 GOPS` at `256×256` and `559.270 GOPS` at `512×512` on the GTX 1080, still 100% bit-exact against the CPU reference.
 
 ## Mining Throughput vs. "Hash Rate"

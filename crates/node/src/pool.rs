@@ -2,6 +2,7 @@ use crate::state::{NodeState, P2pMessage};
 use anyhow::{anyhow, ensure, Result};
 use consensus::{
     block_reward, compute_merkle_root, verify_pouw_work, Block, BlockHeader, PouwMode,
+    POUW_MATRIX_DIM,
 };
 use ed25519_dalek::SigningKey;
 use pouw_miner::{mine_header, ComputeBackend, MineParams};
@@ -108,7 +109,6 @@ pub async fn start_pool_server(
     listen_addr: String,
     state: Arc<NodeState>,
     pool_addr: Hash,
-    matrix_dim: u32,
     shares_path: PathBuf,
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
@@ -124,7 +124,7 @@ pub async fn start_pool_server(
             let acc = Arc::clone(&accounting);
             let shares = shares_path.clone();
             tokio::spawn(async move {
-                let _ = handle_worker(stream, st, acc, pool_addr, matrix_dim, shares).await;
+                let _ = handle_worker(stream, st, acc, pool_addr, shares).await;
             });
         }
     });
@@ -137,7 +137,6 @@ async fn handle_worker(
     state: Arc<NodeState>,
     accounting: Arc<Mutex<PoolAccounting>>,
     pool_addr: Hash,
-    matrix_dim: u32,
     shares_path: PathBuf,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -182,7 +181,7 @@ async fn handle_worker(
             merkle_root,
             difficulty_target: network_target,
             share_target,
-            matrix_dim,
+            matrix_dim: POUW_MATRIX_DIM,
             mode: PouwMode::FallbackGemm,
         };
         let line = serde_json::to_string(&msg).ok()?;
@@ -334,7 +333,7 @@ pub async fn run_pool_miner(
                 merkle_root,
                 difficulty_target,
                 share_target,
-                matrix_dim,
+                matrix_dim: _,
                 mode,
             } => {
                 let b = Arc::clone(&backend);
@@ -354,7 +353,7 @@ pub async fn run_pool_miner(
                             timestamp: ts,
                             difficulty_target,
                             mode,
-                            matrix_dim,
+                            matrix_dim: POUW_MATRIX_DIM,
                             accept_target: Some(share_target),
                         },
                     )

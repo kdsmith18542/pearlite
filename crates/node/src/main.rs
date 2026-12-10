@@ -8,7 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use consensus::{
     block_reward, compute_merkle_root, retarget_difficulty_target, verify_pouw_certificate, Block,
-    PouwMode, TARGET_BLOCK_TIME_SECS,
+    PouwMode, POUW_MATRIX_DIM, TARGET_BLOCK_TIME_SECS,
 };
 use ed25519_dalek::SigningKey;
 use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
@@ -44,8 +44,6 @@ enum Commands {
     Devnet {
         #[arg(long, default_value_t = 4)]
         blocks: u64,
-        #[arg(long, default_value_t = 64)]
-        dim: u32,
     },
     /// Run a persistent full node with P2P gossip, JSON-RPC, LWMA retargeting, and optional mining.
     Run {
@@ -59,8 +57,6 @@ enum Commands {
         peers: Vec<String>,
         #[arg(long, default_value_t = false)]
         mine: bool,
-        #[arg(long, default_value_t = 64)]
-        dim: u32,
         #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
         block_time: u64,
         #[arg(long)]
@@ -78,8 +74,6 @@ enum Commands {
         peers: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:9340")]
         listen: String,
-        #[arg(long, default_value_t = 64)]
-        dim: u32,
         #[arg(long, default_value_t = TARGET_BLOCK_TIME_SECS)]
         block_time: u64,
         #[arg(long)]
@@ -161,7 +155,7 @@ fn main() -> Result<()> {
                 r.dim, r.dim, r.iters, r.total_secs, r.gops, r.bit_exact_cpu_match
             );
         }
-        Commands::Devnet { blocks, dim } => {
+        Commands::Devnet { blocks } => {
             println!("=== Starting Local PoUW Devnet ===");
             println!("Compute Backend: {}", backend.description());
 
@@ -305,7 +299,7 @@ fn main() -> Result<()> {
                         timestamp: now_secs(),
                         difficulty_target: target,
                         mode: mode.clone(),
-                        matrix_dim: dim,
+                        matrix_dim: POUW_MATRIX_DIM,
                         accept_target: None,
                     },
                 );
@@ -342,7 +336,6 @@ fn main() -> Result<()> {
             rpc,
             peers,
             mine,
-            dim,
             block_time,
             miner_key,
         } => {
@@ -446,7 +439,7 @@ fn main() -> Result<()> {
                                 timestamp: now_secs(),
                                 difficulty_target: target,
                                 mode: mode.clone(),
-                                matrix_dim: dim,
+                                matrix_dim: POUW_MATRIX_DIM,
                                 accept_target: None,
                             },
                         );
@@ -477,7 +470,6 @@ fn main() -> Result<()> {
             rpc,
             peers,
             listen,
-            dim,
             block_time,
             pool_key,
         } => {
@@ -494,8 +486,7 @@ fn main() -> Result<()> {
             rt.block_on(async {
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
-                pool::start_pool_server(listen, Arc::clone(&state), pool_addr, dim, shares_path)
-                    .await?;
+                pool::start_pool_server(listen, Arc::clone(&state), pool_addr, shares_path).await?;
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), anyhow::Error>(())
             })?;

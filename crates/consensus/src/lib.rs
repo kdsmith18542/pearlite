@@ -158,7 +158,11 @@ pub fn compute_spot_check_dot(a: &[i8], b: &[i8], dim: u32, row: u32, col: u32) 
 /// but need not meet the network difficulty.
 pub fn verify_pouw_work(header: &BlockHeader) -> Result<Hash> {
     let cert = &header.pouw_cert;
-    ensure!(cert.matrix_dim > 0, "matrix_dim must be > 0");
+    ensure!(
+        cert.matrix_dim == POUW_MATRIX_DIM,
+        "matrix_dim must be {POUW_MATRIX_DIM}, got {}",
+        cert.matrix_dim
+    );
     ensure!(
         cert.spot_checks.len() >= SPOT_CHECK_COUNT,
         "insufficient spot checks"
@@ -205,6 +209,12 @@ pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
 
 pub const TARGET_BLOCK_TIME_SECS: u64 = 60;
 pub const LWMA_WINDOW: usize = 10;
+
+/// Consensus-fixed GEMM dimension for block certificates.
+///
+/// Miners cannot choose this: a smaller dimension would make blocks nearly free
+/// while still earning full work credit, and a larger one would inflate credit.
+pub const POUW_MATRIX_DIM: u32 = 64;
 
 /// Approximate cumulative chain work for a given 256-bit target (using top 64 bits).
 pub fn target_to_work(target: &Hash) -> u128 {
@@ -271,8 +281,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_wrong_matrix_dim_is_rejected() {
+        let dim = 8u32; // smaller than the consensus dimension: trivial work
+        let mut header = BlockHeader {
+            height: 1,
+            prev_hash: [0u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 100,
+            difficulty_target: [0xff; 32],
+            nonce: 0,
+            pouw_cert: PouwCertificate {
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: dim,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        };
+        let err = verify_pouw_certificate(&header).unwrap_err().to_string();
+        assert!(err.contains("matrix_dim"), "unexpected error: {err}");
+        header.pouw_cert.matrix_dim = POUW_MATRIX_DIM;
+        // Now it fails for a different reason (no spot checks), not the dimension.
+        let err = verify_pouw_certificate(&header).unwrap_err().to_string();
+        assert!(!err.contains("matrix_dim"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn test_pouw_spot_check_verification() {
-        let dim = 32u32;
+        let dim = POUW_MATRIX_DIM;
         let mut header = BlockHeader {
             height: 1,
             prev_hash: [0u8; 32],

@@ -69,7 +69,7 @@ impl NodeState {
                 nonce: 0,
                 pouw_cert: PouwCertificate {
                     mode: PouwMode::FallbackGemm,
-                    matrix_dim: 8,
+                    matrix_dim: consensus::POUW_MATRIX_DIM,
                     output_commitment: [0u8; 32],
                     spot_checks: vec![],
                     work_hash: [0u8; 32],

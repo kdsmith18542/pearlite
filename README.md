@@ -47,16 +47,16 @@ cargo test -j 8 --workspace
 cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
 
 # Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
-cargo run -j 8 --release -p node -- devnet --blocks 4 --dim 64
+cargo run -j 8 --release -p node -- devnet --blocks 4
 
 # Run a persistent full node with P2P, JSON-RPC, LWMA retargeting, and GPU mining
-cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine --dim 64
+cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine
 
 # Optional CUDA backend (requires the CUDA toolkit; ~2x faster than the portable WGSL kernel)
 cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100
 
 # Stratum-PoUW pool: run a pool node, then a worker miner against it
-cargo run -j 8 --release -p node -- pool --listen 127.0.0.1:9340 --dim 64
+cargo run -j 8 --release -p node -- pool --listen 127.0.0.1:9340
 cargo run -j 8 --release -p node -- pool-mine --pool 127.0.0.1:9340
 cargo run -j 8 --release -p node -- pool-payout --min-payout 1000
 
