@@ -70,23 +70,40 @@ and the work hash. The CPU only derives one header seed per nonce (~1 us) and
 verifies a candidate with the reference implementation before it is submitted,
 so a GPU bug can never publish an invalid share.
 
-Measured on a GTX 1080 (12-core host, 3 s runs):
+Measured on a GTX 1080 (12-core host). Vulkan rows: 8 s runs of the ignored
+`bench_mining_batch_sizes` test; CUDA rows: 3 s runs.
 
 | Configuration | attempts/s | effective PRLT GH/s at 64^3 | CPU | GPU |
 | :--- | :--- | :--- | :--- | :--- |
 | CUDA, full pipeline on GPU | 310,000 | 81.5 | ~1 core | ~79% |
+| Vulkan/WGSL, full pipeline on GPU, batch 1024 (default) | 331,000 | 86.8 | 0.18 core | ~81%, 63 C |
+| Vulkan/WGSL, full pipeline on GPU, batch 4096 | 355,000 | 93.0 | 0.16 core | ~81% |
+| Vulkan/WGSL, full pipeline on GPU, batch 64 | 120,000 | 31.5 | 0.15 core | - |
 | CUDA, hashing on CPU (batched) | 37,000 | 9.7 | 1 core | ~30% |
+| Vulkan/WGSL, hashing on CPU | 30,800 | 8.1 | 1 core | - |
 | CUDA, unbatched | 3,600 | 0.95 | 1 core | ~30% |
-| Vulkan/WGSL (CPU hashing) | 30,800 | 8.1 | 1 core | - |
 
-Before GPU hashing, steps 1, 2 and 4 of an attempt (header hash, BLAKE3 XOF
-matrix generation, 16 KiB output hash) were CPU work and dominated the loop;
-extra `--threads` only burned CPU (12 threads: 84 C package, 65-70% GPU). With
-the full pipeline on the GPU the default single thread keeps the card at ~79%
-and the CPU near idle.
+Both GPU backends now run the whole attempt (matrix BLAKE3 XOF, GEMM,
+commitment tree, work hash) on the card; the CPU derives one header seed per
+nonce. WGSL needs no CUDA runtime, so AMD, Intel and Apple miners get the same
+GPU-side hashing through Vulkan/Metal/DX12. Before this, steps 1, 2 and 4 of an
+attempt were CPU work and dominated the loop; extra `--threads` only heated the
+CPU (12 threads: 84 C package, 65-70% GPU).
 
-Each BLAKE3 value is bit-identical to the `blake3` crate:
-`test_cuda_mine_batch_matches_cpu` compares the primitive compression, the
+GPU backends mine 1024 nonces per launch by default (the CPU path keeps 64 so
+it reacts to new jobs quickly). Gains level off above 1024 while buffer memory
+keeps growing (about 24 MB at 1024, 96 MB at 4096); set `PEARLITE_MINE_BATCH`
+(1 to 4096) to tune for a card. The CUDA rows were measured before this
+default changed.
+
+If a GPU result ever differs from the CPU reference, the miner reports it once
+and continues on the CPU path for the rest of the run, so a driver or kernel
+bug costs speed, never a stuck miner.
+
+Each BLAKE3 value is bit-identical to the `blake3` crate on both backends:
+`test_gpu_mine_batch_matches_cpu` (WGSL and CUDA, two batch sizes),
+`test_gpu_mine_stages_match_cpu` (WGSL matrices and GEMM output) and
+`test_cuda_mine_batch_matches_cpu` compare the primitive compression, the
 matrix XOF, the 17-chunk commitment tree and the work hash.
 
 ## 5. Tensor-path evaluation

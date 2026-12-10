@@ -30,6 +30,28 @@ struct GemmBuffers {
     bind_group: wgpu::BindGroup,
 }
 
+/// Buffers and bind groups for the GPU BLAKE3 + GEMM mining pipeline.
+struct WgpuMineBuffers {
+    dim: u32,
+    count: usize,
+    params: wgpu::Buffer,
+    seeds: wgpu::Buffer,
+    commits: wgpu::Buffer,
+    work: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    gemm_bg: wgpu::BindGroup,
+    #[cfg(test)]
+    abc: [wgpu::Buffer; 3],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct MineParamsGpu {
+    dim: u32,
+    count: u32,
+}
+
 pub struct WgpuBackend {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -38,6 +60,11 @@ pub struct WgpuBackend {
     pub adapter_name: String,
     pub backend_name: String,
     buffers: Mutex<Option<GemmBuffers>>,
+    mine_layout: wgpu::BindGroupLayout,
+    xof_pipeline: wgpu::ComputePipeline,
+    commit_pipeline: wgpu::ComputePipeline,
+    work_pipeline: wgpu::ComputePipeline,
+    mine_buffers: Mutex<Option<WgpuMineBuffers>>,
 }
 
 pub enum ComputeBackend {
@@ -143,6 +170,117 @@ impl ComputeBackend {
             cache: None,
         });
 
+        // GPU hashing pipelines (see blake3_gpu.wgsl): matrix XOF, output
+        // commitment tree and work hash, so the CPU only derives seeds.
+        let b3_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blake3_gpu"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("blake3_gpu.wgsl").into()),
+        });
+        let mine_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mine_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let mine_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mine_pipeline_layout"),
+            bind_group_layouts: &[&mine_layout],
+            push_constant_ranges: &[],
+        });
+        let xof_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("xof_pipeline"),
+            layout: Some(&mine_pipeline_layout),
+            module: &b3_shader,
+            entry_point: "xof_main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let commit_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("commit_pipeline"),
+            layout: Some(&mine_pipeline_layout),
+            module: &b3_shader,
+            entry_point: "commit_main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let work_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("work_pipeline"),
+            layout: Some(&mine_pipeline_layout),
+            module: &b3_shader,
+            entry_point: "work_main",
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self::Wgpu(Box::new(WgpuBackend {
             device,
             queue,
@@ -151,6 +289,11 @@ impl ComputeBackend {
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
             buffers: Mutex::new(None),
+            mine_layout,
+            xof_pipeline,
+            commit_pipeline,
+            work_pipeline,
+            mine_buffers: Mutex::new(None),
         })))
     }
 
@@ -170,6 +313,7 @@ impl ComputeBackend {
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     pub fn mine_batch_hashes(&self, seeds: &[Hash], dim: u32) -> Option<(Vec<Hash>, Vec<Hash>)> {
         match self {
+            Self::Wgpu(gpu) => Self::wgpu_mine_batch(gpu, seeds, dim),
             #[cfg(feature = "cuda")]
             Self::Cuda => cuda::mine_batch(seeds, dim),
             _ => None,
@@ -321,6 +465,214 @@ impl ComputeBackend {
         bufs.staging.unmap();
         result
     }
+
+    /// Full mining batch on the wgpu GPU: BLAKE3 XOF matrices, GEMM, output
+    /// commitment tree and work hash. `dim` must be the consensus dimension.
+    fn wgpu_mine_batch(
+        gpu: &WgpuBackend,
+        seeds: &[Hash],
+        dim: u32,
+    ) -> Option<(Vec<Hash>, Vec<Hash>)> {
+        if dim != consensus::POUW_MATRIX_DIM {
+            return None;
+        }
+        let count = seeds.len();
+        let mat = (dim as usize) * (dim as usize);
+        let mw = mat / 4;
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+
+        let mut cache = gpu.mine_buffers.lock().unwrap();
+        if cache
+            .as_ref()
+            .is_none_or(|b| b.dim != dim || b.count < count)
+        {
+            let storage = wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC;
+            let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            };
+            let params = buffer(
+                "mine_params",
+                8,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            );
+            let seeds_buf = buffer(
+                "mine_seeds",
+                (count * 32) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+            let a = buffer("mine_a", (mw * count * 4) as u64, storage);
+            let b = buffer("mine_b", (mw * count * 4) as u64, storage);
+            let c = buffer("mine_c", (mat * count * 4) as u64, storage);
+            let commits = buffer(
+                "mine_commits",
+                (count * 32) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let work = buffer(
+                "mine_work",
+                (count * 32) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let staging = buffer(
+                "mine_staging",
+                (count * 64) as u64,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            );
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mine_bg"),
+                layout: &gpu.mine_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: seeds_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: a.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: b.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: c.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: commits.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: work.as_entire_binding(),
+                    },
+                ],
+            });
+            // The existing GEMM layout: params, a (read), b (read), c (write).
+            let gemm_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mine_gemm_bg"),
+                layout: &gpu.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: a.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: b.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: c.as_entire_binding(),
+                    },
+                ],
+            });
+            *cache = Some(WgpuMineBuffers {
+                dim,
+                count,
+                params,
+                seeds: seeds_buf,
+                commits,
+                work,
+                staging,
+                bg,
+                gemm_bg,
+                #[cfg(test)]
+                abc: [a, b, c],
+            });
+        }
+        let bufs = cache.as_ref().unwrap();
+
+        queue.write_buffer(
+            &bufs.params,
+            0,
+            bytemuck::bytes_of(&MineParamsGpu {
+                dim,
+                count: count as u32,
+            }),
+        );
+        let mut seed_words = Vec::with_capacity(count * 8);
+        for s in seeds {
+            for c in s.chunks(4) {
+                seed_words.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+        }
+        queue.write_buffer(&bufs.seeds, 0, bytemuck::cast_slice(&seed_words));
+
+        let xof_blocks = (2 * mat).div_ceil(64);
+        let xof_groups = xof_blocks.div_ceil(64);
+        let wg = dim.div_ceil(64);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&gpu.xof_pipeline);
+            pass.set_bind_group(0, &bufs.bg, &[]);
+            pass.dispatch_workgroups(xof_groups as u32, count as u32, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&gpu.pipeline);
+            pass.set_bind_group(0, &bufs.gemm_bg, &[]);
+            pass.dispatch_workgroups(wg, wg, count as u32);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&gpu.commit_pipeline);
+            pass.set_bind_group(0, &bufs.bg, &[]);
+            pass.dispatch_workgroups(count as u32, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&gpu.work_pipeline);
+            pass.set_bind_group(0, &bufs.bg, &[]);
+            pass.dispatch_workgroups(count as u32, 1, 1);
+        }
+        let bytes = (count * 32) as u64;
+        encoder.copy_buffer_to_buffer(&bufs.commits, 0, &bufs.staging, 0, bytes);
+        encoder.copy_buffer_to_buffer(&bufs.work, 0, &bufs.staging, bytes, bytes);
+        queue.submit(Some(encoder.finish()));
+
+        let total = (count * 64) as u64;
+        let slice = bufs.staging.slice(..total);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+
+        let data = slice.get_mapped_range();
+        let to_hashes = |bytes: &[u8]| -> Vec<Hash> {
+            (0..count)
+                .map(|i| {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&bytes[i * 32..(i + 1) * 32]);
+                    h
+                })
+                .collect()
+        };
+        let commits = to_hashes(&data[..count * 32]);
+        let work = to_hashes(&data[count * 32..]);
+        drop(data);
+        bufs.staging.unmap();
+        Some((commits, work))
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -412,6 +764,17 @@ mod cuda {
 /// Diagnostic only: lets miners report an effective PRLT H/s.
 static MINE_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Set when the GPU mining path returns a result the CPU reference disagrees
+/// with. Mining then stays on the CPU path for the rest of the process: a GPU
+/// that is not bit-exact would otherwise search forever without a valid share.
+static GPU_MINING_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the GPU mining path was turned off after a mismatch.
+pub fn gpu_mining_disabled() -> bool {
+    GPU_MINING_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn mining_attempts() -> u64 {
     MINE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -485,14 +848,21 @@ pub fn mine_header_until(
     let accept = accept_target.unwrap_or(difficulty_target);
     let mut nonce = nonce_start;
     let n = matrix_dim as usize;
-    // Nonces per backend call. One batched launch amortises the CUDA
-    // launch/synchronise cost that dominates at 64x64. Tunable because the best
-    // size depends on the card and the CPU feeding it.
+    // Nonces per backend call. One batched launch amortises the launch and
+    // synchronise cost that dominates at 64x64. On a GTX 1080 (Vulkan, full GPU
+    // pipeline) 64 gave 120k attempts/s, 1024 gave 331k and 4096 gave 355k, so
+    // 1024 keeps most of the gain with ~24 MB of buffers and ~3 ms per batch.
+    // The CPU path keeps 64 so it still notices a new job quickly. Tunable
+    // because the best size depends on the card.
+    let default_batch = match backend {
+        ComputeBackend::CpuFallback => 64usize,
+        _ => 1024,
+    };
     let batch = std::env::var("PEARLITE_MINE_BATCH")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=4096).contains(n))
-        .unwrap_or(64usize);
+        .unwrap_or(default_batch);
     let mat = n * n;
 
     // Reused across batches: allocating per batch showed up as a hot spot.
@@ -528,8 +898,14 @@ pub fn mine_header_until(
 
         // GPU fast path: matrix XOF, GEMMs, output commitments and work hashes
         // all run on the card. The CPU only derives the seeds.
-        if let Some((commitments, work_hashes)) = backend.mine_batch_hashes(&seeds, matrix_dim) {
+        let gpu_batch = if GPU_MINING_DISABLED.load(Ordering::Relaxed) {
+            None
+        } else {
+            backend.mine_batch_hashes(&seeds, matrix_dim)
+        };
+        if let Some((commitments, work_hashes)) = gpu_batch {
             MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
+            let mut mismatch = false;
             for i in 0..batch {
                 if work_hashes[i] <= accept {
                     // Never submit unverified GPU output: re-derive the winning
@@ -541,8 +917,15 @@ pub fn mine_header_until(
                     let commitment = hash_i32_output(&c);
                     let work_hash = compute_work_hash(&seeds[i], &commitment);
                     if commitment != commitments[i] || work_hash != work_hashes[i] {
-                        eprintln!("mining: GPU commitment mismatch, skipping attempt");
-                        continue;
+                        if !GPU_MINING_DISABLED.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "mining: the GPU result differs from the CPU reference; \
+                                 mining continues on the CPU path. Please report your \
+                                 GPU and driver."
+                            );
+                        }
+                        mismatch = true;
+                        break;
                     }
                     let indices = derive_spot_check_indices(
                         &seeds[i],
@@ -575,11 +958,14 @@ pub fn mine_header_until(
                     });
                 }
             }
-            nonce = nonce.wrapping_add(batch as u64);
-            continue;
+            if !mismatch {
+                nonce = nonce.wrapping_add(batch as u64);
+                continue;
+            }
+            // Redo this batch on the CPU path below.
         }
 
-        // CPU reference path (non-CUDA backends).
+        // CPU reference path (backends without a GPU mining pipeline).
         for i in 0..batch {
             generate_matrices_into(
                 &seeds[i],
@@ -893,6 +1279,145 @@ mod tests {
                 compute_work_hash(&seeds[i], &commitment),
                 "work hash {i}"
             );
+        }
+    }
+
+    /// Read back the first `len` bytes of a mining buffer (debug only).
+    fn read_mine_buffer(gpu: &WgpuBackend, which: usize, len: u64) -> Vec<u8> {
+        let cache = gpu.mine_buffers.lock().unwrap();
+        let src = &cache.as_ref().unwrap().abc[which];
+        let dst = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(src, 0, &dst, 0, len);
+        gpu.queue.submit(Some(enc.finish()));
+        let slice = dst.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::Maintain::Wait);
+        let out = slice.get_mapped_range().to_vec();
+        out
+    }
+
+    /// Mining throughput per batch size. Run on purpose only:
+    /// `cargo test -j 8 --release -p pouw-miner bench_mining -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_mining_batch_sizes() {
+        let backend = ComputeBackend::new_auto();
+        println!("backend: {}", backend.description());
+        let sizes = std::env::var("BENCH_BATCHES").unwrap_or("16,64,256,1024".into());
+        let secs: u64 = std::env::var("BENCH_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        for size in sizes.split(',') {
+            // SAFETY: single-threaded test setup; read by mine_header_until.
+            unsafe { std::env::set_var("PEARLITE_MINE_BATCH", size) };
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let before = mining_attempts();
+            let cpu_before = cpu_seconds();
+            let start = std::time::Instant::now();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let found = mine_header_until(
+                    &backend,
+                    MineParams {
+                        height: 1,
+                        prev_hash: [1; 32],
+                        merkle_root: [2; 32],
+                        timestamp: 3,
+                        difficulty_target: [0; 32],
+                        mode: PouwMode::FallbackGemm,
+                        matrix_dim: consensus::POUW_MATRIX_DIM,
+                        accept_target: None,
+                        nonce_start: 0,
+                    },
+                    &stop,
+                );
+                assert!(found.is_none());
+            });
+            let elapsed = start.elapsed().as_secs_f64();
+            let attempts = mining_attempts() - before;
+            println!(
+                "batch {size:>5}: {:>9.0} attempts/s, {:.2} CPU cores, gpu path {}",
+                attempts as f64 / elapsed,
+                (cpu_seconds() - cpu_before) / elapsed,
+                if gpu_mining_disabled() { "OFF" } else { "on" },
+            );
+        }
+    }
+
+    /// User plus system CPU time of this process, in seconds (Linux).
+    fn cpu_seconds() -> f64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let fields: Vec<&str> = stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        let ticks = |i: usize| {
+            fields
+                .get(i)
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        (ticks(11) + ticks(12)) / 100.0
+    }
+
+    #[test]
+    fn test_gpu_mine_stages_match_cpu() {
+        let ComputeBackend::Wgpu(gpu) = ComputeBackend::new_auto() else {
+            return;
+        };
+        let dim = consensus::POUW_MATRIX_DIM;
+        let n = (dim * dim) as usize;
+        let seeds = [[1u8; 32], [2u8; 32]];
+        ComputeBackend::wgpu_mine_batch(&gpu, &seeds, dim).unwrap();
+        let (a, b) = generate_matrices(&seeds[0], dim);
+        let ga = read_mine_buffer(&gpu, 0, n as u64);
+        let gb = read_mine_buffer(&gpu, 1, n as u64);
+        let a_bytes: Vec<u8> = a.iter().map(|&x| x as u8).collect();
+        let b_bytes: Vec<u8> = b.iter().map(|&x| x as u8).collect();
+        let first_diff = |x: &[u8], y: &[u8]| x.iter().zip(y).position(|(p, q)| p != q);
+        assert_eq!(first_diff(&ga, &a_bytes), None, "matrix A");
+        assert_eq!(first_diff(&gb, &b_bytes), None, "matrix B");
+        let gc = read_mine_buffer(&gpu, 2, (n * 4) as u64);
+        let c = gemm_cpu(&a, &b, dim);
+        let c_bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(first_diff(&gc, &c_bytes), None, "GEMM output");
+    }
+
+    #[test]
+    fn test_gpu_mine_batch_matches_cpu() {
+        let backend = ComputeBackend::new_auto();
+        let dim = consensus::POUW_MATRIX_DIM;
+        // A large batch, then a smaller one that reuses the cached buffers.
+        for n in [37u64, 5] {
+            let seeds: Vec<Hash> = (0..n)
+                .map(|i| *blake3::hash(&(i * 7919 + n).to_le_bytes()).as_bytes())
+                .collect();
+            let Some((commitments, work_hashes)) = backend.mine_batch_hashes(&seeds, dim) else {
+                return; // CPU fallback: no GPU batch path
+            };
+            for i in 0..seeds.len() {
+                let (a, b) = generate_matrices(&seeds[i], dim);
+                let c = gemm_cpu(&a, &b, dim);
+                let commitment = hash_i32_output(&c);
+                assert_eq!(commitments[i], commitment, "batch {n}: commitment {i}");
+                assert_eq!(
+                    work_hashes[i],
+                    compute_work_hash(&seeds[i], &commitment),
+                    "batch {n}: work hash {i}"
+                );
+            }
         }
     }
 
