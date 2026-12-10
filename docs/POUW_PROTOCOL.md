@@ -35,10 +35,12 @@ Consensus therefore **does not rely on spot checks alone**:
 * **Work dimension fixed by consensus:** `POUW_MATRIX_DIM = 64` is enforced, so the workload cannot be shrunk.
 * **Full verification on block acceptance (default):** `consensus::verify_pouw_full` recomputes the entire $64^3$ GEMM and compares `BLAKE3(C)` against `output_commitment`. At $N=64$ that is ~262k MACs (sub-millisecond on a CPU), so every node runs it inside `storage::ChainStore::commit_block` and during reorg validation. A forged commitment is rejected deterministically (`test_forged_commitment_is_rejected_at_commit`).
 * **Bonded block-reward challenge game:** every mined coinbase pays into `OutputLock::BlockReward`, spendable by the miner only after `CHALLENGE_WINDOW`. During that window anyone can submit `TxKind::BlockChallenge { block_height }`, which spends the bond. Consensus validates the challenge by re-executing the challenged block and requiring `consensus::commitment_is_forged(header) == true`; an invalid challenge is rejected (`invalid: commitment is correct`). Successfully slashed bonds are paid to the challenger, so colluding miners cannot keep rewards for forged work.
-* **Light mode:** `node run --light-verify` skips per-block $O(N^3)$ verification and leans entirely on the bonded challenge game. This is the path to use if `POUW_MATRIX_DIM` is raised to a size where full verification is unaffordable.
+* **Full verification is mandatory:** every production node re-executes the block
+  GEMM and every job claim. The bonded challenge game is defense-in-depth, not a
+  substitute for local verification. There is no production "light" mode.
 * **Auditing tool:** `node verify` re-executes every historical block from disk and re-checks its commitment.
 
-Evidence: `test_fallback_block_challenge_slashes_forgery` (light mode accepts a forged block, the challenge slashes it, and a challenge against an honest block is rejected), `test_block_reward_bond_prevents_early_spend`, `test_block_challenge_requires_verified_fraud`, and `test_watcher_detects_forged_block_commitment` (the watcher publishes the challenge and caches audited heights).
+Evidence: `test_fallback_block_challenge_slashes_forgery` (the test-only light-verification path accepts a forged block, the challenge slashes it, and a challenge against an honest block is rejected), `test_block_reward_bond_prevents_early_spend`, `test_block_challenge_requires_verified_fraud`, and `test_watcher_detects_forged_block_commitment` (the watcher publishes the challenge and caches audited heights).
 
 ---
 

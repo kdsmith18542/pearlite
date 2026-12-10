@@ -1,8 +1,10 @@
 # Forge Transcript Ticket (P2 research design)
 
-Status: **design only, not consensus**. P2 is not required for the Phase 4
-testnet, but this document fixes the Pearlite-native construction so the work
-does not drift back into Pearl's names or its FP8-only path.
+Status: **prototype implemented, not consensus**. `consensus::forge` now has a
+tested deterministic seed/noise/transcript/ticket implementation
+(`test_noise_and_transcript_are_deterministic`, `test_ticket_verifies_and_is_bound_to_job_and_tile`,
+`test_forged_transcript_is_rejected`). It is deliberately **not** wired into
+`commit_block` until the INT8 noise analysis passes.
 
 ## 1. Goal
 
@@ -56,7 +58,20 @@ buyer, the miner, or a TEE.
   compute marketplace**.
 - No TEE attestation as a consensus substitute.
 
-## 5. Gating tests
+## 5. Prototype API
+
+`crates/consensus/src/forge.rs` provides:
+
+* `forge_seed(chain_seed, params)` — job/tile/nonce binding.
+* `forge_noise(seed, dim, rank)` — `EL` 6-bit uniform + `ER` choice matrix.
+* `forge_transcript(chain_seed, params, dim, rank)` — noised transcript and
+denoised output commitments.
+* `try_forge` / `verify_forge_ticket` — ticket creation and verification.
+
+The module is public for review but has no call site in block acceptance. The
+remaining work is the INT8 security analysis and a consensus activation plan.
+
+## 6. Gating tests
 
 1. A forged ticket with a valid-looking transcript fails full verification.
 2. A ticket for a different tile/job cannot be replayed.

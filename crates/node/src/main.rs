@@ -71,10 +71,6 @@ enum Commands {
         block_time: u64,
         #[arg(long)]
         miner_key: Option<String>,
-        /// Skip full O(N^3) PoUW verification of incoming blocks and rely on the
-        /// bonded block-reward challenge game instead (for large matrix dimensions).
-        #[arg(long, default_value_t = false)]
-        light_verify: bool,
         /// Worker VRAM budget in MB; paid jobs declaring more are skipped.
         #[arg(long, default_value_t = utxo::DEFAULT_MIN_VRAM_MB)]
         vram_mb: u64,
@@ -404,7 +400,6 @@ fn main() -> Result<()> {
             mine,
             block_time,
             miner_key,
-            light_verify,
             vram_mb,
         } => {
             let store = ChainStore::open(&data_dir)?;
@@ -415,12 +410,6 @@ fn main() -> Result<()> {
             let state = NodeState::new(store, blobs, block_time);
             state.set_miner_vram_mb(vram_mb);
             state.ensure_genesis(miner_addr)?;
-            if light_verify {
-                state.store.set_full_verification(false)?;
-                println!(
-                    "Light verification: relying on bonded block-reward challenges for fraud detection"
-                );
-            }
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {

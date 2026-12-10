@@ -21,7 +21,7 @@
 - [x] **Automated Challenge Watcher:** Background verifier daemon (`crates/node/src/watcher.rs`) that re-executes `JobClaim`s and broadcasts `ChallengeTx` on mismatch.
 - [x] **PoW-Only Chain Weight:** `consensus::block_work` ignores `mode`; `PaidJob` is a validated label bound into `work_seed` and must contain a matching `JobClaim`.
 - [x] **Full-Computation Verification:** `consensus::verify_pouw_full` recomputes the complete `INT8` GEMM and compares `BLAKE3(C)` to the certificate commitment. It runs on every block commit and reorg by default, and `node verify` re-audits historical chains.
-- [x] **Bonded Block-Reward Challenge Game:** Every mined coinbase is locked as `BlockReward` for `CHALLENGE_WINDOW` blocks. Any verifier can publish a `BlockChallenge` tx that consensus accepts only after re-executing the challenged block and confirming its commitment is forged (`consensus::commitment_is_forged`); the bond is then paid to the challenger. `node run --light-verify` disables per-block O(N³) checks and relies on this game, so the mechanism scales to large `POUW_MATRIX_DIM`.
+- [x] **Bonded Block-Reward Challenge Game:** Every mined coinbase is locked as `BlockReward` for `CHALLENGE_WINDOW` blocks. Any verifier can publish a `BlockChallenge` tx that consensus accepts only after re-executing the challenged block and confirming its commitment is forged (`consensus::commitment_is_forged`); the bond is then paid to the challenger. Every production node runs full per-block O(N³) verification; the challenge game is defense-in-depth. There is no production light mode (removed to prevent split-brain consensus).
 
 ## Phase 3: GPU Kernel Optimization & Pool Ecosystem
 - [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling with 4×4 register blocking per thread (64×64 output block) and reusable GPU buffers (`113.544 GOPS` at 256×256, `269.638 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
@@ -65,12 +65,12 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 - [x] **T1–T8 implement:** 347 PRLT start, 10 PRLT tail, 30k ramp, 5% job burn, LWMA 60, timestamp rules, 2 MB/10k-tx/100-job caps, 1 nacre/byte relay floor + fee-rate ordering, 720-block lock, integer emission test to the 1B band. Pool fee defaults to 1% (`--pool-fee-bps`).
 
 **P2 — useful, GPU-bound work**
-- [ ] **INT8 Komargodski–Weinstein PoUW (research vision only — never "cuPOW")** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from our **forge transcript ticket** (Pearlite-native name for the transcript lottery), consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
+- [ ] **INT8 Komargodski–Weinstein PoUW (research vision only — never "cuPOW")** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): deterministic forge-ticket prototype in `consensus::forge` (seed/noise/transcript/ticket + tests); **not activated** until the INT8 noise security analysis and consensus activation plan are complete.
 - [x] **Integer-only inference spec:** [INFERENCE_SPEC.md](INFERENCE_SPEC.md) defines `i8`/`i32` arithmetic, requantisation, allowed nonlinearities, and the GEMM-only gate.
 - [x] **GTX 1080 floor card:** consensus requires only `INT8 × INT8 → INT32`; measured Vulkan/CUDA numbers and the benchmark-honesty rule are in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 - [x] **Two-tier VRAM rule:** `MAX_MINING_WORKING_SET_BYTES = 512 MB` with a test; `JobEscrow.min_vram_mb` + `node run --vram-mb` (6 GB default) make miners skip jobs that do not fit.
 - [x] **Hashrate unit (1 H = one INT8 MAC):** `node bench` prints PRLT H/s, `getnetworkhashps` derives it from the tip target, and [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) defines the unit.
-- [ ] **Pascal `dp4a` kernel optimization:** ~559 GOPS today vs ~35 TOPS theoretical on GTX 1080; also try WGSL `dot4I8Packed` if `wgpu` exposes it.
+- [x] **Pascal `dp4a` / WGSL tuning:** measured **644.7 GOPS** CUDA (`__dp4a`, 512×512) and **286.3 GOPS** WGSL after raising `KTILE` to 32 (bit-exact); `dot4I8Packed` is absent from wgpu/naga 22. Further tuning toward the ~35 TOPS peak is optional backlog.
 - [x] **Pascal driver/toolkit pinning:** R580 legacy + `sm_61` toolkit guidance recorded in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 - [ ] **Cross-vendor tensor path:** evaluated in [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md); optional only if bit-exact. ROCm/HIP remains blocked on AMD hardware.
 

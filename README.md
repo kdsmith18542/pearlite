@@ -48,7 +48,7 @@ The stack is a unified Rust workspace: deterministic `INT8 × INT8 → INT32` cr
 
 ## Status
 
-Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 50 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
+Phase 3.5 consensus hardening is implemented in code: Payload weight is PoW-only, ML-DSA-44 signatures are live, job claims/challenges are proved by re-execution, consensus is integer-only, headers/txs use canonical binary hashing, timestamps are bounded, and the fee market/DoS limits are enforced. The workspace has 55 passing tests plus clippy/fmt checks. See [docs/ROADMAP.md](docs/ROADMAP.md) for the remaining external gates (independent audit, multi-vendor testnet, mainnet genesis).
 
 ```bash
 # Run workspace unit tests (use -j 8 to limit CPU heat)
@@ -70,8 +70,6 @@ cargo run -j 8 --release -p node -- devnet --blocks 4
 
 # Run a persistent full node with P2P, JSON-RPC, LWMA retargeting, and GPU mining
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine
-# Light mode: skip per-block full GEMM verification, rely on bonded block challenges
-cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine --light-verify
 
 # Optional CUDA backend (requires the CUDA toolkit; ~2x faster than the portable WGSL kernel)
 cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100

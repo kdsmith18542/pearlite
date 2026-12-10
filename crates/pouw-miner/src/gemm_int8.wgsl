@@ -10,10 +10,10 @@ struct Params {
 // Workgroup computes a BLOCK x BLOCK output tile: 16 x 16 threads, each thread
 // produces a 4 x 4 sub-tile (4 x 4 = 16 accumulators) to maximize shared-memory reuse.
 const BLOCK: u32 = 64u;
-const KTILE: u32 = 16u;
+const KTILE: u32 = 32u;
 
-var<workgroup> tile_a: array<i32, 1024>; // [BLOCK][KTILE]
-var<workgroup> tile_b: array<i32, 1024>; // [KTILE][BLOCK]
+var<workgroup> tile_a: array<i32, 2048>; // [BLOCK][KTILE]
+var<workgroup> tile_b: array<i32, 2048>; // [KTILE][BLOCK]
 
 fn read_packed_a(idx: u32) -> i32 {
     let word = mat_a[idx >> 2u];
@@ -68,7 +68,7 @@ fn main(
         let k0 = t * KTILE;
 
         // Cooperative load of the A (BLOCK x KTILE) and B (KTILE x BLOCK) panels.
-        for (var idx = tid; idx < 1024u; idx = idx + 256u) {
+        for (var idx = tid; idx < 2048u; idx = idx + 256u) {
             let r = idx / KTILE;
             let kk = idx % KTILE;
             let gr = row0 + r;
@@ -79,7 +79,7 @@ fn main(
                 tile_a[idx] = 0;
             }
         }
-        for (var idx = tid; idx < 1024u; idx = idx + 256u) {
+        for (var idx = tid; idx < 2048u; idx = idx + 256u) {
             let kk = idx / BLOCK;
             let c = idx % BLOCK;
             let gk = k0 + kk;

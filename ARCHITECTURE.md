@@ -96,7 +96,7 @@ Each block header commits to:
 * `commit_block`/reorg are serialized in-process; duplicate inputs, same-block double spends, and fabricated genesis reorgs are rejected.
 * Paid-job payloads are bounded by `MAX_JOB_DIM = 64` and `MAX_JOB_LAYERS = 16` before any CPU re-execution.
 * `PaidJob` is a validated label: the header must contain exactly one `JobClaim` spending the named `job_txid` with the same `output_hash`, and the label is part of `work_seed` so a mined header cannot be relabelled.
-* Full nodes re-execute every block commitment and every job claim; light nodes (`--light-verify`) rely on the bonded `BlockChallenge` / `Challenge` games, which are proved by re-execution before a slash is applied.
+* Every production node re-executes every block commitment and every job claim. The bonded `BlockChallenge` / `Challenge` games remain as defense-in-depth and are proved by re-execution before a slash is applied.
 * Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V1`), not JSON hashing.
 
 ### 4.3 Why `INT8 × INT8 → INT32`?

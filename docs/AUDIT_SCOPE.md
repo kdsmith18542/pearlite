@@ -30,11 +30,11 @@ criteria and the work that cannot be closed from the repository alone.
    implementation before mainnet.
 3. Canonical encoding and domain separation (`work_seed`, `txid`,
    `signing_digest`, `block_hash`).
-4. Full vs light verification: the two modes intentionally differ on expensive
-   GEMM/job re-execution and should not be mixed on one network without an
-   explicit policy. Review the split-brain risk and whether `--light-verify`
-   should be testnet-only. Job claims are data-available in the claim itself;
-   the coinbase subsidy is required in exact-window `BlockReward` outputs.
+4. Full verification is mandatory on every production node (the `--light-verify`
+   mode was removed to prevent split-brain consensus). Job claims are
+   data-available in the claim itself; the coinbase subsidy is required in
+   exact-window `BlockReward` outputs. Review the remaining test-only
+   `set_full_verification(false)` path.
 5. LWMA 60 + timestamp rules under a >50% adversary; emission issuance bounds.
 6. Mempool/P2P DoS: byte caps, fee-rate eviction, per-peer throttle, oversized
    message rejection.

@@ -13,9 +13,9 @@ Measured on a Pascal GTX 1080 (existing benchmark run, bit-exact CPU match):
 
 | Backend | Shape | Result |
 | :--- | :--- | :--- |
-| wgpu/WGSL tiled shared-memory kernel | 256×256 | 113.544 GOPS |
-| wgpu/WGSL tiled shared-memory kernel | 512×512 | 269.638 GOPS |
-| CUDA `__dp4a` | 512×512 | 559–576 GOPS |
+| wgpu/WGSL tiled shared-memory kernel (KTILE 32) | 256×256 | 105.697 GOPS |
+| wgpu/WGSL tiled shared-memory kernel (KTILE 32) | 512×512 | 286.304 GOPS |
+| CUDA `__dp4a` (4×4 register tile) | 512×512 | 644.694 GOPS |
 | CPU reference | any | bit-exact oracle |
 
 `1 GOPS = 10^9 INT8 MAC/s = 10^9 PRLT H/s`. Pearlite reports **PRLT H/s**
@@ -23,7 +23,7 @@ Measured on a Pascal GTX 1080 (existing benchmark run, bit-exact CPU match):
 "equivalent ops" number that hides the MAC definition.
 
 The Pascal peak is far above the measured kernel (~35 TOPS theoretical vs
-~0.56 TOPS measured). The gap is the optimization backlog: larger register
+~0.65 TOPS measured CUDA / ~0.29 TOPS measured WGSL). The gap is the optimization backlog: larger register
 tiles and `dp4a` scheduling. `wgpu`/`naga` 22 do **not** expose WGSL
 `dot4I8Packed` (checked in the pinned crate sources), so that path stays
 blocked until the toolchain adds it; the CUDA `__dp4a` path already uses the
