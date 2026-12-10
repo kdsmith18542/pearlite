@@ -23,7 +23,8 @@
 ## Phase 3: GPU Kernel Optimization & Pool Ecosystem
 - [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling with 4×4 register blocking per thread (64×64 output block) and reusable GPU buffers (`113.544 GOPS` at 256×256, `269.638 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
 - [x] **4× `i8` Packing (`extractBits`):** Matrices upload as packed `u32` words (4× `i8` each) and are unpacked in-kernel.
-- [ ] **Optional CUDA/ROCm Backends:** Further throughput gains via `cudarc` / ROCm behind feature flags.
+- [x] **Optional CUDA Backend:** Feature-gated `cuda` backend (`nvcc` + `__dp4a`) in `crates/pouw-miner/src/gemm_cuda.cu`; `559-576 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match.
+- [ ] **Optional ROCm/HIP Backend:** AMD equivalent of the CUDA path behind a feature flag.
 - [x] **Stratum-PoUW Pool Protocol:** Pool server (`node pool`) + worker miner (`node pool-mine`) in `crates/node/src/pool.rs` with work-template validation, share accounting, and block submission.
 
 ## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet

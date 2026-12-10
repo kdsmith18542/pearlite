@@ -37,12 +37,19 @@ pub struct WgpuBackend {
 
 pub enum ComputeBackend {
     Wgpu(Box<WgpuBackend>),
+    #[cfg(feature = "cuda")]
+    Cuda,
     CpuFallback,
 }
 
 impl ComputeBackend {
     /// Initialize cross-vendor GPU compute via wgpu (Vulkan/Metal/DX12), falling back to CPU if unavailable.
+    /// When built with the `cuda` feature, an available NVIDIA CUDA device takes priority.
     pub fn new_auto() -> Self {
+        #[cfg(feature = "cuda")]
+        if cuda::available() {
+            return Self::Cuda;
+        }
         match pollster::block_on(Self::try_init_wgpu()) {
             Ok(gpu) => gpu,
             Err(_) => Self::CpuFallback,
@@ -145,6 +152,8 @@ impl ComputeBackend {
     pub fn description(&self) -> String {
         match self {
             Self::Wgpu(gpu) => format!("GPU: {} ({})", gpu.adapter_name, gpu.backend_name),
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "GPU: CUDA (NVIDIA, dp4a INT8)".to_string(),
             Self::CpuFallback => "CPU Fallback (no Vulkan/GPU adapter)".to_string(),
         }
     }
@@ -259,8 +268,36 @@ impl ComputeBackend {
                 bufs.staging.unmap();
                 result
             }
+            #[cfg(feature = "cuda")]
+            Self::Cuda => cuda::gemm(a, b, dim),
             Self::CpuFallback => gemm_cpu(a, b, dim),
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    use std::sync::Mutex;
+
+    extern "C" {
+        fn pearlite_cuda_available() -> i32;
+        fn pearlite_cuda_gemm(a: *const i8, b: *const i8, c: *mut i32, n: i32) -> i32;
+    }
+
+    // The device scratch buffers are process-global, so serialize GEMM calls.
+    static CUDA_LOCK: Mutex<()> = Mutex::new(());
+
+    pub fn available() -> bool {
+        unsafe { pearlite_cuda_available() == 1 }
+    }
+
+    pub fn gemm(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
+        let _guard = CUDA_LOCK.lock().unwrap();
+        let n = dim as usize;
+        let mut c = vec![0i32; n * n];
+        let rc = unsafe { pearlite_cuda_gemm(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), dim as i32) };
+        assert_eq!(rc, 0, "CUDA INT8 GEMM failed with code {rc}");
+        c
     }
 }
 
