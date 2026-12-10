@@ -26,23 +26,17 @@ When no paid `JobEscrow` tasks are available, miners compute a deterministic $N 
    To make guessing a random `output_commitment` costly, `SPOT_CHECK_COUNT` (8) `(row, col)` indices are derived deterministically from `BLAKE3("POUW_SPOT_CHECK_V1" || seed || output_commitment)`.
    The miner includes `C[row, col]` for each index. Any full node verifies each entry in $O(N)$ time by computing only that single row-column dot product.
 
-### 2.1 Soundness Model and Known Limitation
+### 2.1 Soundness Model
 
-The $O(N)$ spot-check path is a **cheap consistency filter, not a proof of full computation**. Because the spot-check indices are derived from the miner-supplied `output_commitment`, a dishonest miner can:
+Because `output_commitment` is derived from the full GEMM output, the $O(N)$ spot-check path alone is **not** a proof of full computation: a dishonest miner could pick an arbitrary commitment, derive the 8 indices from it, and compute only those 8 dot products ($8N$ MACs instead of $2N^3$). The test `test_forged_commitment_passes_light_check_but_fails_full_check` demonstrates exactly that.
 
-1. pick an arbitrary `output_commitment`,
-2. derive the 8 indices from it,
-3. compute only those 8 dot products ($8N$ MACs instead of $2N^3$), and
-4. still pass the light check and the `work_hash <= difficulty_target` test.
+Consensus therefore **does not rely on spot checks alone**:
 
-This is demonstrated by the test `test_forged_commitment_passes_light_check_but_fails_full_check`.
+* **Work dimension fixed by consensus:** `POUW_MATRIX_DIM = 64` is enforced, so the workload cannot be shrunk.
+* **Full verification on block acceptance:** `consensus::verify_pouw_full` recomputes the entire $64^3$ GEMM and compares `BLAKE3(C)` against `output_commitment`. At $N=64$ that is ~262k MACs (sub-millisecond on a CPU), so every node runs it inside `storage::ChainStore::commit_block` and during reorg validation. A forged commitment is rejected deterministically (`test_forged_commitment_is_rejected_at_commit`).
+* **Auditing tool:** `node verify` re-executes every historical block from disk and re-checks its commitment.
 
-The protocol therefore treats light verification as a **first line of defence** and provides two backstops:
-
-* **Full verification (`O(N³)`, opt-in):** `node verify` re-executes every block's GEMM and compares the commitment (`pouw_miner::verify_pouw_full`). Any commitment forgery is detected deterministically. This is the reference implementation for auditors and for any node that wants to validate the chain trustlessly.
-* **Work dimension fixed by consensus:** `POUW_MATRIX_DIM = 64` is enforced, so a miner cannot shrink the workload to make forgery cheap relative to the block reward.
-
-**Roadmap item (not yet implemented):** turn full verification into a *challenge game* over `FallbackGemm` blocks — bond the block reward, let any verifier publish a full-computation mismatch during a challenge window, and slash the miner — so light clients remain cheap while dishonesty is economically punished. Until that exists, `FallbackGemm` security rests on honest full verifiers (as run by `node verify`).
+The spot checks are retained as a cheap pre-filter and as the scalable path should `POUW_MATRIX_DIM` ever be raised to a size where $O(N^3)$ verification is no longer affordable. In that case a challenge game (bond + challenge window for `FallbackGemm`) would be required to preserve soundness; it is tracked in `docs/ROADMAP.md` and is **not** implemented.
 
 ---
 

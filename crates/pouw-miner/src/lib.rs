@@ -439,35 +439,14 @@ pub fn run_benchmark(backend: &ComputeBackend, dim: u32, iters: u32) -> Benchmar
     }
 }
 
-/// Commit to a GEMM output the same way `mine_header` does.
-fn commitment_of(output: &[i32]) -> Hash {
-    let mut h = blake3::Hasher::new();
-    for v in output {
-        h.update(&v.to_le_bytes());
-    }
-    *h.finalize().as_bytes()
-}
-
-/// Full (O(N^3)) verification of a block's PoUW certificate: re-executes the
-/// entire GEMM and checks the output commitment, not just the sampled spot checks.
+/// Full verification of a block's PoUW certificate: re-executes the entire GEMM
+/// (CPU reference implementation) and checks the output commitment, then applies
+/// the standard certificate and difficulty checks.
 ///
-/// The light `consensus::verify_pouw_certificate` path cannot detect a miner that
-/// forges a commitment and then computes only the derived spot-check dot products.
-/// This function does, and is what `node verify` runs over the chain.
-pub fn verify_pouw_full(backend: &ComputeBackend, header: &consensus::BlockHeader) -> Result<()> {
-    consensus::verify_pouw_certificate(header)?;
-
-    let seed = header.work_seed();
-    let dim = header.pouw_cert.matrix_dim;
-    let (a, b) = consensus::generate_matrices(&seed, dim);
-    let output = backend.gemm_int8(&a, &b, dim);
-    let expected = commitment_of(&output);
-    anyhow::ensure!(
-        expected == header.pouw_cert.output_commitment,
-        "full GEMM commitment mismatch at height {}",
-        header.height
-    );
-    Ok(())
+/// Block acceptance (`storage::ChainStore::commit_block`) already runs this, so
+/// `node verify` mainly re-audits historical blocks from disk.
+pub fn verify_pouw_full(_backend: &ComputeBackend, header: &consensus::BlockHeader) -> Result<()> {
+    consensus::verify_pouw_full(header)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

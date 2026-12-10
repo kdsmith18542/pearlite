@@ -207,6 +207,43 @@ pub fn verify_pouw_certificate(header: &BlockHeader) -> Result<()> {
     Ok(())
 }
 
+/// Full (O(N^3)) CPU GEMM used when a node must verify a complete output commitment.
+pub fn gemm_full_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
+    let n = dim as usize;
+    let mut c = vec![0i32; n * n];
+    for r in 0..n {
+        for col in 0..n {
+            c[r * n + col] = compute_spot_check_dot(a, b, dim, r as u32, col as u32);
+        }
+    }
+    c
+}
+
+/// Full consensus verification: re-execute the entire GEMM and compare the output
+/// commitment, then apply the normal certificate and difficulty checks.
+///
+/// At `POUW_MATRIX_DIM = 64` this costs ~262k MACs, which is affordable for every
+/// node per block, and it removes the forgery gap in the O(N) spot-check path.
+pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
+    verify_pouw_certificate(header)?;
+
+    let seed = header.work_seed();
+    let dim = header.pouw_cert.matrix_dim;
+    let (a, b) = generate_matrices(&seed, dim);
+    let output = gemm_full_cpu(&a, &b, dim);
+    let mut h = blake3::Hasher::new();
+    for v in &output {
+        h.update(&v.to_le_bytes());
+    }
+    let commitment = *h.finalize().as_bytes();
+    ensure!(
+        commitment == header.pouw_cert.output_commitment,
+        "full GEMM commitment mismatch at height {}",
+        header.height
+    );
+    Ok(())
+}
+
 pub const TARGET_BLOCK_TIME_SECS: u64 = 60;
 pub const LWMA_WINDOW: usize = 10;
 

@@ -2,8 +2,8 @@ pub mod blobs;
 
 use anyhow::{ensure, Result};
 use consensus::{
-    block_reward, block_work, compute_merkle_root, retarget_difficulty_target,
-    verify_pouw_certificate, Block, BlockHeader, TARGET_BLOCK_TIME_SECS,
+    block_reward, block_work, compute_merkle_root, retarget_difficulty_target, verify_pouw_full,
+    Block, BlockHeader, TARGET_BLOCK_TIME_SECS,
 };
 use redb::{Database, ReadableTable, TableDefinition};
 use std::path::Path;
@@ -211,7 +211,7 @@ impl ChainStore {
             "merkle_root mismatch"
         );
         if expected_height > 0 {
-            verify_pouw_certificate(&block.header)?;
+            verify_pouw_full(&block.header)?;
             // The claimed target must equal the LWMA-retargeted value for this height.
             let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
             let expected = retarget_difficulty_target(&recent, self.target_block_time()?);
@@ -282,7 +282,7 @@ impl ChainStore {
                 "merkle_root mismatch in reorg"
             );
             if i > 0 {
-                verify_pouw_certificate(&blk.header)?;
+                verify_pouw_full(&blk.header)?;
                 let expected = retarget_difficulty_target(&headers, target_time);
                 ensure!(
                     blk.header.difficulty_target == expected,
@@ -521,6 +521,83 @@ mod tests {
         let good = build_block(1, genesis.header.block_hash(), expected, 1_700_000_001);
         store.commit_block(&good).unwrap();
         assert_eq!(store.tip().unwrap().unwrap().0, 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_forged_commitment_is_rejected_at_commit() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_forge_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        // All-ones target so the forged work_hash always clears the difficulty check.
+        let easy = [0xffu8; 32];
+        let genesis = build_block(0, [0u8; 32], easy, 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+
+        let dim = consensus::POUW_MATRIX_DIM;
+        let coinbase = Transaction {
+            kind: TxKind::Coinbase { height: 1 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: block_reward(1),
+                lock: OutputLock::PubKeyHash([1u8; 32]),
+            }],
+        };
+        let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));
+        let mut header = BlockHeader {
+            height: 1,
+            prev_hash: genesis.header.block_hash(),
+            merkle_root,
+            timestamp: 1_700_000_001,
+            difficulty_target: retarget_difficulty_target(
+                std::slice::from_ref(&genesis.header),
+                60,
+            ),
+            nonce: 0,
+            pouw_cert: PouwCertificate {
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: dim,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        };
+
+        // Forge: fake commitment + only the derived spot-check entries.
+        let seed = header.work_seed();
+        let (a, b) = generate_matrices(&seed, dim);
+        let fake_commitment = [0x42u8; 32];
+        header.pouw_cert.spot_checks =
+            derive_spot_check_indices(&seed, &fake_commitment, dim, SPOT_CHECK_COUNT)
+                .into_iter()
+                .map(|(row, col)| SpotCheck {
+                    row,
+                    col,
+                    value: compute_spot_check_dot(&a, &b, dim, row, col),
+                })
+                .collect();
+        header.pouw_cert.output_commitment = fake_commitment;
+        header.pouw_cert.work_hash = compute_work_hash(&seed, &fake_commitment);
+
+        // The light check is fooled...
+        assert!(consensus::verify_pouw_certificate(&header).is_ok());
+        // ...but block acceptance is not.
+        let err = store
+            .commit_block(&Block {
+                header,
+                txs: vec![coinbase],
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("commitment mismatch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(store.tip().unwrap().unwrap().0, 0);
 
         let _ = std::fs::remove_file(&path);
     }
