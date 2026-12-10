@@ -46,6 +46,13 @@ Details, rationale and "done when" criteria for every item: [IMPROVEMENT_PLAN.md
 **P1 — economics & pool**
 - [ ] **Pool share forgery:** fully verify shares (`verify_pouw_full`) or a random sample with bans, not spot checks only.
 - [ ] **Supply mismatch:** code emits ~144M tokens vs documented 1B cap; pick one and add a test that sums emission to the cap.
+- [ ] **Long-term security budget:** decide permanent block reward (~0.5–1%/yr) vs fees-only, and document the choice.
+- [ ] **Launch protection:** slow-start reward ramp over the first few weeks; publicly announced launch with binaries and genesis published first.
+- [ ] **LWMA window 45–90 blocks** plus timestamp rules, with a test that skewed timestamps can't speed up issuance.
+- [ ] **Fee market:** consensus max block size and job count; minimum relay fee rate; fee-rate ordering in templates.
+- [ ] **Optional job fee burn** (5–10%), only after the `PaidJob` weight fix.
+- [ ] **Pool payouts vs longer reward lock:** document pool float needs.
+- [ ] **Pre-genesis decisions:** 6 vs 8 decimals; project funding model (none, opt-in pool dev fee, or treasury).
 
 **P2 — useful, GPU-bound work**
 - [ ] **INT8 Komargodski–Weinstein PoUW** ([arXiv:2504.09971](https://arxiv.org/abs/2504.09971)): seeded low-rank noise, lottery from the matmul transcript, consensus-fixed 1k–4k shapes, buyer GEMM tiles *are* the mining work; INT8 noise security analysis first.
