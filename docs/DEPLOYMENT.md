@@ -236,10 +236,15 @@ Watch `height`, `peer_count` and `mempool_size` in `getchainstats`.
 * Explorer indexes add roughly one to two times the chain size.
 * Block gossip uses about 2 MiB per day per peer at 60 s blocks. Gossip sends full
   blocks; there is no compact-block relay yet.
+* A verify-only node (`run` without `--mine`) needs no GPU. Without one it
+  verifies on the CPU; cap it with `CPUQuota` and `IOSchedulingClass=idle` on a
+  shared host (see [TESTNET.md](TESTNET.md)).
 
 ## 12. Known limits
 
-* JSON-RPC is unauthenticated.
+* JSON-RPC is unauthenticated. Write methods are loopback-only.
+* Peers have no network identifier in their handshake; a node on another
+  network fails at the first block instead of at connect time.
 * Gossip bandwidth scales with peer count.
 * Mining loads the UTXO set once per candidate block.
 * Nodes older than the block-locator sync change cannot sync from newer nodes;

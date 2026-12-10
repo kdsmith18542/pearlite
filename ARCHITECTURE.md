@@ -111,6 +111,12 @@ Each block header commits to:
 
 ---
 
+### 4.4 Networking and Pool Payouts
+* Peers exchange newline-delimited JSON. A peer must send `Hello` within 10 s, and peers ping with `Hello` every 60 s; a peer silent for 5 minutes or not reading for 30 s is dropped.
+* Of 64 peer slots, 48 accept inbound connections, at most 4 per address, so a node can always dial its configured peers. Configured peers are re-dialed after a disconnect.
+* Sync uses block locators. Replies are capped at 2,000 blocks and 8 MiB. A competing fork is buffered only after each block passes full work at the difficulty the chain rule requires, then applied as one reorg if it has more total work.
+* The Stratum-PRLT pool records each found block with the shares that earned it. `pool-payout` pays each block's reward to its own shares once the 720-block lock ends, keeps credits below the minimum as change, and records every payout before sending it so a halted run can never pay twice.
+
 ## 5. Tokenomics
 * **Target Block Time:** `60s`, fixed by consensus (`TARGET_BLOCK_TIME_SECS`).
 * **Difficulty Retarget:** LWMA over `60` blocks, full 256-bit targets, median-time-past lower bound, and a +2 h future-drift limit.

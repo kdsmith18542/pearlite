@@ -15,6 +15,15 @@ criteria and the work that cannot be closed from the repository alone.
 - [x] Pool shares fully verified with replay protection; mempool byte and count
       caps, per-peer rate limit, 2 MB block cap, 10k tx cap, 100 job txs per
       block (including `BlockChallenge`), 1 nacre/byte relay floor.
+- [x] Signing view (`PRLT-SIGN-V2`) commits to every spent output's amount and
+      lock.
+- [x] P2P: `Hello` handshake within 10 s, 5 min idle and 30 s write timeouts,
+      48 of 64 slots for inbound peers and 4 per address, sync replies capped at
+      8 MiB, fork blocks screened for full work at the required difficulty
+      before buffering.
+- [x] Pool payouts per found block (rounds file), recorded before sending and
+      re-sent until mined.
+- [x] Secret keys read from files only.
 - [x] `Cargo.lock` tracked; CI builds/tests with `--locked`.
 - [ ] Independent cryptographic & consensus audit completed.
 - [ ] Public incentivized multi-vendor testnet completed.
@@ -30,7 +39,8 @@ criteria and the work that cannot be closed from the repository alone.
    decide whether to keep it, pin it, or switch to an audited FIPS 204
    implementation before mainnet.
 3. Canonical encoding and domain separation (`work_seed`, `txid`,
-   `signing_digest`, `block_hash`).
+   `signing_digest`, `block_hash`), including the spent outputs committed by
+   `PRLT-SIGN-V2`.
 4. Full verification is mandatory on every production node (the `--light-verify`
    mode was removed to prevent split-brain consensus). Job claims are
    data-available in the claim itself; the coinbase subsidy is required in
@@ -38,9 +48,11 @@ criteria and the work that cannot be closed from the repository alone.
    `set_full_verification(false)` path.
 5. LWMA 60 + timestamp rules under a >50% adversary; emission issuance bounds.
 6. Mempool/P2P DoS: byte caps, fee-rate eviction, per-peer throttle, oversized
-   message rejection.
-7. Pool share verification and payout accounting (no replay, no forgery, no
-   double payment).
+   message rejection, peer slot limits, handshake and idle timeouts, fork
+   buffering limits, and cancel safety of the peer read path.
+7. Pool share verification and per-block payout accounting (no replay, no
+   forgery, no double payment, orphaned rounds carried forward, value
+   conserved across chained payout transactions).
 8. Block sync and reorg from a fork point, including forks longer than one sync
    response.
 9. GPU kernel bit-exactness across Pascal/Ampere/Ada/RDNA/Metal, including

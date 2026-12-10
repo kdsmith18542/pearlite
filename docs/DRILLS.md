@@ -37,6 +37,10 @@ Expected: share counts survive the restart. The file is written atomically
 (temporary file, then rename) at most every 5 s, so up to 5 s of shares can be
 lost on a crash. A worker that reconnects with the same key keeps its count.
 
+Each block the pool finds is appended to `chain.pool.shares.rounds.jsonl` with
+the shares that earned it. The file must keep every line across restarts, and
+the next block after a restart must get its own line.
+
 ## 4. Reorg
 
 Covered by tests:
