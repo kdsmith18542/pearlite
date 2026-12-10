@@ -12,11 +12,61 @@
 #define KTILE 16
 #define KG 4 // KTILE / 4 packed i8 groups
 
-// Persistent device scratch so mining loops don't pay cudaMalloc per nonce.
-static int8_t* g_a = nullptr;
-static int8_t* g_b = nullptr;
-static int32_t* g_c = nullptr;
-static size_t g_cap = 0;
+// Persistent per-thread device scratch plus a non-blocking stream, so mining
+// threads issue independent CUDA work concurrently (a single global lock made
+// every batch wait behind the others and left most SMs idle). Each thread owns
+// its buffers, so no cross-thread synchronisation is needed.
+struct CudaState {
+    int8_t* a = nullptr;
+    int8_t* b = nullptr;
+    int32_t* c = nullptr;
+    // Pinned host staging: pageable cudaMemcpy from a mining loop is slow and
+    // dominates the 64x64 batch, which is why the GPU looked idle.
+    int8_t* pa = nullptr;
+    int8_t* pb = nullptr;
+    int32_t* pc = nullptr;
+    size_t cap = 0;
+    cudaStream_t stream = nullptr;
+};
+
+static CudaState& cuda_state() {
+    static thread_local CudaState s;
+    return s;
+}
+
+static int ensure_stream(CudaState& s) {
+    if (s.stream == nullptr) {
+        if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess)
+            return -10;
+    }
+    return 0;
+}
+
+static int ensure_capacity(CudaState& s, size_t need) {
+    if (need <= s.cap) return 0;
+    if (s.a) cudaFree(s.a);
+    if (s.b) cudaFree(s.b);
+    if (s.c) cudaFree(s.c);
+    if (s.pa) cudaFreeHost(s.pa);
+    if (s.pb) cudaFreeHost(s.pb);
+    if (s.pc) cudaFreeHost(s.pc);
+    s.a = nullptr;
+    s.b = nullptr;
+    s.c = nullptr;
+    s.pa = nullptr;
+    s.pb = nullptr;
+    s.pc = nullptr;
+    s.cap = 0;
+    if (cudaMalloc(&s.a, need) != cudaSuccess) return -1;
+    if (cudaMalloc(&s.b, need) != cudaSuccess) return -2;
+    if (cudaMalloc(&s.c, need * sizeof(int32_t)) != cudaSuccess) return -3;
+    if (cudaHostAlloc(&s.pa, need, cudaHostAllocDefault) != cudaSuccess) return -11;
+    if (cudaHostAlloc(&s.pb, need, cudaHostAllocDefault) != cudaSuccess) return -12;
+    if (cudaHostAlloc(&s.pc, need * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
+        return -13;
+    s.cap = need;
+    return 0;
+}
 
 __global__ void gemm_int8_kernel(const int8_t* __restrict__ a,
                                 const int8_t* __restrict__ b,
@@ -126,31 +176,29 @@ extern "C" int pearlite_cuda_gemm_batch(const int8_t* a,
                                         int32_t* c,
                                         int n,
                                         int count) {
+    CudaState& s = cuda_state();
+    int rc = ensure_stream(s);
+    if (rc != 0) return rc;
     const size_t mat_bytes = (size_t)n * (size_t)n;
     const size_t need = mat_bytes * (size_t)count;
-    if (need > g_cap) {
-        if (g_a) cudaFree(g_a);
-        if (g_b) cudaFree(g_b);
-        if (g_c) cudaFree(g_c);
-        g_a = nullptr;
-        g_b = nullptr;
-        g_c = nullptr;
-        g_cap = 0;
-        if (cudaMalloc(&g_a, need) != cudaSuccess) return -1;
-        if (cudaMalloc(&g_b, need) != cudaSuccess) return -2;
-        if (cudaMalloc(&g_c, need * sizeof(int32_t)) != cudaSuccess) return -3;
-        g_cap = need;
-    }
+    rc = ensure_capacity(s, need);
+    if (rc != 0) return rc;
 
-    if (cudaMemcpy(g_a, a, need, cudaMemcpyHostToDevice) != cudaSuccess) return -4;
-    if (cudaMemcpy(g_b, b, need, cudaMemcpyHostToDevice) != cudaSuccess) return -5;
+    memcpy(s.pa, a, need);
+    memcpy(s.pb, b, need);
+    if (cudaMemcpyAsync(s.a, s.pa, need, cudaMemcpyHostToDevice, s.stream) != cudaSuccess)
+        return -4;
+    if (cudaMemcpyAsync(s.b, s.pb, need, cudaMemcpyHostToDevice, s.stream) != cudaSuccess)
+        return -5;
 
     const dim3 grid((n + BLOCK - 1) / BLOCK, (n + BLOCK - 1) / BLOCK, (unsigned)count);
     const dim3 block(16, 16);
-    gemm_int8_kernel<<<grid, block>>>(g_a, g_b, g_c, n);
-    if (cudaDeviceSynchronize() != cudaSuccess) return -6;
-    if (cudaMemcpy(c, g_c, need * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+    gemm_int8_kernel<<<grid, block, 0, s.stream>>>(s.a, s.b, s.c, n);
+    if (cudaMemcpyAsync(s.pc, s.c, need * sizeof(int32_t), cudaMemcpyDeviceToHost, s.stream) !=
+        cudaSuccess)
         return -7;
+    if (cudaStreamSynchronize(s.stream) != cudaSuccess) return -8;
+    memcpy(c, s.pc, need * sizeof(int32_t));
     return 0;
 }
 

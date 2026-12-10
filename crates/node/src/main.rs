@@ -114,8 +114,10 @@ enum Commands {
         #[arg(long, default_value = "./data/worker.key")]
         worker_key_file: PathBuf,
         /// Mining threads searching nonces in parallel (each gets its own GPU
-        /// backend; more threads hide the per-attempt CPU hashing cost).
-        #[arg(long, default_value_t = 2)]
+        /// backend). Default 1: at POUW_MATRIX_DIM=64 the CPU hashing dominates,
+        /// so extra threads mostly heat the CPU without raising the share rate
+        /// much. Raise it deliberately if you have thermal headroom.
+        #[arg(long, default_value_t = 1)]
         threads: usize,
     },
     /// Pay pool workers pro-rata from the pool address's spendable UTXOs.

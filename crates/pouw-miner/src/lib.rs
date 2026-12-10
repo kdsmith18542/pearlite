@@ -1,7 +1,8 @@
 use anyhow::Result;
 use consensus::{
     compute_spot_check_dot, compute_work_hash, derive_spot_check_indices, generate_matrices,
-    hash_i32_output, BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
+    generate_matrices_into, hash_i32_output, BlockHeader, PouwCertificate, PouwMode, SpotCheck,
+    SPOT_CHECK_COUNT,
 };
 use std::sync::Mutex;
 use std::time::Instant;
@@ -311,8 +312,6 @@ impl ComputeBackend {
 
 #[cfg(feature = "cuda")]
 mod cuda {
-    use std::sync::Mutex;
-
     extern "C" {
         fn pearlite_cuda_available() -> i32;
         fn pearlite_cuda_gemm(a: *const i8, b: *const i8, c: *mut i32, n: i32) -> i32;
@@ -325,15 +324,11 @@ mod cuda {
         ) -> i32;
     }
 
-    // The device scratch buffers are process-global, so serialize GEMM calls.
-    static CUDA_LOCK: Mutex<()> = Mutex::new(());
-
     pub fn available() -> bool {
         unsafe { pearlite_cuda_available() == 1 }
     }
 
     pub fn gemm(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
-        let _guard = CUDA_LOCK.lock().unwrap();
         let n = dim as usize;
         let mut c = vec![0i32; n * n];
         let rc = unsafe { pearlite_cuda_gemm(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), dim as i32) };
@@ -342,7 +337,6 @@ mod cuda {
     }
 
     pub fn gemm_batch(a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
-        let _guard = CUDA_LOCK.lock().unwrap();
         let n = dim as usize;
         let mut c = vec![0i32; n * n * count];
         let rc = unsafe {
@@ -437,21 +431,26 @@ pub fn mine_header_until(
     let mut nonce = nonce_start;
     let n = matrix_dim as usize;
     // Nonces per backend call. One batched launch amortises the CUDA
-    // launch/synchronise cost that dominates at 64x64: measured 136k
-    // attempts/s at batch 64 versus 257/s at batch 1.
-    let batch = 64usize;
+    // launch/synchronise cost that dominates at 64x64. Tunable because the best
+    // size depends on the card and the CPU feeding it.
+    let batch = std::env::var("PEARLITE_MINE_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..=4096).contains(n))
+        .unwrap_or(64usize);
     let mat = n * n;
+
+    // Reused across batches: allocating per batch showed up as a hot spot.
+    let mut seeds: Vec<Hash> = vec![[0u8; 32]; batch];
+    let mut a_all: Vec<i8> = vec![0i8; mat * batch];
+    let mut b_all: Vec<i8> = vec![0i8; mat * batch];
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
 
-        // Build the batch: one header/seed/matrix pair per nonce.
-        let mut headers = Vec::with_capacity(batch);
-        let mut seeds = Vec::with_capacity(batch);
-        let mut a_all = Vec::with_capacity(mat * batch);
-        let mut b_all = Vec::with_capacity(mat * batch);
+        // Build the batch: one seed/matrix pair per nonce.
         for i in 0..batch {
             let nonce_i = nonce.wrapping_add(i as u64);
             let header = BlockHeader {
@@ -469,17 +468,18 @@ pub fn mine_header_until(
                     work_hash: [0u8; 32],
                 },
             };
-            let seed = header.work_seed();
-            let (a, b) = generate_matrices(&seed, matrix_dim);
-            a_all.extend_from_slice(&a);
-            b_all.extend_from_slice(&b);
-            headers.push(header);
-            seeds.push(seed);
+            seeds[i] = header.work_seed();
+            generate_matrices_into(
+                &seeds[i],
+                matrix_dim,
+                &mut a_all[i * mat..(i + 1) * mat],
+                &mut b_all[i * mat..(i + 1) * mat],
+            );
         }
 
         let all = backend.gemm_int8_batch(&a_all, &b_all, matrix_dim, batch);
         MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
-        for (i, header) in headers.iter_mut().enumerate() {
+        for i in 0..batch {
             let c = &all[i * mat..(i + 1) * mat];
             let commitment = hash_i32_output(c);
             let work_hash = compute_work_hash(&seeds[i], &commitment);
@@ -495,10 +495,23 @@ pub fn mine_header_until(
                     })
                     .collect();
 
+                let mut header = BlockHeader {
+                    height,
+                    prev_hash,
+                    merkle_root,
+                    timestamp,
+                    difficulty_target,
+                    nonce: nonce.wrapping_add(i as u64),
+                    pouw_cert: PouwCertificate {
+                        mode: mode.clone(),
+                        matrix_dim,
+                        output_commitment: commitment,
+                        spot_checks,
+                        work_hash,
+                    },
+                };
                 header.pouw_cert.output_commitment = commitment;
-                header.pouw_cert.spot_checks = spot_checks;
-                header.pouw_cert.work_hash = work_hash;
-                return Some(header.clone());
+                return Some(header);
             }
         }
         nonce = nonce.wrapping_add(batch as u64);

@@ -250,15 +250,31 @@ pub fn compute_merkle_root(txs: &[Transaction]) -> Hash {
 pub fn generate_matrices(seed: &Hash, dim: u32) -> (Vec<i8>, Vec<i8>) {
     let n = dim as usize;
     let total = n * n;
+    let mut a = vec![0i8; total];
+    let mut b = vec![0i8; total];
+    generate_matrices_into(seed, dim, &mut a, &mut b);
+    (a, b)
+}
+
+/// Like [`generate_matrices`], but writes into caller-owned buffers, so mining
+/// loops can reuse allocations across nonce batches.
+pub fn generate_matrices_into(seed: &Hash, dim: u32, a: &mut [i8], b: &mut [i8]) {
+    let n = dim as usize;
+    let total = n * n;
+    debug_assert_eq!(a.len(), total);
+    debug_assert_eq!(b.len(), total);
     let mut buf = vec![0u8; total * 2];
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"POUW_INT8_GEMM_V1");
     hasher.update(seed);
     hasher.finalize_xof().fill(&mut buf);
-
-    let a = buf[..total].iter().map(|&b| b as i8).collect();
-    let b = buf[total..].iter().map(|&b| b as i8).collect();
-    (a, b)
+    // i8 and u8 have identical layout, so copy the bytes without per-element
+    // conversion (the XOF buffer is the only temporary allocation).
+    // SAFETY: same size and alignment; the bytes are valid for both types.
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), a.as_mut_ptr() as *mut u8, total);
+        std::ptr::copy_nonoverlapping(buf.as_ptr().add(total), b.as_mut_ptr() as *mut u8, total);
+    }
 }
 
 /// Derive deterministic spot-check `(row, col)` indices via Fiat-Shamir.
