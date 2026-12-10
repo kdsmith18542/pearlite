@@ -106,6 +106,10 @@ enum Commands {
         /// Chain identity. Testnet/devnet get a distinct genesis hash.
         #[arg(long, value_enum, default_value = "mainnet")]
         network: Network,
+        /// Pool fee in basis points, shown on the explorer's Pool page. Display
+        /// only: payouts use `pool-payout --pool-fee-bps`, so set the same value.
+        #[arg(long)]
+        pool_fee_bps: Option<u64>,
     },
     /// Mine shares against a running Stratum-PRLT pool.
     PoolMine {
@@ -623,7 +627,11 @@ fn main() -> Result<()> {
             block_time,
             pool_key,
             network,
+            pool_fee_bps,
         } => {
+            if let Some(bps) = pool_fee_bps {
+                anyhow::ensure!(bps <= 10_000, "pool fee must be at most 100% (10000 bps)");
+            }
             let store = ChainStore::open(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let key = load_or_create_key_at(&pool_key_path(&data_dir), pool_key.as_deref())?;
@@ -641,7 +649,14 @@ fn main() -> Result<()> {
                 if let Some(addr) = public_rpc {
                     rpc::start_public_rpc(addr, Arc::clone(&state)).await?;
                 }
-                pool::start_pool_server(listen, Arc::clone(&state), pool_addr, shares_path).await?;
+                pool::start_pool_server(
+                    listen,
+                    Arc::clone(&state),
+                    pool_addr,
+                    shares_path,
+                    pool_fee_bps,
+                )
+                .await?;
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), anyhow::Error>(())
             })?;

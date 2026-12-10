@@ -124,6 +124,8 @@ struct PoolBlockSummary {
 pub struct PoolView {
     /// Port the pool protocol listens on, shown in the connect command.
     stratum_port: u16,
+    /// Advertised pool fee in basis points, if the operator set one.
+    pool_fee_bps: Option<u64>,
     accounting: Arc<Mutex<PoolAccounting>>,
     blocks: Mutex<VecDeque<PoolBlockSummary>>,
     recent: Mutex<VecDeque<RoundRecord>>,
@@ -133,11 +135,13 @@ impl PoolView {
     /// Build the view from the live accounting and the rounds recorded so far.
     pub fn new(
         stratum_port: u16,
+        pool_fee_bps: Option<u64>,
         accounting: Arc<Mutex<PoolAccounting>>,
         rounds: &[RoundRecord],
     ) -> Self {
         let view = Self {
             stratum_port,
+            pool_fee_bps,
             accounting,
             blocks: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
@@ -215,6 +219,7 @@ impl PoolView {
         json!({
             "pool_running": true,
             "stratum_port": self.stratum_port,
+            "pool_fee_bps": self.pool_fee_bps,
             "tip_height": tip,
             "challenge_window": CHALLENGE_WINDOW,
             "total_shares": total_shares,
@@ -408,6 +413,7 @@ pub async fn start_pool_server(
     state: Arc<NodeState>,
     pool_addr: Hash,
     shares_path: PathBuf,
+    pool_fee_bps: Option<u64>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
     let mut loaded = PoolAccounting::load(&shares_path);
@@ -437,6 +443,7 @@ pub async fn start_pool_server(
         .pool
         .set(PoolView::new(
             listener.local_addr()?.port(),
+            pool_fee_bps,
             accounting.clone(),
             &rounds,
         ))
@@ -1754,9 +1761,10 @@ mod tests {
             round(100, Some("h100"), &[(a.as_str(), 2)]),
             round(900, Some("h900"), &[(a.as_str(), 1)]),
         ];
-        let view = PoolView::new(9340, Arc::new(Mutex::new(acc)), &rounds);
+        let view = PoolView::new(9340, Some(50), Arc::new(Mutex::new(acc)), &rounds);
         let s = view.stats_json(1000);
         assert_eq!(s["stratum_port"], 9340);
+        assert_eq!(s["pool_fee_bps"], 50);
         assert_eq!(s["total_shares"], 14);
         assert_eq!(s["workers_all_time"], 2);
         // Open round: 3 new shares from a, 4 from b (not in round_start).
@@ -1788,6 +1796,7 @@ mod tests {
         };
         let view = PoolView::new(
             9340,
+            None,
             Arc::new(Mutex::new(acc)),
             &[round(5, Some("h5"), &[(a.as_str(), 6), ("other", 2)])],
         );
@@ -1807,7 +1816,12 @@ mod tests {
 
     #[test]
     fn test_pool_view_history_is_bounded() {
-        let view = PoolView::new(9340, Arc::new(Mutex::new(PoolAccounting::default())), &[]);
+        let view = PoolView::new(
+            9340,
+            None,
+            Arc::new(Mutex::new(PoolAccounting::default())),
+            &[],
+        );
         let total = POOL_BLOCK_HISTORY as u64 + 5;
         for h in 1..=total {
             view.record_round(round(h, Some("x"), &[("w", 1)]));
@@ -1815,6 +1829,7 @@ mod tests {
         assert_eq!(view.blocks.lock().unwrap().len(), POOL_BLOCK_HISTORY);
         assert_eq!(view.recent.lock().unwrap().len(), POOL_RECENT_ROUNDS);
         assert_eq!(view.recent.lock().unwrap().back().unwrap().height, total);
+        assert!(view.stats_json(total)["pool_fee_bps"].is_null());
         // Every round within the lock is still counted.
         let s = view.stats_json(total);
         assert_eq!(s["rounds_locked"], CHALLENGE_WINDOW);

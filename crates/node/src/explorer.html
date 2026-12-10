@@ -179,6 +179,14 @@ function go(name) {
   return loadOverview();
 }
 
+// The pool fee as the operator advertises it (basis points), or a generic line.
+function feeRule(bps) {
+  if (bps == null) return 'The operator may take a pool fee.';
+  if (Number(bps) === 0) return 'No pool fee.';
+  const pct = (Number(bps) / 100).toFixed(2).replace(/\.?0+$/, '');
+  return `Pool fee: ${pct}% of each block reward, taken before the split.`;
+}
+
 async function showPool() {
   setView('pool');
   try {
@@ -214,7 +222,7 @@ cargo run --release -p node -- pool-mine \\
       <ul class="rules">
         <li>Each block the pool finds closes a round. That block's reward is split by the shares submitted in that round.</li>
         <li>Block rewards are locked for ${fmt(p.challenge_window)} blocks (about 12 hours). A round is paid in the first payout run after its block unlocks.</li>
-        <li>The operator may take a pool fee (1% by default) and set a minimum payout; smaller amounts carry over.</li>
+        <li>${feeRule(p.pool_fee_bps)} Amounts below the minimum payout carry over to the next run.</li>
         <li>Payouts appear in your address history.</li>
       </ul>
       <h3>Your shares</h3>

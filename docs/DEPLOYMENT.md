@@ -76,7 +76,8 @@ ExecStart=/opt/pearlite/target/release/node pool \
   --network testnet \
   --data-dir /var/lib/pearlite/chain.redb \
   --p2p 0.0.0.0:9333 --rpc 127.0.0.1:9332 \
-  --public-rpc 127.0.0.1:9334 --listen 0.0.0.0:9340
+  --public-rpc 127.0.0.1:9334 --listen 0.0.0.0:9340 \
+  --pool-fee-bps 100
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
@@ -170,6 +171,9 @@ to the server.
   paid to `--fee-address`, which is required when the fee is above 0 and must
   differ from the pool address. Generate it with `wallet keygen` on a separate
   machine; the server only needs the address.
+* Give `node pool` the same `--pool-fee-bps` so the explorer's Pool page shows
+  the fee miners actually pay. It is display only; without it the page says
+  the operator may take a fee.
 * Payouts are per block. When the pool finds a block, the server appends the
   shares submitted since the previous block to `chain.pool.shares.rounds.jsonl`.
   Once that block's reward unlocks, the payout splits it among those shares. A
