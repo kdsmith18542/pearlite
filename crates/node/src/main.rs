@@ -40,6 +40,14 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         iters: u32,
     },
+    /// Fully re-execute every block's PoUW GEMM and check its output commitment.
+    Verify {
+        #[arg(long, default_value = "./data/chain.redb")]
+        data_dir: PathBuf,
+        /// Stop after this many blocks (default: whole chain).
+        #[arg(long)]
+        limit: Option<u64>,
+    },
     /// Run a local PoUW devnet demonstrating Coinbase, JobEscrow, JobClaim, and FallbackGemm.
     Devnet {
         #[arg(long, default_value_t = 4)]
@@ -153,6 +161,31 @@ fn main() -> Result<()> {
             println!(
                 "INT8 GEMM ({}x{}, {} iters): {:.4}s | {:.3} GOPS | Bit-exact CPU match: {}",
                 r.dim, r.dim, r.iters, r.total_secs, r.gops, r.bit_exact_cpu_match
+            );
+        }
+        Commands::Verify { data_dir, limit } => {
+            let store = ChainStore::open(&data_dir)?;
+            let Some((tip_h, tip_hash, _)) = store.tip()? else {
+                println!("Chain is empty: nothing to verify.");
+                return Ok(());
+            };
+            let last = limit.unwrap_or(tip_h).min(tip_h);
+            println!(
+                "Fully verifying blocks 1..={last} (tip {tip_h} at {}) using {}",
+                hex::encode(&tip_hash[..6]),
+                backend.description()
+            );
+            let mut checked = 0u64;
+            for h in 1..=last {
+                let Some(block) = store.get_block(h)? else {
+                    continue;
+                };
+                pouw_miner::verify_pouw_full(&backend, &block.header)
+                    .map_err(|e| anyhow::anyhow!("block #{h}: {e}"))?;
+                checked += 1;
+            }
+            println!(
+                "OK: {checked} block certificates fully re-executed and matched their commitments."
             );
         }
         Commands::Devnet { blocks } => {

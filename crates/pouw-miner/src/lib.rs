@@ -439,6 +439,37 @@ pub fn run_benchmark(backend: &ComputeBackend, dim: u32, iters: u32) -> Benchmar
     }
 }
 
+/// Commit to a GEMM output the same way `mine_header` does.
+fn commitment_of(output: &[i32]) -> Hash {
+    let mut h = blake3::Hasher::new();
+    for v in output {
+        h.update(&v.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Full (O(N^3)) verification of a block's PoUW certificate: re-executes the
+/// entire GEMM and checks the output commitment, not just the sampled spot checks.
+///
+/// The light `consensus::verify_pouw_certificate` path cannot detect a miner that
+/// forges a commitment and then computes only the derived spot-check dot products.
+/// This function does, and is what `node verify` runs over the chain.
+pub fn verify_pouw_full(backend: &ComputeBackend, header: &consensus::BlockHeader) -> Result<()> {
+    consensus::verify_pouw_certificate(header)?;
+
+    let seed = header.work_seed();
+    let dim = header.pouw_cert.matrix_dim;
+    let (a, b) = consensus::generate_matrices(&seed, dim);
+    let output = backend.gemm_int8(&a, &b, dim);
+    let expected = commitment_of(&output);
+    anyhow::ensure!(
+        expected == header.pouw_cert.output_commitment,
+        "full GEMM commitment mismatch at height {}",
+        header.height
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeJobPayload {
     pub dim: u32,
@@ -488,6 +519,61 @@ pub fn execute_compute_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_forged_commitment_passes_light_check_but_fails_full_check() {
+        let backend = ComputeBackend::new_auto();
+        let dim = consensus::POUW_MATRIX_DIM;
+        // Easy target so the forged work_hash clears the difficulty check.
+        let target = [0xffu8; 32];
+
+        // Forge: choose a commitment, derive the indices from it, and compute only
+        // the sampled dot products (mathematically consistent, but not the real GEMM).
+        let mut header = consensus::BlockHeader {
+            height: 1,
+            prev_hash: [0u8; 32],
+            merkle_root: [7u8; 32],
+            timestamp: 1_700_000_000,
+            difficulty_target: target,
+            nonce: 0,
+            pouw_cert: consensus::PouwCertificate {
+                mode: consensus::PouwMode::FallbackGemm,
+                matrix_dim: dim,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        };
+        let seed = header.work_seed();
+        let (a, b) = consensus::generate_matrices(&seed, dim);
+        let commitment = [0x42u8; 32];
+        let indices = consensus::derive_spot_check_indices(
+            &seed,
+            &commitment,
+            dim,
+            consensus::SPOT_CHECK_COUNT,
+        );
+        header.pouw_cert.spot_checks = indices
+            .into_iter()
+            .map(|(row, col)| consensus::SpotCheck {
+                row,
+                col,
+                value: consensus::compute_spot_check_dot(&a, &b, dim, row, col),
+            })
+            .collect();
+        header.pouw_cert.output_commitment = commitment;
+        header.pouw_cert.work_hash = consensus::compute_work_hash(&seed, &commitment);
+
+        assert!(
+            consensus::verify_pouw_certificate(&header).is_ok(),
+            "light verification is fooled by a forged commitment"
+        );
+        let err = verify_pouw_full(&backend, &header).unwrap_err().to_string();
+        assert!(
+            err.contains("commitment mismatch"),
+            "full verification must catch it, got: {err}"
+        );
+    }
 
     #[test]
     fn test_backend_matches_cpu_exact() {

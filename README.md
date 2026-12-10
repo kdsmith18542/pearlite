@@ -46,6 +46,9 @@ cargo test -j 8 --workspace
 # Benchmark cross-vendor INT8 GEMM on your GPU (and verify bit-exact CPU match)
 cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
 
+# Fully re-execute every block's PoUW GEMM and check its output commitment
+cargo run -j 8 --release -p node -- verify --data-dir ./data/chain.redb
+
 # Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
 cargo run -j 8 --release -p node -- devnet --blocks 4
 

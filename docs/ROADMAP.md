@@ -20,6 +20,8 @@
 - [x] **External Model Registry (IPFS / Blob Store):** Content-addressed `BlobStore` (`crates/storage/src/blobs.rs`, BLAKE3-keyed) with `putblob` / `getblob` JSON-RPC streaming for large model weights and job inputs.
 - [x] **Automated Challenge Watcher:** Background verifier daemon (`crates/node/src/watcher.rs`) that re-executes `JobClaim`s and broadcasts `ChallengeTx` on mismatch.
 - [x] **Job-Priority Block Weight:** `consensus::block_work` gives `PaidJob` blocks a 2× work-credit bonus over `FallbackGemm`, so verified AI compute is preferred under the heaviest-work rule.
+- [x] **Full-Computation Verification Tooling:** `pouw_miner::verify_pouw_full` + `node verify` re-execute every block's GEMM and compare the output commitment, closing the spot-check forgery gap for auditing nodes (see `docs/POUW_PROTOCOL.md` §2.1).
+- [ ] **FallbackGemm Challenge Game:** Bond + challenge window so full-computation mismatches can slash miners without every node running $O(N^3)$ verification.
 
 ## Phase 3: GPU Kernel Optimization & Pool Ecosystem
 - [x] **Tiled / Shared-Memory WGSL Kernel:** 16×16 `var<workgroup>` shared-memory tiling with 4×4 register blocking per thread (64×64 output block) and reusable GPU buffers (`113.544 GOPS` at 256×256, `269.638 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match).
