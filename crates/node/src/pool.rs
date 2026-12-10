@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream as AsyncTcpStream};
 use utxo::{
@@ -75,6 +75,10 @@ impl PoolAccounting {
         Ok(())
     }
 }
+
+/// Flush share accounting at most this often, so a busy pool doesn't rewrite the
+/// file on every share (SSD endurance on long-running hosts).
+const SHARE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Pro-rata payout split: `distributable` is shared by weight, dropping dust below `min_payout`.
 pub fn split_payouts(
@@ -197,6 +201,7 @@ async fn handle_worker(
     let mut current_txs: Vec<Transaction> = Vec::new();
     let mut current_net_target = [0x1fu8; 32];
     let mut current_template: Option<(u64, Hash, Hash)> = None;
+    let mut last_flush = Instant::now();
 
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
@@ -254,8 +259,11 @@ async fn handle_worker(
                                 *entry += 1;
                                 let ws = *entry;
                                 acc.total_shares += 1;
-                                if let Err(e) = acc.save(&shares_path) {
-                                    eprintln!("Pool: failed to persist shares: {e}");
+                                if last_flush.elapsed() >= SHARE_FLUSH_INTERVAL {
+                                    if let Err(e) = acc.save(&shares_path) {
+                                        eprintln!("Pool: failed to persist shares: {e}");
+                                    }
+                                    last_flush = Instant::now();
                                 }
                                 (ws, acc.total_shares)
                             };
@@ -271,6 +279,7 @@ async fn handle_worker(
                                         let mut acc = accounting.lock().unwrap();
                                         acc.blocks_found += 1;
                                         let _ = acc.save(&shares_path);
+                                        last_flush = Instant::now();
                                         drop(acc);
                                         let _ = state
                                             .gossip_tx

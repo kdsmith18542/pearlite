@@ -45,8 +45,12 @@ pub async fn start_rpc(listen_addr: String, state: Arc<NodeState>) -> Result<()>
 /// Largest accepted HTTP body (model payloads / blobs travel inline over devnet RPC).
 const MAX_RPC_BODY: usize = 32 * 1024 * 1024;
 
-/// Read a complete HTTP request body, honouring `Content-Length` and rejecting oversize bodies.
-async fn read_http_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
+/// Self-contained explorer UI served at `GET /`.
+const EXPLORER_HTML: &str = include_str!("explorer.html");
+
+/// Read a complete HTTP request (method, path, body), honouring `Content-Length`
+/// and rejecting oversize bodies.
+async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>)> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -64,6 +68,11 @@ async fn read_http_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
     };
 
     let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let mut lines = headers.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
+    let path = parts.next().unwrap_or("/").to_string();
     let content_length = headers
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
@@ -82,7 +91,7 @@ async fn read_http_body(stream: &mut TcpStream) -> Result<Vec<u8>> {
     }
 
     let end = (header_end + content_length).min(buf.len());
-    Ok(buf[header_end..end].to_vec())
+    Ok((method, path, buf[header_end..end].to_vec()))
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -92,8 +101,8 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()> {
-    let body = match read_http_body(&mut stream).await {
-        Ok(body) => body,
+    let (method, path, body) = match read_http_request(&mut stream).await {
+        Ok(req) => req,
         Err(e) => {
             let json_body = serde_json::to_string(&RpcResponse {
                 jsonrpc: "2.0",
@@ -110,6 +119,30 @@ async fn handle_http(mut stream: TcpStream, state: Arc<NodeState>) -> Result<()>
             return Ok(());
         }
     };
+
+    // The explorer UI is served from the same origin as the RPC, so browsers need no CORS.
+    if method == "GET" {
+        let (content_type, payload) = if path == "/" || path == "/index.html" {
+            (
+                "text/html; charset=utf-8",
+                EXPLORER_HTML.as_bytes().to_vec(),
+            )
+        } else if path == "/health" {
+            ("application/json", b"{\"ok\":true}".to_vec())
+        } else {
+            (
+                "text/plain; charset=utf-8",
+                b"Not found. Explorer UI is at /".to_vec(),
+            )
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(&payload).await?;
+        return Ok(());
+    }
 
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
         Ok(req) => {
@@ -174,7 +207,75 @@ fn dispatch(state: &NodeState, method: &str, params: Value) -> Result<Value> {
                 .store
                 .get_block(height)?
                 .ok_or_else(|| anyhow::anyhow!("block not found"))?;
-            Ok(serde_json::to_value(blk)?)
+            let txids: Vec<String> = blk.txs.iter().map(|tx| hex::encode(tx.txid())).collect();
+            Ok(json!({
+                "height": blk.header.height,
+                "hash": hex::encode(blk.header.block_hash()),
+                "header": blk.header,
+                "txs": blk.txs,
+                "txids": txids,
+            }))
+        }
+        "getblockhash" => {
+            let height = params
+                .get(0)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("missing height param"))?;
+            let blk = state
+                .store
+                .get_block(height)?
+                .ok_or_else(|| anyhow::anyhow!("block not found"))?;
+            Ok(json!({ "height": height, "hash": hex::encode(blk.header.block_hash()) }))
+        }
+        "gettransaction" => {
+            let txid_hex = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing txid param"))?;
+            let txid: Hash = hex::decode(txid_hex)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("txid must be 32 bytes hex"))?;
+            let (height, tx) = state
+                .store
+                .get_transaction(&txid)?
+                .ok_or_else(|| anyhow::anyhow!("transaction not found"))?;
+            Ok(json!({ "height": height, "tx": tx }))
+        }
+        "getaddresshistory" => {
+            let addr_hex = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing address param"))?;
+            let addr: Hash = hex::decode(addr_hex)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("address must be 32 bytes hex"))?;
+            let limit = params.get(1).and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let history: Vec<Value> = state
+                .store
+                .address_history(&addr, limit)?
+                .into_iter()
+                .map(|(height, txid)| json!({ "height": height, "txid": hex::encode(txid) }))
+                .collect();
+            let balance = state.store.load_utxo_set()?.balance_of(&addr);
+            Ok(json!({ "address": addr_hex, "balance": balance, "history": history }))
+        }
+        "getchainstats" => {
+            let tip = state.store.tip()?;
+            let utxos = state.store.load_utxo_set()?;
+            let (height, tip_hash, total_work) = match tip {
+                Some((h, hash, w)) => (h, hex::encode(hash), w.to_string()),
+                None => (0, String::new(), "0".to_string()),
+            };
+            let supply: u64 = utxos.entries.values().map(|o| o.amount).sum();
+            Ok(json!({
+                "height": height,
+                "tip_hash": tip_hash,
+                "total_work": total_work,
+                "utxo_count": utxos.entries.len(),
+                "circulating_supply": supply,
+                "peer_count": *state.peer_count.lock().unwrap(),
+                "mempool_size": state.mempool.lock().unwrap().len(),
+            }))
         }
         "getbalance" => {
             let addr_hex = params

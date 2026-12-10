@@ -28,9 +28,9 @@
 - [x] **4× `i8` Packing (`extractBits`):** Matrices upload as packed `u32` words (4× `i8` each) and are unpacked in-kernel.
 - [x] **Optional CUDA Backend:** Feature-gated `cuda` backend (`nvcc` + `__dp4a`) in `crates/pouw-miner/src/gemm_cuda.cu`; `559-576 GOPS` at 512×512 on Pascal GTX 1080, bit-exact CPU match.
 - [ ] **Optional ROCm/HIP Backend:** AMD equivalent of the CUDA path behind a feature flag.
-- [x] **Stratum-PoUW Pool Protocol:** Pool node (`node pool`, full P2P + JSON-RPC + pool), worker miner (`node pool-mine`), and pro-rata payout (`node pool-payout`) in `crates/node/src/pool.rs`. Shares persist to `<data_dir>.pool.shares.json` across restarts; templates include mempool txs and claim their fees.
+- [x] **Stratum-PoUW Pool Protocol:** Pool node (`node pool`, full P2P + JSON-RPC + pool), worker miner (`node pool-mine`), and pro-rata payout (`node pool-payout`) in `crates/node/src/pool.rs`. Shares persist to `<data_dir>.pool.shares.json` across restarts (batched every 5 s); templates include mempool txs and claim their fees.
+- [x] **Built-in Explorer & Web UI:** `GET /` serves a self-contained explorer; new RPC surface `getchainstats`, `getblockhash`, `gettransaction`, `getaddresshistory` backed by `tx_location` / `address_history` indexes in `crates/storage`. Deployment guide in `docs/DEPLOY_VPS.md`.
 
-## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet
-- [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
+## Phase 4: Security Audits, Public Testnet & Fair-Launch Mainnet- [ ] **Cryptographic & Consensus Audit:** Independent review of UTXO covenant transitions, spot-check soundness, and P2P DoS resistance.
 - [ ] **Public Incentivized Testnet:** Multi-vendor GPU stress test (RTX 20/30/40/50, AMD RX 6000/7000/8000, Intel Arc).
 - [ ] **Fair-Launch Mainnet Genesis:** 0% premine, 0% VC allocation, 100% mined via PoUW + real AI compute fees.

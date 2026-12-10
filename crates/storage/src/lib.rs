@@ -20,6 +20,11 @@ const JOB_INDEX_TABLE: TableDefinition<&[u8], &[u8; 32]> =
 /// Maps a coinbase txid to the height of the block that included it.
 const COINBASE_INDEX_TABLE: TableDefinition<&[u8; 32], u64> =
     TableDefinition::new("coinbase_index");
+/// Explorer index: transaction id -> block height.
+const TX_LOCATION_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("tx_location");
+/// Explorer index: `address(32) || height_be(8) || txid(32)` -> txid.
+const ADDRESS_HISTORY_TABLE: TableDefinition<&[u8], &[u8; 32]> =
+    TableDefinition::new("address_history");
 
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
@@ -47,6 +52,8 @@ impl ChainStore {
             let _ = write_txn.open_table(META_TABLE)?;
             let _ = write_txn.open_table(JOB_INDEX_TABLE)?;
             let _ = write_txn.open_table(COINBASE_INDEX_TABLE)?;
+            let _ = write_txn.open_table(TX_LOCATION_TABLE)?;
+            let _ = write_txn.open_table(ADDRESS_HISTORY_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self { db })
@@ -129,6 +136,21 @@ impl ChainStore {
             return Ok(None);
         };
         Ok(Some(serde_json::from_slice(val.value())?))
+    }
+
+    /// Transaction with its inclusion height, by txid.
+    pub fn get_transaction(&self, txid: &Hash) -> Result<Option<(u64, utxo::Transaction)>> {
+        let Some(height) = self.tx_height(txid)? else {
+            return Ok(None);
+        };
+        let Some(block) = self.get_block(height)? else {
+            return Ok(None);
+        };
+        Ok(block
+            .txs
+            .into_iter()
+            .find(|tx| tx.txid() == *txid)
+            .map(|tx| (height, tx)))
     }
 
     pub fn get_block_by_hash(&self, hash: &Hash) -> Result<Option<Block>> {
@@ -225,6 +247,72 @@ impl ChainStore {
         Ok(out)
     }
 
+    /// Block height containing `txid`, if indexed.
+    pub fn tx_height(&self, txid: &Hash) -> Result<Option<u64>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(TX_LOCATION_TABLE)?;
+        Ok(table.get(txid)?.map(|v| v.value()))
+    }
+
+    /// Chronological `(height, txid)` history for an address (explorer view).
+    pub fn address_history(&self, addr: &Hash, limit: usize) -> Result<Vec<(u64, Hash)>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(ADDRESS_HISTORY_TABLE)?;
+        let mut start = [0u8; 32];
+        start.copy_from_slice(addr);
+        let mut end = [0u8; 32];
+        end.copy_from_slice(addr);
+        // Range scan over `addr || *` (u8 addition keeps it within the same prefix).
+        for b in end.iter_mut().rev() {
+            if *b != 0xff {
+                *b += 1;
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for entry in table.range::<&[u8]>(start.as_slice()..end.as_slice())? {
+            let (k, _) = entry?;
+            let key = k.value();
+            if key.len() != 72 {
+                continue;
+            }
+            let height = u64::from_be_bytes(key[32..40].try_into()?);
+            let mut txid = [0u8; 32];
+            txid.copy_from_slice(&key[40..72]);
+            out.push((height, txid));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out.sort_by_key(|(h, _)| *h);
+        Ok(out)
+    }
+
+    /// Addresses that a transaction pays, used to build the explorer index.
+    fn output_addresses(tx: &utxo::Transaction) -> Vec<Hash> {
+        let mut out = Vec::new();
+        for o in &tx.outputs {
+            let addr = match &o.lock {
+                utxo::OutputLock::PubKeyHash(h) => Some(*h),
+                utxo::OutputLock::BlockReward {
+                    miner_pubkey_hash, ..
+                } => Some(*miner_pubkey_hash),
+                utxo::OutputLock::ChallengeLocked {
+                    miner_pubkey_hash, ..
+                } => Some(*miner_pubkey_hash),
+                utxo::OutputLock::JobEscrow {
+                    buyer_pubkey_hash, ..
+                } => Some(*buyer_pubkey_hash),
+            };
+            if let Some(a) = addr {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+        out
+    }
+
     /// Validate and atomically commit a new tip block.
     pub fn commit_block(&self, block: &Block) -> Result<()> {
         let tip = self.tip()?;
@@ -297,6 +385,20 @@ impl ChainStore {
 
             let mut cbi = w.open_table(COINBASE_INDEX_TABLE)?;
             cbi.insert(&block.txs[0].txid(), block.header.height)?;
+
+            let mut txi = w.open_table(TX_LOCATION_TABLE)?;
+            let mut hist = w.open_table(ADDRESS_HISTORY_TABLE)?;
+            for tx in &block.txs {
+                let txid = tx.txid();
+                txi.insert(&txid, block.header.height)?;
+                for addr in Self::output_addresses(tx) {
+                    let mut key = Vec::with_capacity(72);
+                    key.extend_from_slice(&addr);
+                    key.extend_from_slice(&block.header.height.to_be_bytes());
+                    key.extend_from_slice(&txid);
+                    hist.insert(key.as_slice(), &txid)?;
+                }
+            }
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
             clear_table(&mut utxo_tbl)?;
@@ -393,12 +495,27 @@ impl ChainStore {
             clear_hash_table(&mut idx_tbl)?;
             let mut cb_tbl = w.open_table(COINBASE_INDEX_TABLE)?;
             clear_hash_table(&mut cb_tbl)?;
+            let mut txi_tbl = w.open_table(TX_LOCATION_TABLE)?;
+            clear_hash_table(&mut txi_tbl)?;
+            let mut hist_tbl = w.open_table(ADDRESS_HISTORY_TABLE)?;
+            clear_history_table(&mut hist_tbl)?;
 
             for blk in blocks {
                 let bytes = serde_json::to_vec(blk)?;
                 blk_tbl.insert(blk.header.height, bytes.as_slice())?;
                 idx_tbl.insert(&blk.header.block_hash(), blk.header.height)?;
                 cb_tbl.insert(&blk.txs[0].txid(), blk.header.height)?;
+                for tx in &blk.txs {
+                    let txid = tx.txid();
+                    txi_tbl.insert(&txid, blk.header.height)?;
+                    for addr in Self::output_addresses(tx) {
+                        let mut key = Vec::with_capacity(72);
+                        key.extend_from_slice(&addr);
+                        key.extend_from_slice(&blk.header.height.to_be_bytes());
+                        key.extend_from_slice(&txid);
+                        hist_tbl.insert(key.as_slice(), &txid)?;
+                    }
+                }
             }
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
@@ -471,6 +588,17 @@ fn clear_hash_table(tbl: &mut redb::Table<&[u8; 32], u64>) -> Result<()> {
     Ok(())
 }
 
+fn clear_history_table(tbl: &mut redb::Table<&[u8], &[u8; 32]>) -> Result<()> {
+    let keys: Vec<Vec<u8>> = tbl
+        .iter()?
+        .map(|e| e.map(|(k, _)| k.value().to_vec()))
+        .collect::<std::result::Result<_, _>>()?;
+    for k in keys {
+        tbl.remove(k.as_slice())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +607,73 @@ mod tests {
         BlockHeader, PouwCertificate, PouwMode, SpotCheck, SPOT_CHECK_COUNT,
     };
     use utxo::{OutputLock, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW};
+
+    #[test]
+    fn test_explorer_index_tracks_txs_and_addresses() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_index_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let addr_a = utxo::pubkey_hash(&key.verifying_key().to_bytes());
+        let addr_b = [0xbbu8; 32];
+        let easy = [0xffu8; 32];
+
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a);
+        store.commit_block(&genesis).unwrap();
+        let genesis_txid = genesis.txs[0].txid();
+
+        // A transfer from A to B in block 1.
+        let mut transfer = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: genesis_txid,
+                    vout: 0,
+                },
+                pubkey: [0; 32],
+                signature: vec![],
+            }],
+            outputs: vec![TxOutput {
+                amount: 1_000,
+                lock: OutputLock::PubKeyHash(addr_b),
+            }],
+        };
+        transfer.sign_all(&key);
+        let transfer_txid = transfer.txid();
+
+        let b1 = build_block_with_txs(
+            1,
+            genesis.header.block_hash(),
+            easy,
+            1_700_000_001,
+            vec![transfer],
+        );
+        store.commit_block(&b1).unwrap();
+
+        // txid -> height for every transaction.
+        assert_eq!(store.tx_height(&genesis_txid).unwrap(), Some(0));
+        assert_eq!(store.tx_height(&transfer_txid).unwrap(), Some(1));
+        let (h, tx) = store.get_transaction(&transfer_txid).unwrap().unwrap();
+        assert_eq!(h, 1);
+        assert_eq!(tx.txid(), transfer_txid);
+
+        // Address history: A is credited at height 0, B at height 1.
+        let hist_a = store.address_history(&addr_a, 100).unwrap();
+        assert!(hist_a.iter().any(|(h, t)| *h == 0 && *t == genesis_txid));
+        let hist_b = store.address_history(&addr_b, 100).unwrap();
+        assert!(hist_b.iter().any(|(h, t)| *h == 1 && *t == transfer_txid));
+
+        // Unrelated address has no history.
+        assert!(store
+            .address_history(&[0x77u8; 32], 100)
+            .unwrap()
+            .is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn test_persistent_chain_store_roundtrip() {
@@ -528,12 +723,22 @@ mod tests {
     }
 
     fn build_block(height: u64, prev_hash: Hash, difficulty_target: Hash, timestamp: u64) -> Block {
+        build_block_to(height, prev_hash, difficulty_target, timestamp, [1u8; 32])
+    }
+
+    fn build_block_to(
+        height: u64,
+        prev_hash: Hash,
+        difficulty_target: Hash,
+        timestamp: u64,
+        miner_addr: Hash,
+    ) -> Block {
         let coinbase = Transaction {
             kind: TxKind::Coinbase { height },
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(height),
-                lock: OutputLock::PubKeyHash([1u8; 32]),
+                lock: OutputLock::PubKeyHash(miner_addr),
             }],
         };
         let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));

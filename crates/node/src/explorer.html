@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pearlite Explorer</title>
+<style>
+  :root { --bg:#0b0f17; --panel:#131a26; --line:#22304a; --fg:#dbe6f5; --dim:#8397b3; --accent:#4da3ff; --ok:#3ddc97; --warn:#ffb454; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  header { padding:16px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; letter-spacing:.5px; }
+  h1 span { color:var(--accent); }
+  .grow { flex:1; }
+  input, button { font:inherit; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  main { padding:20px; max-width:1100px; margin:0 auto; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:20px; }
+  .stat { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; }
+  .stat b { display:block; font-size:20px; color:var(--accent); font-weight:600; }
+  .stat small { color:var(--dim); }
+  table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; font-size:12px; text-transform:uppercase; letter-spacing:.6px; }
+  tr:last-child td { border-bottom:none; }
+  a { color:var(--accent); text-decoration:none; cursor:pointer; }
+  a:hover { text-decoration:underline; }
+  .mono { font-size:12px; word-break:break-all; }
+  pre { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; overflow:auto; }
+  .err { color:var(--warn); }
+  .dim { color:var(--dim); }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pearlite <span>PRLT</span></h1>
+  <div class="grow"></div>
+  <input id="q" placeholder="height, block hash, txid or address" size="42">
+  <button onclick="doSearch()">Search</button>
+</header>
+<main>
+  <div id="stats" class="stats"></div>
+  <div id="view"></div>
+</main>
+<script>
+const RPC = async (method, params = []) => {
+  const r = await fetch('/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+  });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || 'rpc error');
+  return j.result;
+};
+const el = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const short = (h) => h ? h.slice(0, 10) + '…' + h.slice(-6) : '';
+const fmt = (n) => Number(n).toLocaleString();
+const prlt = (n) => (Number(n) / 1e8).toFixed(4);
+
+async function loadOverview() {
+  try {
+    const s = await RPC('getchainstats');
+    el('stats').innerHTML = `
+      <div class="stat"><b>${fmt(s.height)}</b><small>block height</small></div>
+      <div class="stat"><b>${fmt(s.mempool_size)}</b><small>mempool txs</small></div>
+      <div class="stat"><b>${fmt(s.utxo_count)}</b><small>UTXOs</small></div>
+      <div class="stat"><b>${prlt(s.circulating_supply)}</b><small>circulating PRLT</small></div>
+      <div class="stat"><b>${fmt(s.peer_count)}</b><small>peers</small></div>`;
+    const rows = [];
+    const top = Math.max(0, s.height - 14);
+    for (let h = s.height; h >= top; h--) {
+      try {
+        const b = await RPC('getblock', [h]);
+        rows.push(`<tr>
+          <td><a onclick="showBlock(${h})">${h}</a></td>
+          <td class="mono">${short(Array.isArray(b.header.pouw_cert.work_hash) ? b.header.pouw_cert.work_hash.map(x => x.toString(16).padStart(2,'0')).join('') : '')}</td>
+          <td>${b.txs.length}</td>
+          <td class="dim">${new Date(b.header.timestamp * 1000).toISOString().replace('T',' ').slice(0,19)}</td>
+        </tr>`);
+      } catch (e) { break; }
+    }
+    el('view').innerHTML = `<h3>Latest blocks</h3><table>
+      <tr><th>Height</th><th>Work hash</th><th>Txs</th><th>Time (UTC)</th></tr>
+      ${rows.join('')}</table>`;
+  } catch (e) {
+    el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`;
+  }
+}
+
+async function showBlock(h) {
+  try {
+    const b = await RPC('getblock', [h]);
+    const txs = b.txs.map((t, i) => `<tr>
+      <td>${i}</td>
+      <td class="mono"><a onclick="showTx('${b.txids[i]}')">${short(b.txids[i])}</a></td>
+      <td>${esc(Object.keys(t.kind)[0])}</td>
+      <td>${t.outputs.length}</td>
+      <td>${prlt(t.outputs.reduce((a, o) => a + o.amount, 0))}</td>
+    </tr>`).join('');
+    el('view').innerHTML = `<h3>Block ${h}</h3>
+      <pre class="mono">${esc(JSON.stringify(b.header, null, 2))}</pre>
+      <h3>Transactions</h3>
+      <table><tr><th>#</th><th>Txid</th><th>Type</th><th>Outputs</th><th>Value</th></tr>${txs}</table>
+      <p><a onclick="loadOverview()">← back to overview</a></p>`;
+  } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+async function showTx(txid) {
+  if (!txid) return;
+  try {
+    const r = await RPC('gettransaction', [txid]);
+    el('view').innerHTML = `<h3>Transaction ${short(txid)}</h3>
+      <p class="dim">Included in block ${r.height}</p>
+      <pre class="mono">${esc(JSON.stringify(r.tx, null, 2))}</pre>
+      <p><a onclick="showBlock(${r.height})">← block ${r.height}</a></p>`;
+  } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+async function showAddress(addr) {
+  try {
+    const r = await RPC('getaddresshistory', [addr]);
+    const rows = r.history.map(x => `<tr>
+      <td>${x.height}</td>
+      <td class="mono"><a onclick="showTx('${x.txid}')">${short(x.txid)}</a></td>
+    </tr>`).join('');
+    el('view').innerHTML = `<h3>Address</h3>
+      <p class="mono">${esc(addr)}</p>
+      <p>Balance: <b>${prlt(r.balance)} PRLT</b> <span class="dim">(${fmt(r.balance)} base units)</span></p>
+      <table><tr><th>Height</th><th>Txid</th></tr>${rows || '<tr><td colspan="2" class="dim">no history</td></tr>'}</table>`;
+  } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+async function doSearch() {
+  const q = el('q').value.trim();
+  if (!q) return;
+  if (/^\d+$/.test(q)) return showBlock(Number(q));
+  if (/^[0-9a-fA-F]{64}$/.test(q)) {
+    try { return await showTx(q.toLowerCase()); }
+    catch { return showAddress(q.toLowerCase()); }
+  }
+  el('view').innerHTML = '<p class="err">Enter a block height, a 64-char txid or address.</p>';
+}
+el('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+loadOverview();
+setInterval(loadOverview, 15000);
+</script>
+</body>
+</html>
