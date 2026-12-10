@@ -41,7 +41,7 @@
 </head>
 <body>
 <header>
-  <h1>Pearlite <span>PRLT</span></h1>
+  <h1><a href="../" style="color:inherit;text-decoration:none">Pearlite <span>PRLT</span></a></h1>
   <span id="net" class="net"></span>
   <nav><a id="nav-chain" onclick="go('overview')">Chain</a><a id="nav-pool" onclick="go('pool')">Pool</a></nav>
   <div class="grow"></div>
@@ -55,7 +55,9 @@
 </main>
 <script>
 const RPC = async (method, params = []) => {
-  const r = await fetch('/', {
+  // Relative, so the explorer works at the node's root and behind a proxy
+  // path such as /explorer/.
+  const r = await fetch('./', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })

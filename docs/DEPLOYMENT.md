@@ -108,20 +108,36 @@ Files the node writes next to `--data-dir`:
 ## 5. Reverse proxy and explorer
 
 The node serves a self-contained explorer at `GET /` on the same origin as the
-RPC. Proxy only the read-only listener:
+RPC. Proxy only the read-only listener. The layout below serves the static
+homepage from `web/` at `/`, the explorer at `/explorer/` and the JSON-RPC API
+at `/rpc` (the homepage reads live figures from it):
 
 ```nginx
 server {
   listen 80;
-  server_name explorer.example.org;
+  server_name example.org;
+  root /var/www/pearlite;   # copy of the repository's web/ folder
 
-  location / {
-    proxy_pass http://127.0.0.1:9334;
+  location / { try_files $uri $uri/ =404; }
+
+  location = /explorer { return 301 /explorer/; }
+  location /explorer/ {
+    proxy_pass http://127.0.0.1:9334/;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
   }
+  location = /rpc {
+    proxy_pass http://127.0.0.1:9334/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+  }
+  location = /health { proxy_pass http://127.0.0.1:9334/health; }
 }
 ```
+
+Copy the homepage with `sudo cp -r web/. /var/www/pearlite/` after each
+update. The explorer sends its RPC calls to a relative path, so it works both
+at the node's own root and under `/explorer/`.
 
 Add TLS with your usual tool (for example `certbot --nginx`).
 

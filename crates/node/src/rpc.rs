@@ -289,7 +289,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
         }
         "getnetworkhashps" => {
             let Some((height, _, _)) = state.store.tip()? else {
-                return Ok(json!({ "hashps": "0", "unit": "PRLT H/s" }));
+                return Ok(json!({ "hashps": "0", "attempts_per_sec": "0", "unit": "PRLT H/s" }));
             };
             let block = state
                 .store
@@ -297,12 +297,17 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 .ok_or_else(|| anyhow::anyhow!("tip block missing"))?;
             let expected_attempts = consensus::target_to_work(&block.header.difficulty_target);
             let secs = consensus::TARGET_BLOCK_TIME_SECS.max(1) as u128;
-            let hashps = expected_attempts / secs;
+            // 1 PRLT H = one INT8 multiply-accumulate, and one attempt is a
+            // full dim x dim x dim GEMM (HARDWARE_COMPATIBILITY.md section 1).
+            let attempts_per_sec = expected_attempts / secs;
+            let dim = consensus::POUW_MATRIX_DIM as u128;
+            let hashps = attempts_per_sec.saturating_mul(dim * dim * dim);
             Ok(json!({
                 "hashps": hashps.to_string(),
+                "attempts_per_sec": attempts_per_sec.to_string(),
                 "unit": "PRLT H/s",
                 "estimated": true,
-                "method": "target-implied (total target work / target block time)",
+                "method": "target-implied (expected attempts per block / target block time) x 64^3 MACs per attempt",
                 "height": height,
                 "target_block_time_secs": secs,
             }))

@@ -54,7 +54,7 @@
 Served by the same host as the pool and explorer, behind the reverse proxy.
 
 - [ ] **Domain and TLS:** HTTPS for the site and explorer; DNS names for the P2P seeds and the pool endpoint.
-- [ ] **Homepage:** a static page explaining what Pearlite is (GPU proof of work with verifiable INT8 compute jobs), its testnet status, and links to the explorer, pool page, repository and docs. Wording follows the naming rules in [ARCHITECTURE.md](../ARCHITECTURE.md) section 2.5.
+- [x] **Homepage:** `web/index.html`, a static page explaining what Pearlite is (GPU proof of work with verifiable INT8 compute jobs), its testnet status, and links to the explorer, pool page, repository and docs. Wording follows the naming rules in [ARCHITECTURE.md](../ARCHITECTURE.md) section 2.5.
 - [x] **Pool page:** the explorer's Pool view shows the connect command (host from the page, port from the pool), hardware notes, the payout rules (per-block rounds, 720-block lock, minimum payout, opt-in fee), recent pool blocks with their unlock heights, and a lookup by payout address.
 - [x] **Pool statistics:** read-only `getpoolstats` RPC: workers and shares in the open round, total shares, blocks found, rounds awaiting unlock, next unlock height and recent pool blocks. Served from memory (no file reads per query) and free of worker connection details.
 - [x] **Per-worker lookup:** `getpoolworker <address>` returns the address's shares in the open round and in total, and its part of each of the last 32 pool blocks with unlock status. Payouts show in the address history.

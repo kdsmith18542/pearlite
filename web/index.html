@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pearlite: proof of work by integer matrix multiplication</title>
+<meta name="description" content="Pearlite is a proof-of-work blockchain mined with 8-bit integer matrix multiplication on ordinary GPUs. Join the testnet pool.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'%3E%3Crect width='8' height='8' fill='%23E4E6E1'/%3E%3Cpath d='M0 1h8M0 3h8M0 5h8M0 7h8' stroke='%231F6F78'/%3E%3Cpath d='M0 2h8M0 6h8' stroke='%239A4A6E'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --paper: #E4E6E1;
+    --ink: #1A2023;
+    --muted: #55605F;
+    --rule: #C5CAC4;
+    --pos: #1F6F78;
+    --neg: #9A4A6E;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L", P052, Georgia, serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--paper); color: var(--ink); }
+  body { margin: 0; font: 18px/1.6 var(--serif); font-variant-numeric: oldstyle-nums proportional-nums; }
+  a { color: var(--pos); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  a:hover { color: var(--ink); }
+  :focus-visible { outline: 2px solid var(--neg); outline-offset: 3px; }
+  code, pre, .num { font-family: var(--mono); font-variant-numeric: lining-nums tabular-nums; }
+  code { font-size: .86em; }
+
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 28px; }
+
+  .top { display: flex; align-items: baseline; gap: 14px; padding: 22px 0 0; }
+  .mark { font-size: 22px; font-weight: 700; letter-spacing: .01em; color: var(--ink); text-decoration: none; }
+  .badge { font: 600 11px/1 var(--mono); letter-spacing: .08em; color: var(--paper); background: var(--neg); border-radius: 3px; padding: 4px 6px 3px; position: relative; top: -2px; }
+  .top nav { margin-left: auto; display: flex; gap: 22px; font-size: 16px; }
+  .top nav a { color: var(--ink); text-decoration: none; }
+  .top nav a:hover { color: var(--pos); text-decoration: underline; }
+
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 470px); gap: 56px; align-items: center; padding: 56px 0 64px; border-bottom: 1px solid var(--rule); }
+  h1 { font-size: clamp(40px, 5.4vw, 68px); line-height: 1.04; font-weight: 400; letter-spacing: -.015em; margin: 0 0 26px; max-width: 15ch; }
+  .lede { font-size: 21px; line-height: 1.55; max-width: 34em; margin: 0 0 30px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  .btn { display: inline-block; font: 600 17px/1 var(--serif); padding: 14px 20px; border-radius: 2px; text-decoration: none; }
+  .btn.primary { background: var(--ink); color: var(--paper); }
+  .btn.primary:hover { background: var(--pos); color: #fff; }
+  .btn.plain { color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+  .btn.plain:hover { box-shadow: inset 0 0 0 2px var(--ink); }
+
+  figure.plate { margin: 0; }
+  .plate-frame { position: relative; background: #fff; padding: 10px; box-shadow: 0 0 0 1px var(--rule); }
+  canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; cursor: crosshair; touch-action: none; }
+  .readout { font: 13px/1.5 var(--mono); color: var(--ink); min-height: 3em; margin: 12px 0 0; }
+  .readout b { font-weight: 600; }
+  .readout .p { color: var(--pos); }
+  .readout .n { color: var(--neg); }
+  figcaption { font-size: 15px; line-height: 1.5; color: var(--muted); margin-top: 10px; }
+  figcaption button { font: inherit; color: var(--pos); background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+  figcaption button:hover { color: var(--ink); }
+
+  .live { padding: 22px 0; border-bottom: 1px solid var(--rule); color: var(--muted); font-size: 17px; }
+  .live strong { color: var(--ink); font-weight: 600; }
+
+  section { padding: 64px 0; border-bottom: 1px solid var(--rule); }
+  h2 { font-size: 34px; line-height: 1.15; font-weight: 400; margin: 0 0 12px; letter-spacing: -.005em; }
+  .intro { max-width: 36em; margin: 0 0 34px; color: var(--muted); }
+
+  ol.attempt { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; counter-reset: step; }
+  ol.attempt li { counter-increment: step; padding: 0 20px 0 0; margin-right: 20px; border-right: 1px solid var(--rule); font-size: 16px; line-height: 1.5; }
+  ol.attempt li:last-child { border-right: 0; margin-right: 0; }
+  ol.attempt li::before { content: counter(step); display: block; font: 400 34px/1 var(--serif); font-variant-numeric: lining-nums; color: var(--pos); margin-bottom: 12px; }
+  .verify { margin: 36px 0 0; max-width: 40em; }
+
+  .mine { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 330px); gap: 56px; }
+  ol.setup { padding: 0; margin: 0; list-style: none; counter-reset: s; }
+  ol.setup li { counter-increment: s; display: grid; grid-template-columns: 34px minmax(0, 1fr); margin-bottom: 26px; }
+  ol.setup li::before { content: counter(s) "."; color: var(--muted); }
+  ol.setup p { margin: 0 0 8px; }
+  pre { margin: 0; background: var(--ink); color: var(--paper); font-size: 14px; line-height: 1.6; padding: 14px 16px; overflow-x: auto; border-radius: 2px; }
+  .copy { font: 14px/1 var(--serif); margin-top: 8px; color: var(--pos); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+  .copy:hover { color: var(--ink); }
+  aside.payouts { font-size: 16px; line-height: 1.55; border-left: 3px solid var(--pos); padding-left: 20px; align-self: start; }
+  aside.payouts h3 { font-size: 20px; font-weight: 600; margin: 0 0 10px; }
+  aside.payouts ul { margin: 0; padding-left: 18px; }
+  aside.payouts li { margin-bottom: 8px; }
+
+  dl.facts { display: grid; grid-template-columns: minmax(0, 15em) minmax(0, 1fr); gap: 0; margin: 0; max-width: 60em; }
+  dl.facts dt, dl.facts dd { padding: 16px 0; border-top: 1px solid var(--rule); margin: 0; }
+  dl.facts dt { font-weight: 600; padding-right: 24px; }
+  dl.facts dd { color: var(--ink); }
+
+  footer { padding: 34px 0 60px; font-size: 15px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px 26px; }
+  footer a { color: var(--muted); }
+
+  @media (max-width: 900px) {
+    .hero, .mine { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+    .hero { padding-top: 36px; }
+    ol.attempt { grid-template-columns: minmax(0, 1fr); }
+    ol.attempt li { border-right: 0; margin: 0; padding: 14px 0; border-top: 1px solid var(--rule); display: grid; grid-template-columns: 44px minmax(0, 1fr); }
+    ol.attempt li::before { margin: 0; font-size: 26px; }
+    dl.facts { grid-template-columns: minmax(0, 1fr); }
+    dl.facts dd { border-top: 0; padding-top: 0; }
+  }
+  @media (max-width: 560px) {
+    body { font-size: 17px; }
+    .wrap { padding: 0 18px; }
+    .top nav { gap: 14px; font-size: 15px; }
+    .lede { font-size: 19px; }
+    section { padding: 48px 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="mark" href="/">Pearlite</a>
+    <span class="badge" id="badge" hidden></span>
+    <nav aria-label="Site">
+      <a href="/explorer/">Explorer</a>
+      <a href="/explorer/#pool">Pool</a>
+      <a href="https://github.com/kdsmith18542/pearlite">Source</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <h1>Proof of work you can check one number at a time</h1>
+        <p class="lede">Pearlite is a blockchain mined by multiplying matrices of 8-bit integers on ordinary graphics cards. The work uses integer arithmetic only, so a ten-year-old GTX 1080 mines on the same terms as a new card, from any vendor.</p>
+        <div class="actions">
+          <a class="btn primary" href="#mine">Start mining</a>
+          <a class="btn plain" href="/explorer/">Open the explorer</a>
+        </div>
+      </div>
+      <figure class="plate">
+        <div class="plate-frame">
+          <canvas id="plate" width="64" height="64" role="img" aria-label="A 64 by 64 grid of integer results, teal for positive values and rose for negative values"></canvas>
+        </div>
+        <p class="readout" id="readout" aria-live="polite">Point at a cell to see how it was computed.</p>
+        <figcaption>One mining attempt: two 64 × 64 matrices of 8-bit integers multiplied into 32-bit results, computed in your browser just now. Teal cells are positive, rose cells negative. <button type="button" id="again">Multiply a new pair</button></figcaption>
+      </figure>
+    </div>
+
+    <p class="live" id="live" aria-live="polite">Reading the network…</p>
+
+    <section aria-labelledby="how">
+      <h2 id="how">How an attempt works</h2>
+      <p class="intro">A miner repeats these steps with a new nonce until one attempt lands under the difficulty target. Every node later repeats the same multiplication to check the block.</p>
+      <ol class="attempt">
+        <li>Hash the block header and a nonce into a 32-byte seed.</li>
+        <li>Expand the seed with BLAKE3 into two 64 × 64 matrices of signed 8-bit integers.</li>
+        <li>Multiply them: 262,144 multiply-adds into 32-bit integers.</li>
+        <li>Hash the result into a commitment, then hash seed and commitment into the work hash.</li>
+        <li>If the work hash is below the target, the block is found. If not, try the next nonce.</li>
+      </ol>
+      <p class="verify">Any single entry of the result can be checked by redoing one row times one column, 64 multiply-adds instead of 262,144. Pointing at the plate above shows exactly that calculation.</p>
+    </section>
+
+    <section id="mine" aria-labelledby="mine-h">
+      <h2 id="mine-h">Start mining on the testnet</h2>
+      <p class="intro">You need a Rust toolchain from <a href="https://rustup.rs">rustup.rs</a> and a GPU with Vulkan, Metal or DirectX 12. Without one the miner falls back to the CPU, slowly.</p>
+      <div class="mine">
+        <ol class="setup">
+          <li><div><p>Get the code and build it.</p>
+<pre id="cmd-build"><code>git clone https://github.com/kdsmith18542/pearlite
+cd pearlite
+cargo build --release -p node -p wallet</code></pre>
+            <button class="copy" type="button" data-copy="cmd-build">Copy commands</button></div></li>
+          <li><div><p>Create a key. Payouts go to the address it prints.</p>
+<pre id="cmd-key"><code>./target/release/wallet keygen --out worker.key</code></pre>
+            <button class="copy" type="button" data-copy="cmd-key">Copy command</button></div></li>
+          <li><div><p>Connect to the pool.</p>
+<pre id="cmd-mine"><code>./target/release/node pool-mine \
+  --pool <span id="pool-endpoint">this-host:9340</span> \
+  --worker-key-file worker.key</code></pre>
+            <button class="copy" type="button" data-copy="cmd-mine">Copy command</button></div></li>
+        </ol>
+        <aside class="payouts" aria-labelledby="payouts-h">
+          <h3 id="payouts-h">How the pool pays</h3>
+          <ul>
+            <li>Each block the pool finds is split by the shares submitted for that block.</li>
+            <li>Block rewards unlock after 720 blocks, about 12 hours, then go out in the next hourly payout.</li>
+            <li id="fee-line">The operator may take a pool fee.</li>
+            <li>Check your shares on the <a href="/explorer/#pool">pool page</a>.</li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+
+    <section aria-labelledby="design">
+      <h2 id="design">Design choices</h2>
+      <p class="intro">What the protocol commits to, as built today.</p>
+      <dl class="facts">
+        <dt>Integer-only consensus</dt>
+        <dd>Every GPU must produce the same 32-bit results bit for bit. No floating-point format, and so no vendor's tensor unit, decides whether a block is valid.</dd>
+        <dt>Older cards stay useful</dt>
+        <dd>A GTX 1080 runs about 331,000 attempts a second with the whole attempt on the card and a fifth of one CPU core.</dd>
+        <dt>Fair launch</dt>
+        <dd>No premine and no investor allocation. The block reward ramps from zero to 347 PRLT over the first 30,000 blocks, then decays with a 2,000,000-block half-life to a permanent 10 PRLT.</dd>
+        <dt>Bonded rewards</dt>
+        <dd>Block rewards stay locked for 720 blocks. Anyone who proves a block's work was forged in that window takes the reward.</dd>
+        <dt>Post-quantum signatures</dt>
+        <dd>Transactions are signed with ML-DSA-44 (FIPS 204), and every signature covers the exact amounts being spent.</dd>
+        <dt>Paid compute</dt>
+        <dd>Buyers can escrow PRLT for deterministic integer compute jobs that miners execute and claim on chain. 5% of every job fee is burned.</dd>
+      </dl>
+    </section>
+  </main>
+
+  <footer>
+    <span>Pearlite (PRLT)</span>
+    <a href="https://github.com/kdsmith18542/pearlite">Source code</a>
+    <a href="https://github.com/kdsmith18542/pearlite/tree/main/docs">Documentation</a>
+    <a href="https://github.com/kdsmith18542/pearlite/blob/main/docs/TESTNET.md">Testnet guide</a>
+    <span>MIT or Apache-2.0</span>
+  </footer>
+</div>
+
+<script>
+// Old explorer links (site root with #pool) now live under /explorer/.
+if (location.hash === '#pool') location.replace('/explorer/#pool');
+
+const N = 64;
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// --- The plate: a real INT8 x INT8 -> INT32 product, computed here. ---
+// The chain derives its matrices from the block header with BLAKE3; the page
+// uses a seeded xorshift generator, which is enough to show the arithmetic.
+function makeMatrices(seed) {
+  let x = seed >>> 0 || 1;
+  const next = () => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x; };
+  const a = new Int8Array(N * N), b = new Int8Array(N * N);
+  for (let i = 0; i < N * N; i++) { a[i] = next() & 0xff; b[i] = next() & 0xff; }
+  return { a, b };
+}
+function multiply(a, b) {
+  const c = new Int32Array(N * N);
+  for (let r = 0; r < N; r++)
+    for (let k = 0; k < N; k++) {
+      const av = a[r * N + k];
+      for (let col = 0; col < N; col++) c[r * N + col] += av * b[k * N + col];
+    }
+  return c;
+}
+
+const canvas = document.getElementById('plate');
+const ctx = canvas.getContext('2d');
+const readout = document.getElementById('readout');
+const POS = [31, 111, 120], NEG = [154, 74, 110], WHITE = [255, 255, 255];
+let state = null;
+
+function colour(v, scale) {
+  const t = Math.min(1, Math.abs(v) / scale);
+  const base = v >= 0 ? POS : NEG;
+  const m = Math.pow(t, 0.8);
+  return base.map((ch, i) => Math.round(WHITE[i] + (ch - WHITE[i]) * m));
+}
+function paint(rows) {
+  const img = ctx.createImageData(N, N);
+  for (let r = 0; r < rows; r++)
+    for (let col = 0; col < N; col++) {
+      const [R, G, B] = colour(state.c[r * N + col], state.scale);
+      const o = (r * N + col) * 4;
+      img.data[o] = R; img.data[o + 1] = G; img.data[o + 2] = B; img.data[o + 3] = 255;
+    }
+  ctx.putImageData(img, 0, 0);
+}
+function draw(seed) {
+  const { a, b } = makeMatrices(seed);
+  const c = multiply(a, b);
+  let sq = 0;
+  for (const v of c) sq += v * v;
+  state = { a, b, c, scale: 2.2 * Math.sqrt(sq / c.length) };
+  // One orchestrated moment: the result fills row by row, as a GPU writes it.
+  if (reduceMotion) { paint(N); return; }
+  let row = 0;
+  const step = () => { row = Math.min(N, row + 2); paint(row); if (row < N) requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}
+function explain(r, col) {
+  const { a, b, c } = state;
+  const terms = [];
+  const show = n => (n < 0 ? `(${n})` : `${n}`);
+  for (let k = 0; k < 3; k++) terms.push(`${show(a[r * N + k])} × ${show(b[k * N + col])}`);
+  const v = c[r * N + col];
+  readout.innerHTML = `C[${r}, ${col}] = <b class="${v >= 0 ? 'p' : 'n'}">${v.toLocaleString('en-US')}</b><br>` +
+    `= ${terms.join(' + ')} + … 61 more products of row ${r} and column ${col}`;
+}
+function cellAt(evt) {
+  const rect = canvas.getBoundingClientRect();
+  const col = Math.floor(((evt.clientX - rect.left) / rect.width) * N);
+  const r = Math.floor(((evt.clientY - rect.top) / rect.height) * N);
+  return (r >= 0 && r < N && col >= 0 && col < N) ? [r, col] : null;
+}
+canvas.addEventListener('pointermove', e => { const at = cellAt(e); if (at) explain(...at); });
+canvas.addEventListener('pointerdown', e => { const at = cellAt(e); if (at) explain(...at); });
+// Keyboard: the plate is focusable and arrow keys move a cursor cell.
+let cursor = [0, 0];
+canvas.tabIndex = 0;
+canvas.addEventListener('keydown', e => {
+  const d = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key];
+  if (!d) return;
+  e.preventDefault();
+  cursor = [Math.max(0, Math.min(N - 1, cursor[0] + d[0])), Math.max(0, Math.min(N - 1, cursor[1] + d[1]))];
+  explain(...cursor);
+});
+canvas.addEventListener('focus', () => explain(...cursor));
+document.getElementById('again').addEventListener('click', () => {
+  draw(crypto.getRandomValues(new Uint32Array(1))[0]);
+  readout.textContent = 'Point at a cell to see how it was computed.';
+});
+draw(crypto.getRandomValues(new Uint32Array(1))[0]);
+
+// --- Live network data from the node's read-only JSON-RPC. ---
+async function rpc(method, params = []) {
+  const r = await fetch('/rpc', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || 'rpc error');
+  return j.result;
+}
+function si(n) {
+  const units = ['', 'k', 'M', 'G', 'T', 'P', 'E'];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)} ${units[i]}`;
+}
+function percent(bps) { return (Number(bps) / 100).toFixed(2).replace(/\.?0+$/, ''); }
+
+async function loadLive() {
+  const live = document.getElementById('live');
+  try {
+    const [chain, rate, pool] = await Promise.all([
+      rpc('getchainstats'),
+      rpc('getnetworkhashps').catch(() => null),
+      rpc('getpoolstats').catch(() => null),
+    ]);
+    if (chain.network && chain.network !== 'mainnet') {
+      const badge = document.getElementById('badge');
+      badge.textContent = chain.network.toUpperCase();
+      badge.hidden = false;
+    }
+    let text = `The ${chain.network === 'mainnet' ? 'network' : esc(chain.network)} is at block <strong class="num">${Number(chain.height).toLocaleString('en-US')}</strong>`;
+    if (rate && rate.hashps) text += `, running about <strong>${si(Number(rate.hashps))}H/s</strong> of integer multiply-adds`;
+    if (pool && pool.pool_running) {
+      text += `. This pool has found <strong class="num">${Number(pool.blocks_found).toLocaleString('en-US')}</strong> blocks`;
+      text += pool.round_workers === 1 ? ', with 1 worker on the current block.' : `, with ${pool.round_workers} workers on the current block.`;
+      document.getElementById('pool-endpoint').textContent = `${location.hostname}:${pool.stratum_port}`;
+      if (pool.pool_fee_bps != null) {
+        document.getElementById('fee-line').textContent = Number(pool.pool_fee_bps) === 0
+          ? 'This pool takes no fee.'
+          : `This pool takes a ${percent(pool.pool_fee_bps)}% fee from each block reward before the split.`;
+      }
+    } else {
+      text += '.';
+    }
+    live.innerHTML = text;
+  } catch {
+    live.textContent = 'Live network figures are unavailable right now. The explorer may still load.';
+  }
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+loadLive();
+setInterval(loadLive, 30000);
+
+// --- Copy buttons ---
+document.querySelectorAll('.copy').forEach(btn => btn.addEventListener('click', async () => {
+  const text = document.getElementById(btn.dataset.copy).innerText;
+  try { await navigator.clipboard.writeText(text); btn.textContent = 'Copied'; }
+  catch { btn.textContent = 'Select the text to copy'; }
+  setTimeout(() => { btn.textContent = btn.dataset.copy === 'cmd-build' ? 'Copy commands' : 'Copy command'; }, 1800);
+}));
+</script>
+</body>
+</html>

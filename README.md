@@ -36,7 +36,7 @@ UTXO covenants, canonical binary hashing and integer-only consensus.
 * [docs/FORGE_TICKET.md](docs/FORGE_TICKET.md): research design for an INT8 useful-work lottery (not in consensus)
 * [docs/GENESIS.md](docs/GENESIS.md): candidate genesis parameters
 * [docs/TESTNET.md](docs/TESTNET.md): testnet identity and how to join
-* [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): running a pool and explorer node
+* [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): running a pool and explorer node, with the homepage in `web/`
 * [docs/DRILLS.md](docs/DRILLS.md): operational drills before launch
 * [docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md): audit scope and launch entry criteria
 * [docs/RELEASE.md](docs/RELEASE.md): reproducible release builds
