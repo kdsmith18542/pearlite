@@ -107,6 +107,12 @@ pub const POOL_BLOCK_HISTORY: usize = 1024;
 pub const POOL_RECENT_ROUNDS: usize = 32;
 /// Blocks listed by `getpoolstats`.
 const POOL_STATS_BLOCKS: usize = 10;
+/// Width of one share-rate bucket, in seconds.
+const SHARE_RATE_BUCKET_SECS: u64 = 60;
+/// Buckets kept for the share rate: a 10-minute window.
+const SHARE_RATE_BUCKETS: usize = 10;
+/// Multiply-adds in one attempt (`dim^3`): one PRLT H is one INT8 MAC.
+const MACS_PER_ATTEMPT: u128 = (consensus::POUW_MATRIX_DIM as u128).pow(3);
 
 /// One block found by the pool, without its per-worker shares.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +135,10 @@ pub struct PoolView {
     accounting: Arc<Mutex<PoolAccounting>>,
     blocks: Mutex<VecDeque<PoolBlockSummary>>,
     recent: Mutex<VecDeque<RoundRecord>>,
+    /// Accepted shares per minute: (bucket start, shares, expected attempts).
+    rate: Mutex<VecDeque<(u64, u64, u128)>>,
+    /// Payout ledger written by `pool-payout`, read for owed and paid amounts.
+    ledger_path: Option<PathBuf>,
 }
 
 impl PoolView {
@@ -145,12 +155,56 @@ impl PoolView {
             accounting,
             blocks: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
+            rate: Mutex::new(VecDeque::new()),
+            ledger_path: None,
         };
         let start = rounds.len().saturating_sub(POOL_BLOCK_HISTORY);
         for record in &rounds[start..] {
             view.record_round(record.clone());
         }
         view
+    }
+
+    /// Read owed and paid amounts from the payout ledger beside `shares_path`.
+    pub fn with_ledger(mut self, shares_path: &Path) -> Self {
+        self.ledger_path = Some(PayoutLedger::path(shares_path));
+        self
+    }
+
+    /// Count one accepted share at time `now`; `attempts` is the expected
+    /// number of attempts to find it (the work of the share target).
+    pub fn note_share(&self, now: u64, attempts: u128) {
+        let bucket = now - now % SHARE_RATE_BUCKET_SECS;
+        let mut rate = self.rate.lock().unwrap();
+        match rate.back_mut() {
+            Some(b) if b.0 == bucket => {
+                b.1 += 1;
+                b.2 = b.2.saturating_add(attempts);
+            }
+            _ => rate.push_back((bucket, 1, attempts)),
+        }
+        while rate.len() > SHARE_RATE_BUCKETS {
+            rate.pop_front();
+        }
+    }
+
+    /// Shares per minute and the implied pool rate in PRLT H/s over the last
+    /// ten minutes. The window starts at the first bucket seen, so a pool that
+    /// just started is not under-reported.
+    fn share_rate(&self, now: u64) -> (f64, u128) {
+        let rate = self.rate.lock().unwrap();
+        let oldest = now.saturating_sub(SHARE_RATE_BUCKET_SECS * SHARE_RATE_BUCKETS as u64);
+        let live: Vec<_> = rate.iter().filter(|b| b.0 >= oldest).collect();
+        let Some(first) = live.first() else {
+            return (0.0, 0);
+        };
+        let secs = now.saturating_sub(first.0).max(SHARE_RATE_BUCKET_SECS);
+        let shares: u64 = live.iter().map(|b| b.1).sum();
+        let attempts: u128 = live.iter().map(|b| b.2).fold(0, u128::saturating_add);
+        (
+            shares as f64 * 60.0 / secs as f64,
+            attempts.saturating_mul(MACS_PER_ATTEMPT) / secs as u128,
+        )
     }
 
     /// Add a newly recorded round. The legacy migration record (`hash: None`)
@@ -180,6 +234,11 @@ impl PoolView {
 
     /// Aggregate pool statistics at chain tip `tip`.
     pub fn stats_json(&self, tip: u64) -> Value {
+        self.stats_json_at(tip, now_secs())
+    }
+
+    fn stats_json_at(&self, tip: u64, now: u64) -> Value {
+        let (shares_per_min, hashps) = self.share_rate(now);
         let (total_shares, blocks_found, workers_all_time, round_workers, round_shares) = {
             let acc = self.accounting.lock().unwrap();
             let empty = HashMap::new();
@@ -227,6 +286,10 @@ impl PoolView {
             "workers_all_time": workers_all_time,
             "round_workers": round_workers,
             "round_shares": round_shares,
+            "shares_per_min": (shares_per_min * 10.0).round() / 10.0,
+            "hashps": hashps.to_string(),
+            "hashps_unit": "PRLT H/s",
+            "rate_window_secs": SHARE_RATE_BUCKET_SECS * SHARE_RATE_BUCKETS as u64,
             "rounds_locked": locked.len(),
             "next_unlock_height": locked.iter().min(),
             "recent_blocks": recent_blocks,
@@ -251,6 +314,7 @@ impl PoolView {
                 .unwrap_or(0);
             (total, total.saturating_sub(start))
         };
+        let fee_bps = self.pool_fee_bps.unwrap_or(0).min(10_000);
         let recent = self.recent.lock().unwrap();
         let rounds: Vec<Value> = recent
             .iter()
@@ -258,22 +322,58 @@ impl PoolView {
             .filter_map(|r| {
                 let mine = *r.shares.get(&addr)?;
                 let unlock = r.height.saturating_add(CHALLENGE_WINDOW);
+                let all = r.shares.values().sum::<u64>();
+                // Block subsidy after the advertised pool fee, split by shares.
+                // Transaction fees and the payout fee are left out, so this is
+                // an estimate.
+                let net =
+                    consensus::block_reward(r.height) as u128 * (10_000 - fee_bps) as u128 / 10_000;
+                let estimate = (net * mine as u128 / all.max(1) as u128) as u64;
                 Some(json!({
                     "height": r.height,
                     "hash": r.hash,
                     "shares": mine,
-                    "round_shares": r.shares.values().sum::<u64>(),
+                    "round_shares": all,
+                    "estimated_reward": estimate,
                     "unlock_height": unlock,
                     "unlocked": unlock <= tip,
                 }))
             })
             .collect();
+        drop(recent);
+        let payouts = self.ledger_path.as_ref().map(|path| {
+            match std::fs::read(path).map(|b| serde_json::from_slice::<PayoutLedger>(&b)) {
+                Ok(Ok(ledger)) => {
+                    let sending: u64 = ledger
+                        .pending
+                        .iter()
+                        .flat_map(|p| p.txs.iter())
+                        .flat_map(|tx| tx.outputs.iter())
+                        .filter(
+                            |o| matches!(o.lock, OutputLock::PqcHash(a) if hex::encode(a) == addr),
+                        )
+                        .map(|o| o.amount)
+                        .sum();
+                    json!({
+                        "owed": ledger.state.owed.get(&addr).copied().unwrap_or(0),
+                        "paid": ledger.state.paid.get(&addr).copied().unwrap_or(0),
+                        "sending": sending,
+                    })
+                }
+                // No payout has run yet.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    json!({ "owed": 0, "paid": 0, "sending": 0 })
+                }
+                _ => Value::Null,
+            }
+        });
         Ok(json!({
             "address": addr,
             "total_shares": total,
             "round_shares": round,
             "recent_rounds": rounds,
             "recent_rounds_window": POOL_RECENT_ROUNDS,
+            "payouts": payouts.unwrap_or(Value::Null),
         }))
     }
 }
@@ -441,12 +541,15 @@ pub async fn start_pool_server(
     });
     if state
         .pool
-        .set(PoolView::new(
-            listener.local_addr()?.port(),
-            pool_fee_bps,
-            accounting.clone(),
-            &rounds,
-        ))
+        .set(
+            PoolView::new(
+                listener.local_addr()?.port(),
+                pool_fee_bps,
+                accounting.clone(),
+                &rounds,
+            )
+            .with_ledger(&shares_path),
+        )
         .is_err()
     {
         eprintln!("Pool: stats view was already set");
@@ -679,6 +782,12 @@ async fn handle_worker(
                                 *entry += 1;
                                 let ws = *entry;
                                 acc.total_shares += 1;
+                                if let Some(view) = state.pool.get() {
+                                    view.note_share(
+                                        now_secs(),
+                                        consensus::target_to_work(&share_target),
+                                    );
+                                }
                                 if last_flush.elapsed() >= SHARE_FLUSH_INTERVAL {
                                     if let Err(e) = acc.save(&shares_path) {
                                         eprintln!("Pool: failed to persist shares: {e}");
@@ -889,6 +998,9 @@ pub struct LedgerState {
     /// Pool outputs that hold `owed` (change of the last payout).
     #[serde(default)]
     pub change: Vec<(utxo::OutPoint, TxOutput)>,
+    /// Total paid to each worker, counted from when this field was added.
+    #[serde(default)]
+    pub paid: HashMap<String, u64>,
 }
 
 /// Payout ledger. A payout's effects are recorded in `pending` before it is
@@ -1101,6 +1213,19 @@ pub fn plan_round_payouts(
         })?;
 
         let txid = tx.txid();
+        let change_vout = match tx.outputs.last() {
+            Some(out) if out.lock == OutputLock::PqcHash(pool_addr) => Some(tx.outputs.len() - 1),
+            _ => None,
+        };
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            if Some(vout) == change_vout {
+                continue;
+            }
+            if let OutputLock::PqcHash(addr) = out.lock {
+                let total = after.paid.entry(hex::encode(addr)).or_insert(0);
+                *total = total.saturating_add(out.amount);
+            }
+        }
         after.change = match tx.outputs.last() {
             Some(out) if out.lock == OutputLock::PqcHash(pool_addr) => vec![(
                 utxo::OutPoint {
@@ -1594,8 +1719,19 @@ mod tests {
         );
         assert!(paid(&utxos, early) > 29 * 45_000);
         assert!(paid(&utxos, fee_addr) > 0);
+        // The ledger's running totals match what landed on chain.
+        assert_eq!(after.paid.get(&w(late)).copied(), Some(late_paid));
+        assert_eq!(
+            after.paid.get(&w(early)).copied(),
+            Some(paid(&utxos, early))
+        );
+        assert!(
+            !after.paid.contains_key(&hex::encode(pool_addr)),
+            "change is not a payout"
+        );
         // `tiny` earned under min_payout: held as owed in the pool's change.
         assert_eq!(paid(&utxos, tiny), 0);
+        assert!(!after.paid.contains_key(&w(tiny)));
         let owed: u64 = after.owed.values().sum();
         assert!(after
             .owed
@@ -1833,5 +1969,76 @@ mod tests {
         // Every round within the lock is still counted.
         let s = view.stats_json(total);
         assert_eq!(s["rounds_locked"], CHALLENGE_WINDOW);
+    }
+
+    #[test]
+    fn test_pool_view_share_rate() {
+        let view = PoolView::new(
+            9340,
+            None,
+            Arc::new(Mutex::new(PoolAccounting::default())),
+            &[],
+        );
+        let s = view.stats_json_at(1, 10_000);
+        assert_eq!(s["hashps"], "0");
+        // 30 shares of 1,000 attempts each, all in one minute.
+        for _ in 0..30 {
+            view.note_share(6_000, 1_000);
+        }
+        let s = view.stats_json_at(1, 6_030);
+        assert_eq!(s["shares_per_min"], 30.0);
+        assert_eq!(
+            s["hashps"],
+            (30_000u128 * MACS_PER_ATTEMPT / 60).to_string()
+        );
+        // Five minutes later the same shares cover a five-minute window.
+        let s = view.stats_json_at(1, 6_300);
+        assert_eq!(s["shares_per_min"], 6.0);
+        // Older than ten minutes: dropped.
+        let s = view.stats_json_at(1, 6_000 + 11 * 60);
+        assert_eq!(s["shares_per_min"], 0.0);
+        for m in 0..20u64 {
+            view.note_share(7_000 + m * 60, 1);
+        }
+        assert_eq!(view.rate.lock().unwrap().len(), SHARE_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn test_pool_view_worker_payouts_from_ledger() {
+        let dir = std::env::temp_dir().join(format!("prlt-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shares_path = dir.join("chain.pool.shares.json");
+        let a = addr('a');
+        let view = PoolView::new(
+            9340,
+            Some(50),
+            Arc::new(Mutex::new(PoolAccounting::default())),
+            &[round(40_000, Some("h"), &[(a.as_str(), 3), ("other", 1)])],
+        )
+        .with_ledger(&shares_path);
+        // No payout has run yet.
+        let w = view.worker_json(&a, 40_001).unwrap();
+        assert_eq!(w["payouts"]["owed"], 0);
+        assert_eq!(w["payouts"]["paid"], 0);
+        let expected = consensus::block_reward(40_000) as u128 * 9_950 / 10_000 * 3 / 4;
+        assert_eq!(w["recent_rounds"][0]["estimated_reward"], expected as u64);
+
+        let mut ledger = PayoutLedger::default();
+        ledger.state.owed.insert(a.clone(), 700);
+        ledger.state.paid.insert(a.clone(), 9_000);
+        ledger.save(&shares_path).unwrap();
+        let w = view.worker_json(&a, 40_001).unwrap();
+        assert_eq!(w["payouts"]["owed"], 700);
+        assert_eq!(w["payouts"]["paid"], 9_000);
+        assert_eq!(w["payouts"]["sending"], 0);
+        // A view without a ledger reports no payout data.
+        let bare = PoolView::new(
+            9340,
+            None,
+            Arc::new(Mutex::new(PoolAccounting::default())),
+            &[],
+        );
+        assert!(bare.worker_json(&a, 1).unwrap()["payouts"].is_null());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

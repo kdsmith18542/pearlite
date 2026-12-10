@@ -21,7 +21,24 @@ Testnet and mainnet have different genesis hashes, so blocks cannot be replayed
 between them. The code path is covered by
 `test_testnet_genesis_differs_from_mainnet`.
 
-## 2. Running a testnet node
+## 2. Reset policy
+
+The testnet is reset only when a change makes existing blocks invalid or
+unreadable: a consensus rule, the header or work-seed format, the hashing of
+blocks or transactions, or the chain store format. Fixes that keep old blocks
+valid ship without a reset, and nodes are simply upgraded.
+
+When a reset happens:
+
+- The new genesis hash replaces the one in section 1, in the same commit that
+  needs it, and the commit message says why.
+- Every testnet balance, pool share and unpaid pool amount ends with the old
+  chain. Nothing carries over, and testnet PRLT is never converted to mainnet
+  PRLT.
+- Nodes refuse the old data directory (genesis mismatch), so operators start
+  from an empty `--data-dir`.
+
+## 3. Running a testnet node
 
 Use a dedicated data directory. A node refuses a data directory created for a
 different network. The ports below avoid the mainnet defaults, so a testnet
@@ -66,7 +83,7 @@ ReadWritePaths=/var/lib/pearlite-testnet
 Configured peers are re-dialed after a connection ends, so a seed restart does
 not isolate the node.
 
-## 3. Mining on testnet
+## 4. Mining on testnet
 
 ```bash
 cargo run -j 8 --release -p wallet -- keygen --out testnet-worker.key
@@ -76,21 +93,24 @@ cargo run -j 8 --release -p node -- pool-mine \
 ```
 
 There is no faucet. Coins come from mining, and pool payouts start once block
-rewards unlock after 720 blocks. The explorer's Pool view (`/#pool`) shows the
-connect command, the payout rules and, for a payout address, its shares in
-recent pool blocks.
+rewards unlock after 720 blocks. The explorer's Pool view (`/explorer/#pool`
+with the layout in [DEPLOYMENT.md](DEPLOYMENT.md)) shows the connect command,
+the payout rules, the pool's share rate and, for a payout address, its shares
+in recent pool blocks, an estimated reward per block, and the amounts owed and
+paid.
 
 GPU miners run the whole attempt on the card and need a fraction of one CPU
 core. `PEARLITE_MINE_BATCH` (1 to 4096, default 1024 on a GPU) sets the nonces
 per GPU launch; see [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 
-## 4. Checklist before announcing
+## 5. Checklist before announcing
 
 - [x] Two independent nodes compute the same genesis hash.
 - [x] At least 20 blocks mined, and `node verify` matches every block (checked
       on both nodes).
 - [ ] Pool restart keeps shares; a payout from unlocked rewards is mined.
-- [ ] Testnet genesis hash, seed endpoint and reset policy published.
+- [x] Testnet genesis hash and reset policy published (sections 1 and 2).
+- [ ] Seed endpoint published (waits on the domain).
 - [ ] Homepage and pool page live over HTTPS, with connection instructions and
       payout rules ([ROADMAP.md](ROADMAP.md) phase 3.7).
 - [x] Explorer shows a TESTNET badge on every page.

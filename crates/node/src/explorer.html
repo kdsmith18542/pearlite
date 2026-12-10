@@ -70,6 +70,13 @@ const el = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const short = (h) => h ? h.slice(0, 10) + '…' + h.slice(-6) : '';
 const fmt = (n) => Number(n).toLocaleString();
+// PRLT H/s with an SI prefix (k, M, G, ...).
+function rate(h) {
+  let n = Number(h), i = 0;
+  const u = ['', 'k', 'M', 'G', 'T', 'P', 'E'];
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return `${n >= 100 ? n.toFixed(0) : n.toFixed(1)} ${u[i]}H/s`;
+}
 let DECIMALS = 6; // overridden from getchainstats
 const prlt = (n) => (Number(n) / 10 ** DECIMALS).toFixed(4);
 
@@ -209,6 +216,8 @@ async function showPool() {
       <div class="stats">
         <div class="stat"><b>${fmt(p.round_workers)}</b><small>workers this round</small></div>
         <div class="stat"><b>${fmt(p.round_shares)}</b><small>shares this round</small></div>
+        <div class="stat"><b>${p.shares_per_min == null ? '-' : fmt(p.shares_per_min)}</b><small>shares per minute</small></div>
+        <div class="stat"><b>${p.hashps == null ? '-' : rate(p.hashps)}</b><small>pool rate, last ${fmt((p.rate_window_secs || 600) / 60)} min</small></div>
         <div class="stat"><b>${fmt(p.blocks_found)}</b><small>blocks found</small></div>
         <div class="stat"><b>${fmt(p.rounds_locked)}</b><small>rounds awaiting unlock</small></div>
         <div class="stat"><b>${p.next_unlock_height == null ? '-' : fmt(p.next_unlock_height)}</b><small>next unlock height</small></div>
@@ -244,6 +253,7 @@ async function showWorker(addr) {
       <td><a onclick="showBlock(${Number(r.height)})">${fmt(r.height)}</a></td>
       <td>${fmt(r.shares)} / ${fmt(r.round_shares)}</td>
       <td>${(100 * r.shares / Math.max(1, r.round_shares)).toFixed(2)}%</td>
+      <td>${r.estimated_reward == null ? '-' : prlt(r.estimated_reward)}</td>
       <td>${fmt(r.unlock_height)}</td>
       <td>${r.unlocked ? '<span style="color:var(--ok)">unlocked</span>' : '<span class="dim">locked</span>'}</td>
     </tr>`).join('');
@@ -252,10 +262,14 @@ async function showWorker(addr) {
       <div class="stats">
         <div class="stat"><b>${fmt(w.round_shares)}</b><small>shares this round</small></div>
         <div class="stat"><b>${fmt(w.total_shares)}</b><small>shares all time</small></div>
+        ${w.payouts ? `<div class="stat"><b>${prlt(w.payouts.owed)}</b><small>PRLT owed, below the minimum payout</small></div>
+        <div class="stat"><b>${prlt(w.payouts.sending)}</b><small>PRLT in a payout not yet mined</small></div>
+        <div class="stat"><b>${prlt(w.payouts.paid)}</b><small>PRLT paid</small></div>` : ''}
       </div>
       <h3>Rounds you shared in <span class="dim">(last ${fmt(w.recent_rounds_window)} pool blocks)</span></h3>
-      <table><tr><th>Block</th><th>Your shares</th><th>Your part</th><th>Unlock height</th><th>Status</th></tr>
-      ${rows || '<tr><td colspan="5" class="dim">none in recent rounds</td></tr>'}</table>
+      <table><tr><th>Block</th><th>Your shares</th><th>Your part</th><th>Est. PRLT</th><th>Unlock height</th><th>Status</th></tr>
+      ${rows || '<tr><td colspan="6" class="dim">none in recent rounds</td></tr>'}</table>
+      <p class="dim">Est. PRLT is the block reward after the pool fee, split by shares. Transaction fees and the payout fee change it slightly.</p>
       <p><a onclick="showAddress('${esc(w.address)}')">Payouts and balance for this address</a> ·
         <a onclick="go('pool')">← pool</a></p>`;
   } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }

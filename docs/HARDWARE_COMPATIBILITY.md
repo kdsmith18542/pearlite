@@ -71,17 +71,25 @@ verifies a candidate with the reference implementation before it is submitted,
 so a GPU bug can never publish an invalid share.
 
 Measured on a GTX 1080 (12-core host). Vulkan rows: 8 s runs of the ignored
-`bench_mining_batch_sizes` test; CUDA rows: 3 s runs.
+`bench_mining_batch_sizes` test; CUDA rows at batch 64, 1024 and 4096: 5 s
+runs of the same test built with `--features cuda`; other CUDA rows: 3 s runs.
 
 | Configuration | attempts/s | effective PRLT GH/s at 64^3 | CPU | GPU |
 | :--- | :--- | :--- | :--- | :--- |
-| CUDA, full pipeline on GPU | 310,000 | 81.5 | ~1 core | ~79% |
+| CUDA, full pipeline on GPU, batch 1024 | 323,000 | 84.8 | 1 core | ~79% |
+| CUDA, full pipeline on GPU, batch 4096 | 347,000 | 90.9 | 1 core | ~79% |
+| CUDA, full pipeline on GPU, batch 64 | 316,000 | 82.8 | 1 core | ~79% |
 | Vulkan/WGSL, full pipeline on GPU, batch 1024 (default) | 331,000 | 86.8 | 0.18 core | ~81%, 63 C |
 | Vulkan/WGSL, full pipeline on GPU, batch 4096 | 355,000 | 93.0 | 0.16 core | ~81% |
 | Vulkan/WGSL, full pipeline on GPU, batch 64 | 120,000 | 31.5 | 0.15 core | - |
 | CUDA, hashing on CPU (batched) | 37,000 | 9.7 | 1 core | ~30% |
 | Vulkan/WGSL, hashing on CPU | 30,800 | 8.1 | 1 core | - |
 | CUDA, unbatched | 3,600 | 0.95 | 1 core | ~30% |
+
+Batch size matters little for CUDA, which already overlapped launches well;
+it keeps one CPU core busy waiting on the device. Vulkan matches its rate at a
+fifth of a core, so a default build (no `cuda` feature) is the better choice
+on this card.
 
 Both GPU backends now run the whole attempt (matrix BLAKE3 XOF, GEMM,
 commitment tree, work hash) on the card; the CPU derives one header seed per
