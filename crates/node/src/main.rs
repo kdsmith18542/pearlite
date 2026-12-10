@@ -113,6 +113,10 @@ enum Commands {
         pool: String,
         #[arg(long, default_value = "./data/worker.key")]
         worker_key_file: PathBuf,
+        /// Mining threads searching nonces in parallel (each gets its own GPU
+        /// backend; more threads hide the per-attempt CPU hashing cost).
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
     },
     /// Pay pool workers pro-rata from the pool address's spendable UTXOs.
     PoolPayout {
@@ -637,13 +641,15 @@ fn main() -> Result<()> {
         Commands::PoolMine {
             pool,
             worker_key_file,
+            threads,
         } => {
             let worker_key = load_or_create_key_at(&worker_key_file, None)?;
             let worker_addr = worker_key.address();
             println!("Pool worker addr: {}", hex::encode(worker_addr));
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
-                pool::run_pool_miner(pool, hex::encode(worker_addr), Arc::new(backend)).await
+                pool::run_pool_miner(pool, hex::encode(worker_addr), Arc::new(backend), threads)
+                    .await
             })?;
         }
         Commands::PoolPayout {

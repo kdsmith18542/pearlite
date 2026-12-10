@@ -343,6 +343,20 @@ pub struct MineParams {
 
 /// Mine a valid PoUW block header by searching nonces until `work_hash <= difficulty_target`.
 pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader {
+    mine_header_until(backend, params, &std::sync::atomic::AtomicBool::new(false))
+        .expect("stop flag never set")
+}
+
+/// Like [`mine_header`], but returns `None` when `stop` is set by another
+/// worker. Used by multi-threaded pool mining: several threads search different
+/// nonce ranges on the same template and the first hit wins; the others see the
+/// flag and return without submitting duplicate work.
+pub fn mine_header_until(
+    backend: &ComputeBackend,
+    params: MineParams,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<BlockHeader> {
+    use std::sync::atomic::Ordering;
     let MineParams {
         height,
         prev_hash,
@@ -359,6 +373,9 @@ pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader 
     let n = matrix_dim as usize;
 
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut header = BlockHeader {
             height,
             prev_hash,
@@ -397,7 +414,7 @@ pub fn mine_header(backend: &ComputeBackend, params: MineParams) -> BlockHeader 
             header.pouw_cert.output_commitment = commitment;
             header.pouw_cert.spot_checks = spot_checks;
             header.pouw_cert.work_hash = work_hash;
-            return header;
+            return Some(header);
         }
         nonce += 1;
     }

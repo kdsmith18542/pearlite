@@ -5,7 +5,7 @@ use consensus::{
     block_reward, compute_merkle_root, median_time_past, verify_pouw_full_work, Block, BlockHeader,
     PouwMode, MEDIAN_TIME_PAST_WINDOW, POUW_MATRIX_DIM,
 };
-use pouw_miner::{mine_header, ComputeBackend, MineParams};
+use pouw_miner::{mine_header_until, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -594,10 +594,26 @@ pub async fn run_pool_miner(
     pool_addr: String,
     worker_addr_hex: String,
     backend: Arc<ComputeBackend>,
+    threads: usize,
 ) -> Result<()> {
     let stream = AsyncTcpStream::connect(&pool_addr).await?;
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
+
+    // One backend per mining thread: each needs its own GPU buffers/queue, and
+    // creating them once avoids re-initialising wgpu per template.
+    let threads = threads.max(1);
+    let mut backends = Vec::with_capacity(threads);
+    for i in 0..threads {
+        backends.push(if i == 0 {
+            Arc::clone(&backend)
+        } else {
+            Arc::new(ComputeBackend::new_auto())
+        });
+    }
+    for (i, b) in backends.iter().enumerate() {
+        println!("Miner thread {i}: {}", b.description());
+    }
 
     let auth = serde_json::to_string(&PoolMessage::Authorize {
         worker_addr_hex: worker_addr_hex.clone(),
@@ -619,26 +635,42 @@ pub async fn run_pool_miner(
                 matrix_dim: _,
                 mode,
             } => {
-                let b = Arc::clone(&backend);
-                let header = tokio::task::spawn_blocking(move || {
-                    // The pool supplies a timestamp strictly above median-time-past;
-                    // fast shares/blocks must not reuse the previous second.
-                    mine_header(
-                        &b,
-                        MineParams {
-                            height,
-                            prev_hash,
-                            merkle_root,
-                            timestamp,
-                            difficulty_target,
-                            mode,
-                            matrix_dim: POUW_MATRIX_DIM,
-                            accept_target: Some(share_target),
-                            nonce_start: rand::random(),
-                        },
-                    )
-                })
-                .await?;
+                // Search the template from several threads; the first share wins
+                // and the rest see `stop` and return without submitting.
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (hit_tx, mut hit_rx) =
+                    tokio::sync::mpsc::channel::<consensus::BlockHeader>(threads);
+                for b in &backends {
+                    let b = Arc::clone(b);
+                    let stop = Arc::clone(&stop);
+                    let tx = hit_tx.clone();
+                    let mode = mode.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let header = mine_header_until(
+                            &b,
+                            MineParams {
+                                height,
+                                prev_hash,
+                                merkle_root,
+                                timestamp,
+                                difficulty_target,
+                                mode,
+                                matrix_dim: POUW_MATRIX_DIM,
+                                accept_target: Some(share_target),
+                                nonce_start: rand::random(),
+                            },
+                            &stop,
+                        );
+                        if let Some(header) = header {
+                            let _ = tx.blocking_send(header);
+                        }
+                    });
+                }
+                drop(hit_tx);
+                let Some(header) = hit_rx.recv().await else {
+                    continue;
+                };
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 let sub = serde_json::to_string(&PoolMessage::SubmitShare {
                     worker_addr_hex: worker_addr_hex.clone(),
                     header,

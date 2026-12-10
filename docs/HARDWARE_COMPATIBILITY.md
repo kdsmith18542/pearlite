@@ -61,6 +61,17 @@ instruction directly.
 Rows that have not been reproduced on real hardware stay **expected**. A benchmark claim without a card, driver, shape, and
 bit-exact result is not evidence.
 
+### 4.1 Pool worker parallelism
+
+`pool-mine --threads N` searches nonces on N threads, each with its own backend
+(default 2). At the 64x64 consensus dimension one attempt is ~17 us of GPU work
+(CUDA `dp4a` measures 15 GOPS at 64x64), so the per-nonce CPU hashing dominates;
+threads overlap that CPU work with the GPU. Measured on a GTX 1080 (12-core
+host): 1 thread ~100% CPU, 2 threads ~189%, 4 threads ~250% (the CUDA backend
+serializes GEMM, so gains flatten past 2). The chain retargets to 60 s blocks,
+so raw speed buys lower variance and mainnet competitiveness, not a higher
+long-run block rate while solo on testnet.
+
 ## 5. Tensor-path evaluation
 
 Vulkan cooperative-matrix / tensor-core paths are **not** consensus
