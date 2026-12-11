@@ -57,9 +57,48 @@ genesis timestamps; the mainnet candidate is unchanged.
 The genesis hash **will change** when the placeholder timestamp is replaced. Do
 not publish this hash as the mainnet genesis.
 
-## 4. Freeze checklist
+## 4. Starting difficulty (planned, not yet applied)
+
+The genesis target is currently the easy placeholder `0x1f ff…ff` (about 8
+attempts per block). Block 1 inherits it, and the LWMA can raise difficulty by
+at most about 2% per block once it is far off, so a chain started this way
+mines several hundred near-instant blocks before block times reach 60 s. The
+2026-12-11 testnet reset produced about 550 such blocks with one GPU, minting
+their rewards almost at once.
+
+Plan:
+
+1. Add a consensus constant `GENESIS_WORK_PER_BLOCK` (attempts per block) and
+   derive the genesis target as `U256::MAX / GENESIS_WORK_PER_BLOCK`. The
+   genesis block uses it on every network, so testnet stays identical to
+   mainnet.
+2. Set it to about half the expected launch hashrate times 60 s. Starting low
+   costs only a few fast blocks; starting high costs slow blocks at launch.
+   Simulated with one GPU-class miner (about 331k attempts/s, 20M per block),
+   averaged over five runs:
+
+   | Start, relative to the right difficulty | Blocks until near 60 s | Time |
+   | :--- | ---: | ---: |
+   | today's placeholder (about 1/2,500,000) | about 620 | 37 min |
+   | 1/100 | about 130 | 32 min |
+   | 1/2 | about 3 | 2 min |
+   | 1 | about 5 | 6 min |
+   | 10 | about 10 | 34 min |
+
+   The value is measured, not guessed: run `node bench` on the reference
+   consumer GPUs in HARDWARE_COMPATIBILITY.md shortly before launch and use
+   half the expected number of launch miners' combined rate.
+3. Tests: block 1 inherits the genesis target; the genesis hash changes with
+   the constant; a simulated launch at the chosen value reaches 60 s blocks
+   within 20 blocks.
+4. Testnet adopts it at its next reset, after the reward maturity and first
+   payout checks around block 721 on the current chain. Like any genesis
+   change, it is a reset (TESTNET.md section 2).
+
+## 5. Freeze checklist
 
 - [ ] Set the genesis timestamp to the announced launch time.
+- [ ] Set `GENESIS_WORK_PER_BLOCK` from launch measurements (section 4).
 - [ ] Publish release binaries + SHA-256 checksums.
 - [ ] Run `node verify` on a fresh chain built from the frozen genesis.
 - [ ] Record the genesis hash in the README and the release notes.
