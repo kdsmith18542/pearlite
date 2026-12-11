@@ -28,11 +28,11 @@ impl Network {
         match self {
             // Mainnet candidate: pre-launch placeholder, frozen at launch.
             Network::Mainnet => 1_700_000_000,
-            // Reset 2026-12-10 (solo testing): fresh timestamp so old DBs are
-            // refused and V2/bincode stores start clean. Devnet +60s to stay
-            // distinct even if generated in the same second.
-            Network::Testnet => 1_796_929_351,
-            Network::Devnet => 1_796_929_411,
+            // Reset 2026-12-11 (LWMA averages the window's targets): fresh
+            // timestamp so old DBs are refused. Devnet +60s to stay distinct
+            // even if generated in the same second.
+            Network::Testnet => 1_796_954_028,
+            Network::Devnet => 1_796_954_088,
         }
     }
 

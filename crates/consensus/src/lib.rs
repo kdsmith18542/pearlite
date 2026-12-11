@@ -497,6 +497,13 @@ pub fn median_time_past(headers: &[BlockHeader]) -> Option<u64> {
 
 /// Linearly Weighted Moving Average (LWMA) difficulty retargeting.
 /// Returns the next `difficulty_target` given recent headers ordered oldest -> newest.
+///
+/// `next = average target of the window x weighted solve time / expected`,
+/// with recent solve times weighted more. The ratio is applied to the window's
+/// average target, not to the last block's: applying it to the last target
+/// re-applies the whole window's correction at every block, so difficulty
+/// compounds (about 30% per block on the first 2026-12-10 testnet) and overshoots
+/// in both directions.
 pub fn retarget_difficulty_target(
     recent_headers: &[BlockHeader],
     target_block_time_secs: u64,
@@ -518,7 +525,9 @@ pub fn retarget_difficulty_target(
 
     let mut weighted_solve: u128 = 0;
     let mut weight_sum: u128 = 0;
+    let mut target_sum = U512::zero();
     for i in 1..=n {
+        target_sum += U512::from(U256::from_big_endian(&slice[i].difficulty_target));
         let dt = slice[i]
             .timestamp
             .saturating_sub(slice[i - 1].timestamp)
@@ -537,9 +546,9 @@ pub fn retarget_difficulty_target(
         (weighted_solve.max(1) as u64, expected.max(1) as u64)
     };
 
-    let target = U256::from_big_endian(&last.difficulty_target);
-    let product = U512::from(target) * U512::from(num);
-    let next = product / U512::from(den);
+    // n <= LWMA_WINDOW, so the sum of n 256-bit targets times a u64 fits in 512 bits.
+    let average = target_sum / U512::from(n as u64);
+    let next = average * U512::from(num) / U512::from(den);
     let clamped = if next > U512::from(U256::MAX) {
         U256::MAX
     } else if next.is_zero() {
@@ -738,6 +747,103 @@ mod tests {
             .collect();
         let easier = retarget_difficulty_target(&slow, 60);
         assert!(easier > target);
+    }
+
+    /// Header with only the fields the retarget reads set.
+    fn timed_header(base: &BlockHeader, height: u64, timestamp: u64, target: Hash) -> BlockHeader {
+        BlockHeader {
+            height,
+            timestamp,
+            difficulty_target: target,
+            ..base.clone()
+        }
+    }
+
+    fn work_of(target: &Hash) -> u128 {
+        target_to_work(target)
+    }
+
+    #[test]
+    fn test_lwma_holds_steady_at_target_block_time() {
+        let mut target = [0xffu8; 32];
+        target[0] = 0x00;
+        target[1] = 0x10;
+        let base = mined_header(0, 0, target, PouwMode::FallbackGemm);
+        let headers: Vec<BlockHeader> = (0..=LWMA_WINDOW as u64)
+            .map(|i| timed_header(&base, i, 1_000 + i * 60, target))
+            .collect();
+        assert_eq!(retarget_difficulty_target(&headers, 60), target);
+    }
+
+    /// The regression behind the 2026-12-11 testnet reset: a correction must
+    /// not be applied again on top of the previous block's corrected target.
+    #[test]
+    fn test_lwma_does_not_compound_corrections() {
+        let mut target = [0xffu8; 32];
+        target[0] = 0x00;
+        target[1] = 0x10;
+        let base = mined_header(0, 0, target, PouwMode::FallbackGemm);
+        // A full window of 45 s blocks at one target: the next target is 3/4.
+        let mut headers: Vec<BlockHeader> = (0..=LWMA_WINDOW as u64)
+            .map(|i| timed_header(&base, i, 1_000 + i * 45, target))
+            .collect();
+        let first = retarget_difficulty_target(&headers, 60);
+        let ratio = |t: &Hash| work_of(&target) as f64 / work_of(t) as f64;
+        assert!((ratio(&first) - 0.75).abs() < 0.01, "{}", ratio(&first));
+        // Five more 45 s blocks, each at the target the rule asked for. The
+        // window still says "too fast" by about the same amount, so the
+        // target stays near 3/4 instead of compounding to (3/4)^6 = 0.18.
+        for _ in 0..5 {
+            let next = retarget_difficulty_target(&headers, 60);
+            let last = headers.last().unwrap();
+            headers.push(timed_header(
+                &base,
+                last.height + 1,
+                last.timestamp + 45,
+                next,
+            ));
+        }
+        let sixth = retarget_difficulty_target(&headers, 60);
+        assert!(ratio(&sixth) > 0.65, "compounded to {}", ratio(&sixth));
+    }
+
+    /// One miner at a constant rate with random (exponential) solve times:
+    /// difficulty stays near the rate x 60 s and the mean block time near 60 s.
+    #[test]
+    fn test_lwma_is_stable_at_constant_hashrate() {
+        let rate = 331_000f64; // attempts per second (a GTX 1080)
+        let ideal = rate * 60.0;
+        let mut start = [0u8; 32];
+        (U256::MAX / U256::from(ideal as u64 / 8)).to_big_endian(&mut start);
+        let base = mined_header(0, 0, start, PouwMode::FallbackGemm);
+        let mut headers = vec![timed_header(&base, 0, 1_000_000, start)];
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let (mut solve_sum, mut counted) = (0u64, 0u64);
+        let (mut lo, mut hi) = (f64::MAX, 0f64);
+        for h in 1..1_200u64 {
+            let from = headers.len().saturating_sub(LWMA_WINDOW + 1);
+            let target = retarget_difficulty_target(&headers[from..], 60);
+            let work = work_of(&target) as f64;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = ((rng >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+            let solve = ((-u.ln()) * work / rate).max(1.0) as u64;
+            let ts = headers.last().unwrap().timestamp + solve;
+            headers.push(timed_header(&base, h, ts, target));
+            if h >= 300 {
+                solve_sum += solve;
+                counted += 1;
+                lo = lo.min(work / ideal);
+                hi = hi.max(work / ideal);
+            }
+        }
+        let mean = solve_sum as f64 / counted as f64;
+        assert!((50.0..75.0).contains(&mean), "mean block time {mean:.1}s");
+        assert!(
+            lo > 0.4 && hi < 2.5,
+            "difficulty ranged {lo:.2}x..{hi:.2}x of ideal"
+        );
     }
 
     #[test]

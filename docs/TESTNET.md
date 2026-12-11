@@ -10,9 +10,9 @@ the chain may be reset. Do not reuse mainnet keys on testnet.
 | Item | Value |
 | :--- | :--- |
 | Network flag | `--network testnet` |
-| Genesis timestamp | `1_796_929_351` (reset 2026-12-10; differs from mainnet + devnet) |
+| Genesis timestamp | `1_796_954_028` (reset 2026-12-11; differs from mainnet + devnet) |
 | Genesis output | 0 nacre to the burn address `0x7e…7e` |
-| Genesis hash | `d9e2325cfede74277d8dea8064265c2a3006ac904a6aea132af4be834563f2a1` |
+| Genesis hash | `631702d16e232227195ddffcb6bb91df7d271f58150a5613a064c9921635c25f` |
 | Block time / difficulty | 60 s, LWMA over 60 blocks (same as mainnet) |
 | Signatures | ML-DSA-44 |
 | Challenge window | 720 blocks |

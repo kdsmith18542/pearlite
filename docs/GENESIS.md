@@ -11,7 +11,7 @@ audit; changing any value below is a chain reset.
 | Name / ticker | Pearlite / `PRLT` | README, ARCHITECTURE |
 | Minor unit | `nacre` (1 PRLT = 1,000,000 nacre) | `consensus::DECIMALS = 6` |
 | Target block time | 60 s | `TARGET_BLOCK_TIME_SECS` |
-| Difficulty | LWMA 60, full 256-bit targets | `LWMA_WINDOW`, `retarget_difficulty_target` |
+| Difficulty | LWMA 60 on the window's average target, full 256-bit targets | `LWMA_WINDOW`, `retarget_difficulty_target` |
 | Timestamp rules | 11-header MTP lower bound, +2 h future drift | `MEDIAN_TIME_PAST_WINDOW`, `MAX_FUTURE_DRIFT_SECS` |
 | Work dimension | 64×64 `INT8 × INT8 → INT32` | `POUW_MATRIX_DIM` |
 | Challenge window | 720 blocks (12 h) | `utxo::CHALLENGE_WINDOW` |
@@ -40,14 +40,19 @@ Reset `a14a1e9` + hardening (2026-12-10, solo testing): `PRLT-WORK-SEED-V2`,
 `PRLT-HEADER-V2`, bincode chain store, distinct testnet/devnet genesis.
 Old DBs are refused (genesis mismatch + bincode decode).
 
+Reset 2026-12-11: the LWMA retarget applies its ratio to the window's average
+target instead of the last block's target, which had compounded corrections
+and swung difficulty about 140-fold on a single miner. New testnet and devnet
+genesis timestamps; the mainnet candidate is unchanged.
+
 | Item | Value |
 | :--- | :--- |
 | Height | 0 |
 | Timestamp | `1_700_000_000` (placeholder; set to launch time for the real genesis) |
 | Genesis coinbase | 0 nacre to the fixed burn address `[0u8; 32]` (no premine, node-key independent) |
 | Genesis hash | `fca18cc92a2213a69658ca14c7d8c13a93c8270069d2f65f5fdc61aa1273a29b` |
-| Testnet genesis (reset 2026-12-10) | timestamp `1_796_929_351`, lock `0x7e…7e`, hash `d9e2325cfede74277d8dea8064265c2a3006ac904a6aea132af4be834563f2a1` |
-| Devnet genesis (reset 2026-12-10) | timestamp `1_796_929_411`, lock `0x7d…7d` (distinct from testnet) |
+| Testnet genesis (reset 2026-12-11) | timestamp `1_796_954_028`, lock `0x7e…7e`, hash `631702d16e232227195ddffcb6bb91df7d271f58150a5613a064c9921635c25f` |
+| Devnet genesis (reset 2026-12-11) | timestamp `1_796_954_088`, lock `0x7d…7d` (distinct from testnet) |
 
 The genesis hash **will change** when the placeholder timestamp is replaced. Do
 not publish this hash as the mainnet genesis.

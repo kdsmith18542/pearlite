@@ -120,7 +120,7 @@ Each block header commits to:
 
 ## 5. Tokenomics
 * **Target Block Time:** `60s`, fixed by consensus (`TARGET_BLOCK_TIME_SECS`).
-* **Difficulty Retarget:** LWMA over `60` blocks, full 256-bit targets, median-time-past lower bound, and a +2 h future-drift limit.
+* **Difficulty Retarget:** LWMA over `60` blocks applied to the window's average target (never the last block's, which compounds corrections), full 256-bit targets, median-time-past lower bound, and a +2 h future-drift limit.
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**: 100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
 * **Max Supply:** `1,000,000,000` target for the decaying curve. Start at **347 PRLT/block**, halve smoothly every 2,000,000 blocks (integer fixed-point), plus a **10 PRLT/block permanent tail** (~0.5%/yr, intentionally uncapped). The decay-curve sum is pinned by `test_emission_schedule_is_integer_and_hits_1b`.
 * **Job Fees:** 95% to miner, **5% burned** in `JobClaim` (enforced in the UTXO layer).
