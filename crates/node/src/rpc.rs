@@ -1,5 +1,6 @@
 use crate::state::NodeState;
 use anyhow::Result;
+use consensus::BlockHeader;
 use pouw_miner::ComputeJobPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -288,29 +289,42 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
             }))
         }
         "getnetworkhashps" => {
-            let Some((height, _, _)) = state.store.tip()? else {
+            let Some((height, tip_hash, _)) = state.store.tip()? else {
                 return Ok(json!({ "hashps": "0", "attempts_per_sec": "0", "unit": "PRLT H/s" }));
             };
-            let block = state
-                .store
-                .get_block(height)?
-                .ok_or_else(|| anyhow::anyhow!("tip block missing"))?;
-            let expected_attempts = consensus::target_to_work(&block.header.difficulty_target);
-            let secs = consensus::TARGET_BLOCK_TIME_SECS.max(1) as u128;
-            // 1 PRLT H = one INT8 multiply-accumulate, and one attempt is a
-            // full dim x dim x dim GEMM (HARDWARE_COMPATIBILITY.md section 1).
-            let attempts_per_sec = expected_attempts / secs;
-            let dim = consensus::POUW_MATRIX_DIM as u128;
-            let hashps = attempts_per_sec.saturating_mul(dim * dim * dim);
-            Ok(json!({
-                "hashps": hashps.to_string(),
+            // One answer per tip: the homepage and explorer poll this.
+            static CACHE: std::sync::Mutex<Option<(Hash, Value)>> = std::sync::Mutex::new(None);
+            if let Some((hash, value)) = CACHE.lock().unwrap().as_ref() {
+                if *hash == tip_hash {
+                    return Ok(value.clone());
+                }
+            }
+            let first = height.saturating_sub(consensus::LWMA_WINDOW as u64);
+            let mut headers = Vec::with_capacity(consensus::LWMA_WINDOW + 1);
+            for h in first..=height {
+                let block = state
+                    .store
+                    .get_block(h)?
+                    .ok_or_else(|| anyhow::anyhow!("block {h} missing"))?;
+                headers.push(block.header);
+            }
+            let tip_target_attempts =
+                consensus::target_to_work(&headers.last().expect("tip header").difficulty_target)
+                    / consensus::TARGET_BLOCK_TIME_SECS.max(1) as u128;
+            let (attempts_per_sec, secs) = realized_attempts_per_sec(&headers);
+            let value = json!({
+                "hashps": attempts_per_sec.saturating_mul(MACS_PER_ATTEMPT).to_string(),
                 "attempts_per_sec": attempts_per_sec.to_string(),
                 "unit": "PRLT H/s",
                 "estimated": true,
-                "method": "target-implied (expected attempts per block / target block time) x 64^3 MACs per attempt",
+                "method": "work of the last blocks / their elapsed time, x 64^3 MACs per attempt",
+                "blocks": headers.len().saturating_sub(1),
+                "window_secs": secs,
+                "tip_target_hashps": tip_target_attempts.saturating_mul(MACS_PER_ATTEMPT).to_string(),
                 "height": height,
-                "target_block_time_secs": secs,
-            }))
+            });
+            *CACHE.lock().unwrap() = Some((tip_hash, value.clone()));
+            Ok(value)
         }
         "getblock" => {
             let height = params
@@ -557,9 +571,58 @@ fn is_write_method(method: &str) -> bool {
     matches!(method, "sendrawtx" | "submitjobpayload" | "putblob")
 }
 
+/// Multiply-adds in one attempt (`dim^3`): one PRLT H is one INT8 MAC
+/// (HARDWARE_COMPATIBILITY.md section 1).
+const MACS_PER_ATTEMPT: u128 = (consensus::POUW_MATRIX_DIM as u128).pow(3);
+
+/// Attempts per second actually spent on `headers[1..]`: the expected attempts
+/// of each block (from its target) over the time from the first header to the
+/// last. Unlike dividing the tip's target by the block time, a lucky or unlucky
+/// streak does not move it much. Returns `(attempts_per_sec, elapsed_secs)`.
+fn realized_attempts_per_sec(headers: &[BlockHeader]) -> (u128, u64) {
+    let (Some(first), Some(last)) = (headers.first(), headers.last()) else {
+        return (0, 0);
+    };
+    if headers.len() < 2 {
+        return (0, 0);
+    }
+    let work = headers[1..]
+        .iter()
+        .map(|h| consensus::target_to_work(&h.difficulty_target))
+        .fold(0u128, u128::saturating_add);
+    let secs = last.timestamp.saturating_sub(first.timestamp).max(1);
+    (work / secs as u128, secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_realized_rate_uses_work_over_elapsed_time() {
+        let mut target = [0u8; 32];
+        target[3] = 0x10; // 2^256 / (2^228 + 1): just under 2^28 attempts
+        let base = crate::state::genesis_block(crate::state::Network::Testnet).header;
+        let header = |ts: u64| BlockHeader {
+            timestamp: ts,
+            difficulty_target: target,
+            ..base.clone()
+        };
+        let work = consensus::target_to_work(&target);
+        // 10 blocks after the first, over 1,000 s.
+        let headers: Vec<_> = (0..=10).map(|i| header(5_000 + i * 100)).collect();
+        assert_eq!(
+            realized_attempts_per_sec(&headers),
+            (work * 10 / 1_000, 1_000)
+        );
+        // A lucky last block (2 s) barely moves it.
+        let mut lucky = headers.clone();
+        lucky.push(header(6_002));
+        let (rate, _) = realized_attempts_per_sec(&lucky);
+        assert!(rate < work * 11 / 1_000);
+        assert_eq!(realized_attempts_per_sec(&headers[..1]), (0, 0));
+        assert_eq!(realized_attempts_per_sec(&[]), (0, 0));
+    }
 
     #[test]
     fn test_write_methods_are_loopback_only() {
