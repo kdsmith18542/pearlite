@@ -57,4 +57,5 @@ Paid compute works on the UTXO ledger without general smart contracts:
 ### 3.1 Relay rules
 
 * The buyer broadcasts the `JobEscrow` first, then the job payload. Nodes accept a relayed payload only while an open escrow (confirmed or in the mempool) pays for it, and drop payloads whose escrow is gone when the registry is full.
+* A node that connects (or restarts) asks a peer for its pending transactions once it has caught up with that peer's tip, and receives them oldest first with the payloads of open jobs. Every node also saves its pending transactions next to its chain data every 5 s and reloads them at start; each is validated again against the current tip.
 * A `JobClaim` reveals the job result. Nodes never relay claims and refuse claims from peers, so another miner cannot copy a result and re-sign it. The claim becomes public only inside the block that includes it.

@@ -468,6 +468,7 @@ fn main() -> Result<()> {
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
+                state.keep_mempool_on_disk(data_dir.with_extension("mempool.json"));
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
                 if let Some(addr) = public_rpc {
@@ -608,6 +609,7 @@ fn main() -> Result<()> {
             let shares_path = data_dir.with_extension("pool.shares.json");
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
+                state.keep_mempool_on_disk(data_dir.with_extension("mempool.json"));
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
                 if let Some(addr) = public_rpc {

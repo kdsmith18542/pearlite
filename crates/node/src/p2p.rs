@@ -1,4 +1,4 @@
-use crate::state::{NodeState, P2pMessage, MAX_TX_BYTES};
+use crate::state::{NodeState, P2pMessage, MAX_JOB_PAYLOADS, MAX_MEMPOOL_TXS, MAX_TX_BYTES};
 use anyhow::Result;
 use consensus::{Block, BlockHeader};
 use std::sync::Arc;
@@ -292,6 +292,13 @@ impl Drop for PeerSlot {
 }
 
 /// Write one message line, giving up on a peer that stops reading.
+async fn send_msg<W: AsyncWriteExt + Unpin>(writer: &mut W, msg: &P2pMessage) -> bool {
+    match serde_json::to_string(msg) {
+        Ok(line) => send_line(writer, &line).await,
+        Err(_) => true,
+    }
+}
+
 async fn send_line<W: AsyncWriteExt + Unpin>(writer: &mut W, line: &str) -> bool {
     let framed = format!("{line}\n");
     matches!(
@@ -416,6 +423,13 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
     let mut sync = SyncBuffer::default();
     let mut rate_window = Instant::now();
     let mut rate_count = 0u32;
+    // Mempool exchange: ask once this node has the peer's tip, answer once, and
+    // take at most a full mempool's worth from one peer.
+    let mut peer_height: Option<u64> = None;
+    let mut mempool_requested = false;
+    let mut mempool_served = false;
+    let mut mempool_txs_taken = 0usize;
+    let mut mempool_payloads_taken = 0usize;
 
     let greeted = match hello_line(&state) {
         Some(line) => send_line(&mut writer, &line).await,
@@ -472,11 +486,17 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                         }
                                     }
                                     let local_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
+                                    peer_height = Some(height);
                                     if height > local_h {
                                         if let Some(s) = locator_request(&state) {
                                             if !send_line(&mut writer, &s).await {
                                                 break;
                                             }
+                                        }
+                                    } else if !mempool_requested {
+                                        mempool_requested = true;
+                                        if !send_msg(&mut writer, &P2pMessage::GetMempool).await {
+                                            break;
                                         }
                                     }
                                 }
@@ -520,6 +540,14 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                             }
                                         }
                                     }
+                                    // Caught up with the peer: its pending spends now apply.
+                                    let local_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
+                                    if !mempool_requested && peer_height.is_some_and(|h| local_h >= h) {
+                                        mempool_requested = true;
+                                        if !send_msg(&mut writer, &P2pMessage::GetMempool).await {
+                                            break;
+                                        }
+                                    }
                                 }
                                 P2pMessage::NewBlock(blk) => {
                                     if state.store.commit_block(&blk).is_ok() {
@@ -542,6 +570,40 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                 }
                                 P2pMessage::NewJobPayload(payload) => {
                                     let _ = state.register_peer_job_payload(payload);
+                                }
+                                P2pMessage::GetMempool => {
+                                    if mempool_served {
+                                        continue;
+                                    }
+                                    mempool_served = true;
+                                    let mut ok = true;
+                                    for batch in state.mempool_batches() {
+                                        if !send_msg(&mut writer, &batch).await {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                }
+                                P2pMessage::Mempool { txs, payloads } => {
+                                    // Each tx is fully validated, as for NewTx; escrows come
+                                    // before the payloads they pay for.
+                                    for tx in txs {
+                                        if mempool_txs_taken >= MAX_MEMPOOL_TXS {
+                                            break;
+                                        }
+                                        mempool_txs_taken += 1;
+                                        let _ = state.add_peer_tx(tx);
+                                    }
+                                    for payload in payloads {
+                                        if mempool_payloads_taken >= MAX_JOB_PAYLOADS {
+                                            break;
+                                        }
+                                        mempool_payloads_taken += 1;
+                                        let _ = state.register_peer_job_payload(payload);
+                                    }
                                 }
                             }
                         }
@@ -815,6 +877,114 @@ mod tests {
             }
         }
         assert!(got_blocks, "the split GetBlocks request was lost");
+    }
+
+    /// A signed transfer of `key`'s largest output, valid on `state`'s tip.
+    fn pending_transfer(state: &NodeState, key: &utxo::SigningKey) -> Transaction {
+        let utxos = state.store.load_utxo_set().unwrap();
+        let (op, amount) = utxos
+            .entries
+            .iter()
+            .filter(|(_, o)| matches!(o.lock, OutputLock::PqcHash(h) if h == key.address()))
+            .map(|(op, o)| (*op, o.amount))
+            .max_by_key(|(_, a)| *a)
+            .unwrap();
+        let mut tx = Transaction {
+            kind: TxKind::Transfer,
+            inputs: vec![utxo::TxInput {
+                prev_out: op,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                amount: amount - 6_000,
+                lock: OutputLock::PqcHash([5u8; 32]),
+            }],
+        };
+        tx.sign_all(key, &utxos.spent_outputs(&tx).unwrap(), &utxos.chain_id);
+        tx
+    }
+
+    /// A node that connects behind the tip first syncs the blocks, then asks
+    /// for the mempool and receives a pending spend of one of those blocks.
+    #[tokio::test]
+    async fn test_mempool_reaches_a_node_that_connects_later() {
+        let backend = ComputeBackend::new_auto();
+        let key = utxo::SigningKey::generate();
+        let (_da, a) = node("mempool_a");
+        let (_db, b) = node("mempool_b");
+        mine(&a, &backend, key.address());
+        mine(&a, &backend, [1; 32]);
+        let tx = pending_transfer(&a, &key);
+        let txid = a.add_to_mempool(tx).unwrap();
+        assert_eq!(b.store.tip().unwrap().unwrap().0, 0, "b starts behind");
+
+        let stream = connect(&a).await;
+        tokio::spawn(handle_peer(stream, Arc::clone(&b), false));
+        let mut got = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if b.mempool.lock().unwrap().iter().any(|(id, _)| *id == txid) {
+                got = true;
+                break;
+            }
+        }
+        assert_eq!(b.store.tip().unwrap().unwrap().0, 2, "b synced the blocks");
+        assert!(got, "the pending transfer never reached b");
+    }
+
+    /// The mempool survives a restart; what a block already took is dropped.
+    #[test]
+    fn test_saved_mempool_is_restored_and_revalidated() {
+        let backend = ComputeBackend::new_auto();
+        let key = utxo::SigningKey::generate();
+        let (dir, a) = node("mempool_save");
+        mine(&a, &backend, key.address());
+        let tx = pending_transfer(&a, &key);
+        let txid = a.add_to_mempool(tx.clone()).unwrap();
+        let path = dir.join("chain.mempool.json");
+        a.save_mempool(&path).unwrap();
+
+        // A fresh node on the same chain gets it back.
+        let (_db, b) = node("mempool_load");
+        let block1 = a.store.get_block(1).unwrap().unwrap();
+        b.store.commit_block(&block1).unwrap();
+        assert_eq!(b.load_mempool(&path).unwrap(), 1);
+        assert!(b.mempool.lock().unwrap().iter().any(|(id, _)| *id == txid));
+
+        // Once a block includes it, a reload keeps nothing.
+        let (_dc, c) = node("mempool_stale");
+        c.store.commit_block(&block1).unwrap();
+        let (tip_h, tip_hash, _) = c.store.tip().unwrap().unwrap();
+        let height = tip_h + 1;
+        let cb = Transaction {
+            kind: TxKind::Coinbase { height },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: block_reward(height) + 6_000,
+                lock: OutputLock::PqcHash([1; 32]),
+            }],
+        };
+        let txs = vec![cb, tx];
+        let header = mine_header(
+            &backend,
+            MineParams {
+                height,
+                prev_hash: tip_hash,
+                merkle_root: compute_merkle_root(&txs),
+                timestamp: 1_700_000_000 + height * 60,
+                difficulty_target: c.next_difficulty_target().unwrap(),
+                mode: consensus::PouwMode::FallbackGemm,
+                matrix_dim: consensus::POUW_MATRIX_DIM,
+                accept_target: None,
+                nonce_start: 0,
+            },
+        );
+        c.store.commit_block(&Block { header, txs }).unwrap();
+        assert_eq!(c.load_mempool(&path).unwrap(), 0);
+        // A missing file is an empty mempool, not an error.
+        assert_eq!(c.load_mempool(&dir.join("none.json")).unwrap(), 0);
     }
 
     /// A connection that never says Hello is closed instead of holding a slot.

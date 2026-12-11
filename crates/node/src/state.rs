@@ -110,6 +110,17 @@ pub enum P2pMessage {
     NewBlock(Box<Block>),
     NewTx(Transaction),
     NewJobPayload(ComputeJobPayload),
+    /// Ask for the peer's pending transactions. Sent once per connection, after
+    /// this node has caught up with the peer's tip, so pending spends of recent
+    /// blocks are not rejected as missing inputs.
+    GetMempool,
+    /// One batch of the reply: transactions oldest first (parents before
+    /// children), then the payloads of open jobs, each batch under
+    /// `MEMPOOL_BATCH_BYTES`.
+    Mempool {
+        txs: Vec<Transaction>,
+        payloads: Vec<ComputeJobPayload>,
+    },
 }
 
 /// Confirmed `JobEscrow` outputs at one tip.
@@ -126,6 +137,11 @@ pub const TEMPLATE_RESERVED_BYTES: usize = 4 * 1024;
 /// Extra template bytes kept free for a miner's own job claim (payload +
 /// layer roots + ML-DSA key and signature).
 pub const TEMPLATE_CLAIM_RESERVED_BYTES: usize = 32 * 1024;
+/// Canonical bytes per `Mempool` batch. JSON spells bytes as numbers, so a
+/// batch line stays well under `p2p::MAX_P2P_LINE`.
+pub const MEMPOOL_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// How often a changed mempool is written to disk.
+pub const MEMPOOL_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Maximum distinct job payloads retained on disk.
 pub const MAX_JOB_PAYLOADS: usize = 10_000;
 
@@ -592,6 +608,130 @@ impl NodeState {
     }
 
     /// Monotonic revision counter; changes whenever the mempool contents change.
+    /// Pending transactions a peer may take: everything but job claims (never
+    /// relayed) and fraud proofs (each node's watcher proves its own), oldest
+    /// first.
+    pub fn shareable_mempool(&self) -> Vec<Transaction> {
+        self.mempool
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, tx)| {
+                !matches!(
+                    tx.kind,
+                    TxKind::JobClaim { .. }
+                        | TxKind::Challenge { .. }
+                        | TxKind::BlockChallenge { .. }
+                )
+            })
+            .map(|(_, tx)| tx.clone())
+            .collect()
+    }
+
+    /// Payloads of jobs whose escrow is still open (confirmed or pending).
+    pub fn open_job_payloads(&self) -> Vec<ComputeJobPayload> {
+        let Ok(index) = self.store.list_job_index() else {
+            return Vec::new();
+        };
+        index
+            .into_iter()
+            .filter(|((m, i), _)| self.has_open_escrow(m, i))
+            .filter_map(|((m, i), _)| self.get_job_payload(&m, &i))
+            .collect()
+    }
+
+    /// The `Mempool` reply to a peer's `GetMempool`, split into batches.
+    pub fn mempool_batches(&self) -> Vec<P2pMessage> {
+        let mut batches = Vec::new();
+        let mut txs = Vec::new();
+        let mut size = 0usize;
+        for tx in self.shareable_mempool() {
+            let n = tx.canonical_size();
+            if size + n > MEMPOOL_BATCH_BYTES && !txs.is_empty() {
+                batches.push(P2pMessage::Mempool {
+                    txs: std::mem::take(&mut txs),
+                    payloads: Vec::new(),
+                });
+                size = 0;
+            }
+            size += n;
+            txs.push(tx);
+        }
+        let mut payloads = Vec::new();
+        for payload in self.open_job_payloads() {
+            let n = payload.weights_a.len() + payload.input_b.len() + 16;
+            if size + n > MEMPOOL_BATCH_BYTES && !(txs.is_empty() && payloads.is_empty()) {
+                batches.push(P2pMessage::Mempool {
+                    txs: std::mem::take(&mut txs),
+                    payloads: std::mem::take(&mut payloads),
+                });
+                size = 0;
+            }
+            size += n;
+            payloads.push(payload);
+        }
+        if !txs.is_empty() || !payloads.is_empty() {
+            batches.push(P2pMessage::Mempool { txs, payloads });
+        }
+        batches
+    }
+
+    /// Write the shareable mempool to `path` (atomically: temp file, then
+    /// rename), so a restart does not lose pending transactions.
+    pub fn save_mempool(&self, path: &std::path::Path) -> Result<()> {
+        let txs = self.shareable_mempool();
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&txs)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Re-insert transactions saved by `save_mempool`. Each is validated again
+    /// against the current tip; ones a block already included or that no
+    /// longer apply are dropped. Returns how many were kept.
+    pub fn load_mempool(&self, path: &std::path::Path) -> Result<usize> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let txs: Vec<Transaction> = serde_json::from_slice(&bytes)?;
+        Ok(txs
+            .into_iter()
+            .filter(|tx| self.add_peer_tx(tx.clone()).is_ok())
+            .count())
+    }
+
+    /// Reload the mempool saved at `path`, then save it there every
+    /// `MEMPOOL_SAVE_INTERVAL` while it keeps changing. A stopped node loses at
+    /// most that interval of pending transactions, and peers fill the rest.
+    pub fn keep_mempool_on_disk(self: &Arc<Self>, path: std::path::PathBuf) {
+        match self.load_mempool(&path) {
+            Ok(0) => {}
+            Ok(n) => println!("Mempool: restored {n} pending transactions"),
+            Err(e) => eprintln!("Mempool: could not restore {}: {e}", path.display()),
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut saved = state.mempool_revision();
+            let mut tick = tokio::time::interval(MEMPOOL_SAVE_INTERVAL);
+            loop {
+                tick.tick().await;
+                let rev = state.mempool_revision();
+                if rev == saved {
+                    continue;
+                }
+                let st = Arc::clone(&state);
+                let p = path.clone();
+                match tokio::task::spawn_blocking(move || st.save_mempool(&p)).await {
+                    Ok(Ok(())) => saved = rev,
+                    Ok(Err(e)) => eprintln!("Mempool: save failed: {e}"),
+                    Err(_) => {}
+                }
+            }
+        });
+    }
+
     pub fn mempool_revision(&self) -> u64 {
         self.mempool_revision.load(Ordering::Relaxed)
     }
