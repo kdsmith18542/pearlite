@@ -46,6 +46,31 @@ pub enum PoolMessage {
         worker_shares: u64,
         total_shares: u64,
     },
+    /// Pool to worker when the connection has been quiet: keeps the TCP
+    /// connection (and any NAT mapping on the way) alive. Answered with `Pong`.
+    /// Workers that predate it fail to parse it and skip the line.
+    Ping,
+    /// Worker to pool, answering `Ping`.
+    Pong,
+}
+
+/// How often the pool checks whether the chain tip moved, so it can push new
+/// work to every worker instead of letting them hash a stale template.
+const POOL_TIP_POLL: Duration = Duration::from_secs(2);
+/// The pool pings a worker after this long without sending it anything.
+const POOL_PING_INTERVAL: Duration = Duration::from_secs(60);
+/// A write to a worker or pool that takes longer than this ends the connection.
+const POOL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Write one protocol line with a timeout, so a dead peer cannot stall the task.
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<()> {
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    tokio::time::timeout(POOL_WRITE_TIMEOUT, writer.write_all(&buf))
+        .await
+        .map_err(|_| anyhow!("write timed out"))??;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -709,8 +734,46 @@ async fn handle_worker(
     let mut cached_txs: Vec<Transaction> = Vec::new();
     let mut cached_target = [0x1fu8; 32];
 
-    while let Ok(line_opt) = tokio::time::timeout(POOL_IDLE_TIMEOUT, line_rx.recv()).await {
-        let Some(line) = line_opt else { break };
+    let mut tick = tokio::time::interval(POOL_TIP_POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_rx = Instant::now();
+    let mut last_tx = Instant::now();
+    loop {
+        // `recv` on an mpsc channel is cancel-safe; the socket itself is read
+        // only by `reader_task` (AGENTS.md rule 8).
+        let line = tokio::select! {
+            line = line_rx.recv() => {
+                let Some(line) = line else { break };
+                last_rx = Instant::now();
+                line
+            }
+            _ = tick.tick() => {
+                if last_rx.elapsed() >= POOL_IDLE_TIMEOUT {
+                    break;
+                }
+                let Some((_, tmpl_prev, ..)) = current_template else {
+                    continue;
+                };
+                let tip_moved = matches!(state.store.tip(), Ok(Some((_, tip, _))) if tip != tmpl_prev);
+                if tip_moved {
+                    // New block from anyone (this pool, a peer, a reorg): push
+                    // fresh work now rather than after the worker's next share.
+                    if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
+                        send_template(&mut cached, &mut cached_txs, &mut cached_target)
+                    {
+                        current_txs = txs;
+                        current_net_target = net_t;
+                        current_template = Some((h, prev, merkle, ts, net_t));
+                        write_line(&mut writer, &tmpl).await?;
+                        last_tx = Instant::now();
+                    }
+                } else if last_tx.elapsed() >= POOL_PING_INTERVAL {
+                    write_line(&mut writer, &serde_json::to_string(&PoolMessage::Ping)?).await?;
+                    last_tx = Instant::now();
+                }
+                continue;
+            }
+        };
         let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
             continue;
         };
@@ -730,7 +793,8 @@ async fn handle_worker(
                     current_txs = txs;
                     current_net_target = net_t;
                     current_template = Some((h, prev, merkle, ts, net_t));
-                    writer.write_all(format!("{tmpl}\n").as_bytes()).await?;
+                    write_line(&mut writer, &tmpl).await?;
+                    last_tx = Instant::now();
                 }
             }
             PoolMessage::SubmitShare {
@@ -760,7 +824,8 @@ async fn handle_worker(
                         }
                     };
                     let s = serde_json::to_string(&res)?;
-                    writer.write_all(format!("{s}\n").as_bytes()).await?;
+                    write_line(&mut writer, &s).await?;
+                    last_tx = Instant::now();
                     continue;
                 }
                 let share_target = make_share_target(&current_net_target);
@@ -863,14 +928,16 @@ async fn handle_worker(
                     }
                 };
                 let s = serde_json::to_string(&res)?;
-                writer.write_all(format!("{s}\n").as_bytes()).await?;
+                write_line(&mut writer, &s).await?;
+                last_tx = Instant::now();
                 if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
                     send_template(&mut cached, &mut cached_txs, &mut cached_target)
                 {
                     current_txs = txs;
                     current_net_target = net_t;
                     current_template = Some((h, prev, merkle, ts, net_t));
-                    writer.write_all(format!("{tmpl}\n").as_bytes()).await?;
+                    write_line(&mut writer, &tmpl).await?;
+                    last_tx = Instant::now();
                 }
             }
             _ => {}
@@ -908,79 +975,149 @@ pub async fn run_pool_miner(
     let auth = serde_json::to_string(&PoolMessage::Authorize {
         worker_addr_hex: worker_addr_hex.clone(),
     })?;
-    writer.write_all(format!("{auth}\n").as_bytes()).await?;
+    write_line(&mut writer, &auth).await?;
 
-    while let Ok(Some(line)) = read_line_max(&mut reader, MAX_POOL_LINE).await {
-        let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
-            continue;
-        };
-        match msg {
-            PoolMessage::WorkTemplate {
-                height,
-                prev_hash,
-                merkle_root,
-                timestamp,
-                difficulty_target,
-                share_target,
-                matrix_dim: _,
-                mode,
-            } => {
-                // Search the template from several threads; the first share wins
-                // and the rest see `stop` and return without submitting.
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let (hit_tx, mut hit_rx) =
-                    tokio::sync::mpsc::channel::<consensus::BlockHeader>(threads);
-                for b in &backends {
-                    let b = Arc::clone(b);
-                    let stop = Arc::clone(&stop);
-                    let tx = hit_tx.clone();
-                    let mode = mode.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let header = mine_header_until(
-                            &b,
-                            MineParams {
-                                height,
-                                prev_hash,
-                                merkle_root,
-                                timestamp,
-                                difficulty_target,
-                                mode,
-                                matrix_dim: POUW_MATRIX_DIM,
-                                accept_target: Some(share_target),
-                                nonce_start: rand::random(),
-                            },
-                            &stop,
-                        );
-                        if let Some(header) = header {
-                            let _ = tx.blocking_send(header);
-                        }
-                    });
+    // The socket is read only here, whole lines passed over a channel, so
+    // waiting on work and on the pool at once never loses bytes (rule 8).
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let reader_task = tokio::spawn(async move {
+        while let Ok(Some(line)) = read_line_max(&mut reader, MAX_POOL_LINE).await {
+            if line_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // The template being searched and the search running on it.
+    let mut work: Option<MineParams> = None;
+    let mut job: Option<MiningJob> = None;
+    let result = loop {
+        let event = tokio::select! {
+            line = line_rx.recv() => match line {
+                Some(line) => MinerEvent::Line(line),
+                None => break Ok(()),
+            },
+            hit = async {
+                match job.as_mut() {
+                    Some(j) => j.hits.recv().await,
+                    None => std::future::pending().await,
                 }
-                drop(hit_tx);
-                let Some(header) = hit_rx.recv().await else {
+            } => MinerEvent::Hit(hit.map(Box::new)),
+        };
+        match event {
+            MinerEvent::Line(line) => {
+                let Ok(msg) = serde_json::from_str::<PoolMessage>(&line) else {
                     continue;
                 };
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                match msg {
+                    PoolMessage::WorkTemplate {
+                        height,
+                        prev_hash,
+                        merkle_root,
+                        timestamp,
+                        difficulty_target,
+                        share_target,
+                        matrix_dim: _,
+                        mode,
+                    } => {
+                        // New work replaces the old at once: a share on the old
+                        // template would only be rejected as stale.
+                        let params = MineParams {
+                            height,
+                            prev_hash,
+                            merkle_root,
+                            timestamp,
+                            difficulty_target,
+                            mode,
+                            matrix_dim: POUW_MATRIX_DIM,
+                            accept_target: Some(share_target),
+                            nonce_start: 0,
+                        };
+                        job = Some(MiningJob::start(&backends, &params));
+                        work = Some(params);
+                    }
+                    PoolMessage::ShareResult {
+                        accepted,
+                        reason,
+                        worker_shares,
+                        total_shares,
+                    } => {
+                        println!(
+                            "Share accepted={accepted} ({reason}) | shares={worker_shares}/{total_shares}"
+                        );
+                    }
+                    PoolMessage::Ping => {
+                        let pong = serde_json::to_string(&PoolMessage::Pong)?;
+                        if let Err(e) = write_line(&mut writer, &pong).await {
+                            break Err(e);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            MinerEvent::Hit(hit) => {
+                job = None;
+                let Some(header) = hit else {
+                    continue;
+                };
                 let sub = serde_json::to_string(&PoolMessage::SubmitShare {
                     worker_addr_hex: worker_addr_hex.clone(),
-                    header,
+                    header: *header,
                 })?;
-                writer.write_all(format!("{sub}\n").as_bytes()).await?;
+                if let Err(e) = write_line(&mut writer, &sub).await {
+                    break Err(e);
+                }
+                // Keep hashing the same template from a fresh random nonce
+                // until the pool's next template arrives.
+                if let Some(params) = &work {
+                    job = Some(MiningJob::start(&backends, params));
+                }
             }
-            PoolMessage::ShareResult {
-                accepted,
-                reason,
-                worker_shares,
-                total_shares,
-            } => {
-                println!(
-                    "Share accepted={accepted} ({reason}) | shares={worker_shares}/{total_shares}"
-                );
-            }
-            _ => {}
         }
+    };
+    drop(job);
+    reader_task.abort();
+    result
+}
+
+enum MinerEvent {
+    Line(String),
+    Hit(Option<Box<consensus::BlockHeader>>),
+}
+
+/// A nonce search on one template across every mining thread. The first share
+/// found arrives on `hits`; dropping the job stops all threads.
+struct MiningJob {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    hits: tokio::sync::mpsc::Receiver<consensus::BlockHeader>,
+}
+
+impl MiningJob {
+    fn start(backends: &[Arc<ComputeBackend>], params: &MineParams) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hit_tx, hits) = tokio::sync::mpsc::channel(backends.len().max(1));
+        for b in backends {
+            let b = Arc::clone(b);
+            let stop = Arc::clone(&stop);
+            let tx = hit_tx.clone();
+            let params = MineParams {
+                nonce_start: rand::random(),
+                ..params.clone()
+            };
+            tokio::task::spawn_blocking(move || {
+                if let Some(header) = mine_header_until(&b, params, &stop) {
+                    let _ = tx.blocking_send(header);
+                }
+            });
+        }
+        Self { stop, hits }
     }
-    Ok(())
+}
+
+impl Drop for MiningJob {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Settled payout state, kept in the ledger next to the shares file.
@@ -2056,5 +2193,173 @@ mod tests {
         );
         assert!(bare.worker_json(&a, 1).unwrap()["payouts"].is_null());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fake pool drives the real miner client: the miner must answer a ping,
+    /// abandon a template it cannot solve as soon as new work arrives, and
+    /// submit a share for the new template.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_miner_answers_ping_and_switches_to_pushed_work() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let worker = addr_hex_of([0x42u8; 32]);
+        let miner = tokio::spawn(run_pool_miner(
+            addr,
+            worker.clone(),
+            Arc::new(ComputeBackend::CpuFallback),
+            1,
+        ));
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        assert!(matches!(
+            next_msg(&mut reader).await,
+            PoolMessage::Authorize { .. }
+        ));
+
+        let send = |msg: PoolMessage| serde_json::to_string(&msg).unwrap() + "\n";
+        writer
+            .write_all(send(PoolMessage::Ping).as_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(next_msg(&mut reader).await, PoolMessage::Pong));
+
+        let template = |height: u64, share_target: Hash| PoolMessage::WorkTemplate {
+            height,
+            prev_hash: [height as u8; 32],
+            merkle_root: [1u8; 32],
+            timestamp: 1_800_000_000,
+            difficulty_target: [0u8; 32],
+            share_target,
+            matrix_dim: POUW_MATRIX_DIM,
+            mode: PouwMode::FallbackGemm,
+        };
+        // Height 5 can never yield a share; height 6 yields one at once.
+        writer
+            .write_all(send(template(5, [0u8; 32])).as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer
+            .write_all(send(template(6, [0xffu8; 32])).as_bytes())
+            .await
+            .unwrap();
+        match next_msg(&mut reader).await {
+            PoolMessage::SubmitShare {
+                worker_addr_hex,
+                header,
+            } => {
+                assert_eq!(worker_addr_hex, worker);
+                assert_eq!(header.height, 6, "share must be for the pushed template");
+                assert_eq!(header.prev_hash, [6u8; 32]);
+            }
+            other => panic!("expected a share, got {other:?}"),
+        }
+        drop(writer);
+        drop(reader);
+        let _ = tokio::time::timeout(Duration::from_secs(10), miner).await;
+    }
+
+    async fn next_msg<R: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader<R>) -> PoolMessage {
+        let line = tokio::time::timeout(
+            Duration::from_secs(60),
+            read_line_max(reader, MAX_POOL_LINE),
+        )
+        .await
+        .expect("miner went quiet")
+        .unwrap()
+        .expect("miner closed the connection");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn addr_hex_of(a: [u8; 32]) -> String {
+        hex::encode(a)
+    }
+
+    /// A block that reaches the node by another path (a peer, a reorg, another
+    /// pool) makes the pool push a template for the new tip to every worker,
+    /// without waiting for the worker's next share.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_pool_pushes_new_work_when_the_tip_moves() {
+        use tokio::io::AsyncWriteExt;
+        let dir = std::env::temp_dir().join(format!("pearlite_pool_push_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = storage::ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = storage::blobs::BlobStore::open(dir.join("blobs")).unwrap();
+        let state = Arc::new(NodeState::new(store, blobs, 60));
+        state.store.set_coinbase_bond_required(false).unwrap();
+        state.ensure_genesis([1u8; 32]).unwrap();
+
+        // Find a free port, then start the pool on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let listen = format!("127.0.0.1:{port}");
+        start_pool_server(
+            listen.clone(),
+            Arc::clone(&state),
+            [2u8; 32],
+            dir.join("chain.pool.shares.json"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let stream = AsyncTcpStream::connect(&listen).await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(reader);
+        let auth = serde_json::to_string(&PoolMessage::Authorize {
+            worker_addr_hex: addr_hex_of([0x42u8; 32]),
+        })
+        .unwrap();
+        writer
+            .write_all(format!("{auth}\n").as_bytes())
+            .await
+            .unwrap();
+        let PoolMessage::WorkTemplate { height, .. } = next_msg(&mut reader).await else {
+            panic!("expected the first template");
+        };
+        assert_eq!(height, 1);
+
+        // Block 1 arrives from elsewhere.
+        let genesis = state.store.get_block(0).unwrap().unwrap();
+        let cb = Transaction {
+            kind: TxKind::Coinbase { height: 1 },
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let header = pouw_miner::mine_header(
+            &ComputeBackend::CpuFallback,
+            MineParams {
+                height: 1,
+                prev_hash: genesis.header.block_hash(),
+                merkle_root: compute_merkle_root(std::slice::from_ref(&cb)),
+                timestamp: genesis.header.timestamp + 1,
+                difficulty_target: state.next_difficulty_target().unwrap(),
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: POUW_MATRIX_DIM,
+                accept_target: None,
+                nonce_start: 0,
+            },
+        );
+        let block = Block {
+            header,
+            txs: vec![cb],
+        };
+        state.store.commit_block(&block).unwrap();
+
+        // Within a couple of tip polls the pool sends work for height 2.
+        let PoolMessage::WorkTemplate {
+            height, prev_hash, ..
+        } = next_msg(&mut reader).await
+        else {
+            panic!("expected a pushed template");
+        };
+        assert_eq!(height, 2);
+        assert_eq!(prev_hash, block.header.block_hash());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

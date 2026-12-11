@@ -802,6 +802,7 @@ pub fn gemm_cpu(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
     c
 }
 
+#[derive(Debug, Clone)]
 pub struct MineParams {
     pub height: u64,
     pub prev_hash: Hash,

@@ -115,6 +115,7 @@ Each block header commits to:
 * Peers exchange newline-delimited JSON. A peer must send `Hello` within 10 s, and peers ping with `Hello` every 60 s; a peer silent for 5 minutes or not reading for 30 s is dropped.
 * Of 64 peer slots, 48 accept inbound connections, at most 4 per address, so a node can always dial its configured peers. Configured peers are re-dialed after a disconnect.
 * Sync uses block locators. Replies are capped at 2,000 blocks and 8 MiB. A competing fork is buffered only after each block passes full work at the difficulty the chain rule requires, then applied as one reorg if it has more total work.
+* The Stratum-PRLT pool pushes a new work template to every worker within 2 s of any tip change (its own block, a peer's block or a reorg), and the worker switches to it at once, so nobody hashes stale work. A quiet connection gets a `Ping` every 60 s, answered with `Pong`, which keeps it and any NAT mapping alive; writes time out after 30 s and a worker silent for 15 min is dropped.
 * The Stratum-PRLT pool records each found block with the shares that earned it. `pool-payout` pays each block's reward to its own shares once the 720-block lock ends, keeps credits below the minimum as change, and records every payout before sending it so a halted run can never pay twice.
 
 ## 5. Tokenomics
