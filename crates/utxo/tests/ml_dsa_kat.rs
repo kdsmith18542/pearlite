@@ -23,7 +23,8 @@ fn example_seed() -> [u8; 32] {
 
 #[test]
 fn seed_derives_the_published_public_key() {
-    let expected = hex::decode(include_str!("vectors/ml-dsa-44-ietf-example.pub.hex").trim()).unwrap();
+    let expected =
+        hex::decode(include_str!("vectors/ml-dsa-44-ietf-example.pub.hex").trim()).unwrap();
     assert_eq!(expected.len(), ML_DSA_44_PUBKEY_BYTES);
     let key = SigningKey::from_seed(&example_seed());
     assert_eq!(
