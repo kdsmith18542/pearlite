@@ -7,7 +7,7 @@
 //! address. This pins it to an external vector: the ML-DSA-44 example key of
 //! the IETF LAMPS draft "Internet X.509 Public Key Infrastructure: Algorithm
 //! Identifiers for ML-DSA" (seed 0x00..0x1f), whose public key is stored in
-//! `data/ml-dsa-44-ietf-example.pub.hex`.
+//! `vectors/ml-dsa-44-ietf-example.pub.hex`.
 
 use utxo::{
     pubkey_hash, OutPoint, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, UtxoSet,
@@ -23,7 +23,7 @@ fn example_seed() -> [u8; 32] {
 
 #[test]
 fn seed_derives_the_published_public_key() {
-    let expected = hex::decode(include_str!("data/ml-dsa-44-ietf-example.pub.hex").trim()).unwrap();
+    let expected = hex::decode(include_str!("vectors/ml-dsa-44-ietf-example.pub.hex").trim()).unwrap();
     assert_eq!(expected.len(), ML_DSA_44_PUBKEY_BYTES);
     let key = SigningKey::from_seed(&example_seed());
     assert_eq!(
