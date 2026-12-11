@@ -31,10 +31,10 @@
 - [x] **Explorer:** `GET /` serves a self-contained explorer backed by `getchainstats`, `getblockhash`, `gettransaction` and `getaddresshistory`. Operator guide: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Phase 3.5: Consensus hardening (done)
-- [x] **ML-DSA-44 signatures** (FIPS 204) with `PqcHash` locks; legacy Ed25519 is sunset at height 1.
+- [x] **ML-DSA-44 signatures** (FIPS 204) with `PqcHash` locks; legacy Ed25519 is sunset at height 1 (no Ed25519 spends and no new Ed25519 outputs). The key derivation is pinned to the IETF ML-DSA-44 example vector, and signing keys are wiped from memory on drop.
 - [x] **Proved job challenges:** claims carry the payload and per-layer roots; a challenge needs a proved layer mismatch and a `MIN_CHALLENGE_BOND`.
 - [x] **No floating point in consensus:** integer emission and integer LWMA.
-- [x] **Canonical binary encoding** for headers, transactions and signing (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V2`, which commits to the spent outputs).
+- [x] **Canonical binary encoding** for headers, transactions and signing (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V3`, which commits to the spent outputs and the chain id).
 - [x] **Timestamp rules:** 11-block median-time-past lower bound and a +2 h future limit.
 - [x] **Tokenomics:** 347 PRLT starting reward, 30,000-block launch ramp, 10 PRLT tail, 5% job fee burn, 720-block reward lock, 6 decimals, no premine or treasury.
 - [x] **Fee market and DoS limits:** 2 MB blocks, 10,000 txs and 100 job txs per block, 1 nacre/byte relay floor, fee-rate ordering, mempool caps with eviction, per-peer rate limits, checked coinbase arithmetic.

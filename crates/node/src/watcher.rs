@@ -94,7 +94,7 @@ pub fn detect_block_challenges(
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(verifier_key, std::slice::from_ref(&out));
+        challenge.sign_all(verifier_key, std::slice::from_ref(&out), &utxos.chain_id);
         challenges.push(challenge);
     }
     challenges
@@ -185,7 +185,7 @@ pub fn detect_fraudulent_claims(
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(verifier_key, &[out.clone(), bond_out]);
+        challenge.sign_all(verifier_key, &[out.clone(), bond_out], &utxos.chain_id);
         challenges.push(challenge);
     }
     challenges
@@ -432,6 +432,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&escrow_a)
                 .unwrap(),
+            &state.store.chain_id().unwrap(),
         );
         mine_block(&state, &backend, vec![escrow_a.clone()], miner_addr);
 
@@ -473,6 +474,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&escrow_b)
                 .unwrap(),
+            &state.store.chain_id().unwrap(),
         );
         mine_block(&state, &backend, vec![escrow_b.clone()], miner_addr);
 
@@ -523,6 +525,7 @@ mod tests {
                     .unwrap()
                     .spent_outputs(&claim)
                     .unwrap(),
+                &state.store.chain_id().unwrap(),
             );
             claim
         };
@@ -663,6 +666,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&escrow)
                 .unwrap(),
+            &state.store.chain_id().unwrap(),
         );
 
         // A peer's payload is refused until an escrow pays for it.
@@ -719,6 +723,7 @@ mod tests {
                     .unwrap()
                     .spent_outputs(&tx)
                     .unwrap(),
+                &state.store.chain_id().unwrap(),
             );
             tx
         };

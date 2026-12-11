@@ -407,6 +407,8 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 "decimals": consensus::DECIMALS,
                 "peer_count": *state.peer_count.lock().unwrap(),
                 "network": network_name(state),
+                // Genesis hash; every signature commits to it (PRLT-SIGN-V3).
+                "chain_id": hex::encode(state.store.chain_id()?),
                 "mempool_size": state.mempool.lock().unwrap().len(),
                 "mempool_bytes": state.mempool_bytes(),
                 "hashrate_unit": "PRLT H/s",

@@ -15,8 +15,9 @@ criteria and the work that cannot be closed from the repository alone.
 - [x] Pool shares fully verified with replay protection; mempool byte and count
       caps, per-peer rate limit, 2 MB block cap, 10k tx cap, 100 job txs per
       block (including `BlockChallenge`), 1 nacre/byte relay floor.
-- [x] Signing view (`PRLT-SIGN-V2`) commits to every spent output's amount and
-      lock.
+- [x] Signing view (`PRLT-SIGN-V3`) commits to the chain id (genesis hash) and
+      to every spent output's amount and lock, so signatures cannot be replayed
+      across networks.
 - [x] P2P: `Hello` handshake within 10 s, 5 min idle and 30 s write timeouts,
       48 of 64 slots for inbound peers and 4 per address, sync replies capped at
       8 MiB, fork blocks screened for full work at the required difficulty
@@ -39,8 +40,8 @@ criteria and the work that cannot be closed from the repository alone.
    decide whether to keep it, pin it, or switch to an audited FIPS 204
    implementation before mainnet.
 3. Canonical encoding and domain separation (`work_seed`, `txid`,
-   `signing_digest`, `block_hash`), including the spent outputs committed by
-   `PRLT-SIGN-V2`.
+   `signing_digest`, `block_hash`), including the chain id and spent outputs
+   committed by `PRLT-SIGN-V3`.
 4. Full verification is mandatory on every production node (the `--light-verify`
    mode was removed to prevent split-brain consensus). Job claims are
    data-available in the claim itself; the coinbase subsidy is required in

@@ -150,7 +150,8 @@ fn select_utxos(
 
     for e in entries {
         let spendable = match e.output.lock {
-            OutputLock::PqcHash(_) | OutputLock::PubKeyHash(_) => true,
+            // Ed25519 (PubKeyHash) outputs cannot be spent since the sunset.
+            OutputLock::PqcHash(_) => true,
             OutputLock::ChallengeLocked { unlock_height, .. } => current_height >= unlock_height,
             OutputLock::BlockReward { unlock_height, .. } => current_height >= unlock_height,
             _ => false,
@@ -177,6 +178,20 @@ fn select_utxos(
     Ok((inputs, spent, total))
 }
 
+/// The chain id (genesis hash) the node follows. Signatures commit to it, so
+/// a transaction signed here is valid only on that network.
+fn chain_id(rpc: &str) -> Result<utxo::Hash> {
+    let stats = rpc_call(rpc, "getchainstats", json!([]))?;
+    let id = stats
+        .get("chain_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("node did not report chain_id; it needs upgrading"))?;
+    hex::decode(id)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .ok_or_else(|| anyhow::anyhow!("node reported a malformed chain_id"))
+}
+
 /// Node relay limit for one transaction (`node::state::MAX_TX_BYTES`).
 const MAX_TX_BYTES: u64 = 100_000;
 
@@ -198,6 +213,7 @@ fn build_funded_tx(
         .iter()
         .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
         .ok_or_else(|| anyhow::anyhow!("output amounts overflow"))?;
+    let chain = chain_id(rpc)?;
     let mut fee = min_fee;
     for _ in 0..4 {
         let needed = pay
@@ -218,7 +234,7 @@ fn build_funded_tx(
             inputs,
             outputs: outs,
         };
-        tx.sign_all(sk, &spent);
+        tx.sign_all(sk, &spent, &chain);
         let size = tx.canonical_size() as u64;
         ensure!(
             size <= MAX_TX_BYTES,
@@ -372,6 +388,7 @@ fn main() -> Result<()> {
             }
             let amount = escrow.amount;
             let spent = [escrow];
+            let chain = chain_id(&rpc)?;
             let build = |fee: u64| -> Result<Transaction> {
                 ensure!(amount > fee, "amount must exceed fee {fee}");
                 let mut tx = Transaction {
@@ -390,7 +407,7 @@ fn main() -> Result<()> {
                         lock: OutputLock::PqcHash(my_addr),
                     }],
                 };
-                tx.sign_all(&sk, &spent);
+                tx.sign_all(&sk, &spent, &chain);
                 Ok(tx)
             };
             let mut tx = build(fee)?;

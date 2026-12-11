@@ -270,10 +270,21 @@ impl ChainStore {
         Ok(out)
     }
 
+    /// The chain id signatures commit to (`PRLT-SIGN-V3`): the genesis block
+    /// hash, or all zeros before genesis is stored.
+    pub fn chain_id(&self) -> Result<Hash> {
+        Ok(self
+            .get_block(0)?
+            .map(|genesis| genesis.header.block_hash())
+            .unwrap_or_default())
+    }
+
+    /// The current UTXO set, tagged with this chain's id.
     pub fn load_utxo_set(&self) -> Result<UtxoSet> {
+        let chain_id = self.chain_id()?;
         let r = self.db.begin_read()?;
         let table = r.open_table(UTXOS_TABLE)?;
-        let mut set = UtxoSet::new();
+        let mut set = UtxoSet::for_chain(chain_id);
         for entry in table.iter()? {
             let (k, v) = entry?;
             let outpoint: OutPoint = bincode::deserialize(k.value())?;
@@ -1134,7 +1145,12 @@ impl ChainStore {
             }
         }
 
-        let mut utxos = UtxoSet::new();
+        let mut utxos = UtxoSet::for_chain(
+            blocks
+                .first()
+                .map(|genesis| genesis.header.block_hash())
+                .unwrap_or_default(),
+        );
         let mut prev = [0u8; 32];
         let mut headers: Vec<BlockHeader> = Vec::new();
         let target_time = TARGET_BLOCK_TIME_SECS;
@@ -1569,6 +1585,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&transfer)
                 .unwrap(),
+            &store.chain_id().unwrap(),
         );
         let target2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let b2 = build_block_with_txs(
@@ -1656,6 +1673,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&transfer)
                 .unwrap(),
+            &store.chain_id().unwrap(),
         );
         let transfer_txid = transfer.txid();
 
@@ -1893,6 +1911,7 @@ mod tests {
         tx1.sign_all(
             &key_a,
             &store.load_utxo_set().unwrap().spent_outputs(&tx1).unwrap(),
+            &store.chain_id().unwrap(),
         );
         let out1 = OutPoint {
             txid: tx1.txid(),
@@ -1913,7 +1932,11 @@ mod tests {
             }],
         };
         // out1 is created by tx1 in the same block.
-        tx2.sign_all(&key_b, &[tx1.outputs[out1.vout as usize].clone()]);
+        tx2.sign_all(
+            &key_b,
+            &[tx1.outputs[out1.vout as usize].clone()],
+            &store.chain_id().unwrap(),
+        );
 
         let target = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let block = build_block_with_txs(
@@ -2238,6 +2261,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&escrow)
                 .unwrap(),
+            &store.chain_id().unwrap(),
         );
         let t2 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let escrow_block = build_block_with_txs(
@@ -2282,6 +2306,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&claim)
                 .unwrap(),
+            &store.chain_id().unwrap(),
         );
 
         // Deliberately do NOT call `put_job_payload`: the claim carries the data.
@@ -2546,6 +2571,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&bogus)
                 .unwrap(),
+            &store.chain_id().unwrap(),
         );
         let target3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let bogus_block = build_block_with_txs(
@@ -2585,6 +2611,7 @@ mod tests {
                 .unwrap()
                 .spent_outputs(&slash)
                 .unwrap(),
+            &store.chain_id().unwrap(),
         );
         let target3 = retarget_difficulty_target(&store.recent_headers(11).unwrap(), 60);
         let slash_block = build_block_with_txs(

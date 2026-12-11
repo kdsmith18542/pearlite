@@ -338,7 +338,7 @@ fn main() -> Result<()> {
                         let spent = utxos
                             .spent_outputs(&escrow_tx)
                             .map_err(|e| anyhow::anyhow!("devnet escrow missing input: {e}"))?;
-                        escrow_tx.sign_all(&buyer_key, &spent);
+                        escrow_tx.sign_all(&buyer_key, &spent, &utxos.chain_id);
                         escrow_utxo = Some((
                             OutPoint {
                                 txid: escrow_tx.txid(),
@@ -392,7 +392,7 @@ fn main() -> Result<()> {
                         let spent = utxos
                             .spent_outputs(&claim_tx)
                             .map_err(|e| anyhow::anyhow!("devnet claim missing input: {e}"))?;
-                        claim_tx.sign_all(&miner_key, &spent);
+                        claim_tx.sign_all(&miner_key, &spent, &utxos.chain_id);
                         mode = PouwMode::PaidJob {
                             job_txid,
                             output_hash: out_hash,
@@ -548,7 +548,7 @@ fn main() -> Result<()> {
                             };
                             match utxos.spent_outputs(&claim_tx) {
                                 Ok(spent) => {
-                                    claim_tx.sign_all(&node_key, &spent);
+                                    claim_tx.sign_all(&node_key, &spent, &utxos.chain_id);
                                     if let Ok(claim_fee) = utxos.apply_tx(&claim_tx, height, 0) {
                                         fees = fees.saturating_add(claim_fee);
                                         mode = PouwMode::PaidJob {

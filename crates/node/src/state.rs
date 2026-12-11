@@ -788,6 +788,7 @@ mod tests {
         amount: u64,
         key: &SigningKey,
         to: Hash,
+        chain: &Hash,
     ) -> Transaction {
         let (from, spent) = from;
         let mut tx = Transaction {
@@ -803,7 +804,7 @@ mod tests {
                 lock: OutputLock::PqcHash(to),
             }],
         };
-        tx.sign_all(key, std::slice::from_ref(spent));
+        tx.sign_all(key, std::slice::from_ref(spent), chain);
         tx
     }
 
@@ -867,8 +868,20 @@ mod tests {
             .next()
             .unwrap();
 
-        let tx1 = transfer((outpoint, &output), output.amount / 2, &key, other);
-        let tx2 = transfer((outpoint, &output), output.amount / 2 + 1, &key, addr);
+        let tx1 = transfer(
+            (outpoint, &output),
+            output.amount / 2,
+            &key,
+            other,
+            &utxos.chain_id,
+        );
+        let tx2 = transfer(
+            (outpoint, &output),
+            output.amount / 2 + 1,
+            &key,
+            addr,
+            &utxos.chain_id,
+        );
 
         // First spend enters the pool; the conflicting second spend must be rejected.
         state.add_to_mempool(tx1.clone()).unwrap();
@@ -885,6 +898,7 @@ mod tests {
             output.amount / 8,
             &other_key,
             addr,
+            &utxos.chain_id,
         );
         state.add_to_mempool(child).unwrap();
         assert!(state.add_to_mempool(tx2.clone()).is_err());

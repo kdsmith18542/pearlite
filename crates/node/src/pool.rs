@@ -1049,6 +1049,8 @@ pub struct PayoutParams {
     pub min_payout: u64,
     pub pool_fee_bps: u64,
     pub fee_address: Option<Hash>,
+    /// Genesis hash of the chain the payouts are signed for (`PRLT-SIGN-V3`).
+    pub chain_id: Hash,
 }
 
 fn unsigned_inputs(outpoints: &[(utxo::OutPoint, TxOutput)]) -> Vec<TxInput> {
@@ -1068,13 +1070,14 @@ fn unsigned_inputs(outpoints: &[(utxo::OutPoint, TxOutput)]) -> Vec<TxInput> {
 fn sign_with_relay_fee<T>(
     key: &SigningKey,
     spent: &[TxOutput],
+    chain_id: &Hash,
     min_fee: u64,
     build: impl Fn(u64) -> Result<(Transaction, T)>,
 ) -> Result<(Transaction, T)> {
     let mut fee = min_fee;
     for _ in 0..4 {
         let (mut tx, extra) = build(fee)?;
-        tx.sign_all(key, spent);
+        tx.sign_all(key, spent, chain_id);
         let size = tx.canonical_size() as u64;
         ensure!(
             size <= crate::state::MAX_TX_BYTES as u64,
@@ -1171,46 +1174,47 @@ pub fn plan_round_payouts(
             .ok_or_else(|| anyhow!("input total overflows"))?;
         let owed_before = after.owed.clone();
 
-        let (tx, owed_after) = sign_with_relay_fee(pool_key, &spent, params.min_fee, |fee| {
-            let mut owed = owed_before.clone();
-            credit_rounds(&mut owed, batch, fee, params)?;
-            let mut payable: Vec<(String, u64, Hash)> = owed
-                .iter()
-                .filter(|(_, a)| **a >= params.min_payout.max(1))
-                .filter_map(|(w, a)| parse_addr(w).map(|addr| (w.clone(), *a, addr)))
-                .collect();
-            payable.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            payable.truncate(MAX_PAYOUT_OUTPUTS);
-            let mut outputs = Vec::new();
-            let mut paid = 0u64;
-            for (worker, amount, addr) in payable {
-                outputs.push(TxOutput {
-                    amount,
-                    lock: OutputLock::PqcHash(addr),
-                });
-                paid += amount;
-                owed.remove(&worker);
-            }
-            let change = total_in
-                .checked_sub(fee)
-                .and_then(|v| v.checked_sub(paid))
-                .ok_or_else(|| anyhow!("payout exceeds its inputs"))?;
-            if change > 0 {
-                outputs.push(TxOutput {
-                    amount: change,
-                    lock: OutputLock::PqcHash(pool_addr),
-                });
-            }
-            ensure!(!outputs.is_empty(), "payout has no outputs");
-            Ok((
-                Transaction {
-                    kind: TxKind::Transfer,
-                    inputs: unsigned_inputs(&inputs),
-                    outputs,
-                },
-                owed,
-            ))
-        })?;
+        let (tx, owed_after) =
+            sign_with_relay_fee(pool_key, &spent, &params.chain_id, params.min_fee, |fee| {
+                let mut owed = owed_before.clone();
+                credit_rounds(&mut owed, batch, fee, params)?;
+                let mut payable: Vec<(String, u64, Hash)> = owed
+                    .iter()
+                    .filter(|(_, a)| **a >= params.min_payout.max(1))
+                    .filter_map(|(w, a)| parse_addr(w).map(|addr| (w.clone(), *a, addr)))
+                    .collect();
+                payable.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                payable.truncate(MAX_PAYOUT_OUTPUTS);
+                let mut outputs = Vec::new();
+                let mut paid = 0u64;
+                for (worker, amount, addr) in payable {
+                    outputs.push(TxOutput {
+                        amount,
+                        lock: OutputLock::PqcHash(addr),
+                    });
+                    paid += amount;
+                    owed.remove(&worker);
+                }
+                let change = total_in
+                    .checked_sub(fee)
+                    .and_then(|v| v.checked_sub(paid))
+                    .ok_or_else(|| anyhow!("payout exceeds its inputs"))?;
+                if change > 0 {
+                    outputs.push(TxOutput {
+                        amount: change,
+                        lock: OutputLock::PqcHash(pool_addr),
+                    });
+                }
+                ensure!(!outputs.is_empty(), "payout has no outputs");
+                Ok((
+                    Transaction {
+                        kind: TxKind::Transfer,
+                        inputs: unsigned_inputs(&inputs),
+                        outputs,
+                    },
+                    owed,
+                ))
+            })?;
 
         let txid = tx.txid();
         let change_vout = match tx.outputs.last() {
@@ -1291,6 +1295,16 @@ fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
 }
 
 /// The canonical block at `height`: its hash and transactions.
+/// The node's chain id (genesis hash), which every payout signature commits to.
+fn fetch_chain_id(rpc: &str) -> Result<Hash> {
+    let stats = rpc_call(rpc, "getchainstats", json!([]))?;
+    let id = stats
+        .get("chain_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("node did not report chain_id; upgrade the node first"))?;
+    parse_addr(id).ok_or_else(|| anyhow!("node reported a malformed chain_id"))
+}
+
 fn fetch_block(rpc: &str, height: u64) -> Result<(String, Vec<Transaction>)> {
     let v = rpc_call(rpc, "getblock", json!([height]))?;
     let hash = v["hash"]
@@ -1375,6 +1389,7 @@ pub fn run_pool_payout(
         min_payout,
         pool_fee_bps,
         fee_address,
+        chain_id: fetch_chain_id(rpc)?,
     };
 
     let mut ledger = PayoutLedger::load(shares_path)?;
@@ -1684,6 +1699,7 @@ mod tests {
             min_payout: 2_000,
             pool_fee_bps: 100,
             fee_address: Some(fee_addr),
+            chain_id: [0u8; 32],
         };
         let (txs, after) =
             plan_round_payouts(&pool_key, &LedgerState::default(), &rounds, &params).unwrap();

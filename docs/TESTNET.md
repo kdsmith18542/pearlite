@@ -18,8 +18,11 @@ the chain may be reset. Do not reuse mainnet keys on testnet.
 | Challenge window | 720 blocks |
 
 Testnet and mainnet have different genesis hashes, so blocks cannot be replayed
-between them. The code path is covered by
-`test_testnet_genesis_differs_from_mainnet`.
+between them. Every signature also commits to the genesis hash, so a
+transaction signed for testnet is invalid on mainnet even if the same key was
+used on both. Still, do not reuse keys across networks. The code paths are
+covered by `test_testnet_genesis_differs_from_mainnet` and
+`test_signature_is_bound_to_its_chain`.
 
 ## 2. Reset policy
 
