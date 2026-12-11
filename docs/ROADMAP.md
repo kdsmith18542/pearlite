@@ -28,7 +28,7 @@
 - [x] **Optional CUDA backend:** feature-gated `__dp4a` kernel (645 GOPS at 512×512 on a GTX 1080, bit-exact).
 - [ ] **Optional ROCm/HIP backend:** deferred until AMD hardware is available to build and verify it.
 - [x] **Stratum-PRLT pool:** `node pool`, `node pool-mine` and `node pool-payout` (`crates/node/src/pool.rs`). Shares are fully re-executed and replay-protected. Each found block is recorded with the shares that earned it, and its reward is paid to those shares once the 720-block lock ends; an optional pool fee goes to a separate operator address.
-- [x] **Explorer:** `GET /` serves a self-contained explorer backed by `getchainstats`, `getblockhash`, `gettransaction` and `getaddresshistory`. Operator guide: [DEPLOYMENT.md](DEPLOYMENT.md).
+- [x] **Explorer:** `GET /` serves a self-contained explorer backed by `getchainstats`, `getblockhash`, `gettransaction` and `getaddresshistory` (newest first, paged with a `before` cursor); the block list pages with Newer and Older. Operator guide: [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Phase 3.5: Consensus hardening (done)
 - [x] **ML-DSA-44 signatures** (FIPS 204) with `PqcHash` locks; legacy Ed25519 is sunset at height 1 (no Ed25519 spends and no new Ed25519 outputs). The key derivation is pinned to the IETF ML-DSA-44 example vector, and signing keys are wiped from memory on drop.

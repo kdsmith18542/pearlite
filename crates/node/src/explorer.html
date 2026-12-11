@@ -14,6 +14,8 @@
   .grow { flex:1; }
   input, button { font:inherit; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 10px; }
   button { cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .pager { display:flex; gap:8px; margin:12px 0; }
   button:hover { border-color:var(--accent); }
   main { padding:20px; max-width:1100px; margin:0 auto; }
   .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:20px; }
@@ -103,26 +105,47 @@ async function loadStatsOnly() {
   return s;
 }
 
+// Block list paging: null follows the tip (and auto-refreshes); a number pins
+// the page to that top height.
+const BLOCKS_PER_PAGE = 15;
+let BLOCKS_TOP = null;
+function blocksPage(top) {
+  BLOCKS_TOP = top;
+  loadOverview();
+}
+
 async function loadOverview() {
   setView('overview');
   try {
     const s = await loadStatsOnly();
+    if (BLOCKS_TOP != null && BLOCKS_TOP >= s.height) BLOCKS_TOP = null;
+    const top = BLOCKS_TOP == null ? s.height : BLOCKS_TOP;
+    const bottom = Math.max(0, top - (BLOCKS_PER_PAGE - 1));
+    const heights = [];
+    for (let h = top; h >= bottom; h--) heights.push(h);
+    const blocks = await Promise.all(heights.map(h => RPC('getblock', [h]).catch(() => null)));
     const rows = [];
-    const top = Math.max(0, s.height - 14);
-    for (let h = s.height; h >= top; h--) {
-      try {
-        const b = await RPC('getblock', [h]);
+    for (let i = 0; i < heights.length; i++) {
+      const h = heights[i], b = blocks[i];
+      if (!b) continue;
+      {
         rows.push(`<tr>
           <td><a onclick="showBlock(${h})">${h}</a></td>
           <td class="mono">${short(Array.isArray(b.header.pouw_cert.work_hash) ? b.header.pouw_cert.work_hash.map(x => x.toString(16).padStart(2,'0')).join('') : '')}</td>
           <td>${b.txs.length}</td>
           <td class="dim">${new Date(b.header.timestamp * 1000).toISOString().replace('T',' ').slice(0,19)}</td>
         </tr>`);
-      } catch (e) { break; }
+      }
     }
-    el('view').innerHTML = `<h3>Latest blocks</h3><table>
+    const newer = top < s.height
+      ? `<button onclick="blocksPage(${top + BLOCKS_PER_PAGE >= s.height ? 'null' : top + BLOCKS_PER_PAGE})">Newer</button>
+         <button onclick="blocksPage(null)">Latest</button>` : '';
+    const older = bottom > 0 ? `<button onclick="blocksPage(${bottom - 1})">Older</button>` : '';
+    const title = BLOCKS_TOP == null ? 'Latest blocks' : `Blocks ${fmt(bottom)} to ${fmt(top)}`;
+    el('view').innerHTML = `<h3>${title}</h3><table>
       <tr><th>Height</th><th>Work hash</th><th>Txs</th><th>Time (UTC)</th></tr>
-      ${rows.join('')}</table>`;
+      ${rows.join('')}</table>
+      <div class="pager">${newer}${older}</div>`;
   } catch (e) {
     el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`;
   }
@@ -162,16 +185,39 @@ async function showTx(txid) {
 async function showAddress(addr) {
   setView('detail');
   try {
-    const r = await RPC('getaddresshistory', [addr]);
-    const rows = r.history.map(x => `<tr>
-      <td>${x.height}</td>
-      <td class="mono"><a onclick="showTx('${x.txid}')">${short(x.txid)}</a></td>
-    </tr>`).join('');
+    const r = await RPC('getaddresshistory', [addr, HISTORY_PAGE]);
     el('view').innerHTML = `<h3>Address</h3>
       <p class="mono">${esc(addr)}</p>
       <p>Balance: <b>${prlt(r.balance)} PRLT</b> <span class="dim">(${fmt(r.balance)} nacre)</span></p>
-      <table><tr><th>Height</th><th>Txid</th></tr>${rows || '<tr><td colspan="2" class="dim">no history</td></tr>'}</table>`;
+      <p class="dim">Newest first.</p>
+      <table id="hist"><tr><th>Height</th><th>Txid</th></tr>${historyRows(r.history) || '<tr><td colspan="2" class="dim">no history</td></tr>'}</table>
+      <div class="pager" id="hist-more"></div>`;
+    historyMore(addr, r.next_before);
   } catch (e) { el('view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+// Address history arrives newest first, one page at a time; "Older" appends
+// the next page under the rows already shown.
+const HISTORY_PAGE = 50;
+function historyRows(list) {
+  return list.map(x => `<tr>
+      <td>${fmt(x.height)}</td>
+      <td class="mono"><a onclick="showTx('${esc(x.txid)}')">${short(x.txid)}</a></td>
+    </tr>`).join('');
+}
+function historyMore(addr, cursor) {
+  const more = el('hist-more');
+  if (!more) return;
+  if (!cursor) { more.innerHTML = ''; return; }
+  more.innerHTML = '<button id="hist-older">Older</button>';
+  el('hist-older').onclick = async () => {
+    el('hist-older').disabled = true;
+    try {
+      const r = await RPC('getaddresshistory', [addr, HISTORY_PAGE, cursor]);
+      el('hist').insertAdjacentHTML('beforeend', historyRows(r.history));
+      historyMore(addr, r.next_before);
+    } catch (e) { more.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  };
 }
 
 // The view on screen. The timer refreshes only the overview and pool pages,
@@ -185,6 +231,7 @@ function setView(name) {
 function go(name) {
   if (name === 'pool') { location.hash = 'pool'; return showPool(); }
   history.replaceState(null, '', location.pathname);
+  BLOCKS_TOP = null;
   return loadOverview();
 }
 
@@ -290,7 +337,7 @@ async function doSearch() {
 el('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
 if (location.hash === '#pool') { loadStatsOnly().catch(() => {}); showPool(); } else { loadOverview(); }
 setInterval(() => {
-  if (VIEW === 'overview') loadOverview();
+  if (VIEW === 'overview' && BLOCKS_TOP == null) loadOverview();
   else if (VIEW === 'pool') { loadStatsOnly().catch(() => {}); showPool(); }
 }, 15000);
 </script>

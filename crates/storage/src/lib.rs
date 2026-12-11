@@ -418,25 +418,56 @@ impl ChainStore {
     }
 
     /// Chronological `(height, txid)` history for an address (explorer view).
-    pub fn address_history(&self, addr: &Hash, limit: usize) -> Result<Vec<(u64, Hash)>> {
+    /// Transactions touching `addr`, newest first, at most `limit`. `before`
+    /// is the last `(height, txid)` of the previous page: the page continues
+    /// strictly after it, so entries sharing a height are never skipped.
+    pub fn address_history(
+        &self,
+        addr: &Hash,
+        before: Option<(u64, Hash)>,
+        limit: usize,
+    ) -> Result<Vec<(u64, Hash)>> {
         let r = self.db.begin_read()?;
         let table = r.open_table(ADDRESS_HISTORY_TABLE)?;
-        let mut start = [0u8; 32];
-        start.copy_from_slice(addr);
-        let mut end = [0u8; 32];
-        end.copy_from_slice(addr);
-        // Range scan over `addr || *` (u8 addition keeps it within the same prefix).
-        for b in end.iter_mut().rev() {
-            if *b != 0xff {
-                *b += 1;
-                break;
+        // Keys are `addr || height (BE) || txid`. The bare 32-byte address sorts
+        // before every key with that prefix.
+        let start = addr.to_vec();
+        let end = match before {
+            Some((height, txid)) => {
+                let mut key = Vec::with_capacity(72);
+                key.extend_from_slice(addr);
+                key.extend_from_slice(&height.to_be_bytes());
+                key.extend_from_slice(&txid);
+                key
             }
-        }
+            None => {
+                // `addr + 1`: the first key after this address's prefix.
+                let mut next = addr.to_vec();
+                let mut carried = true;
+                for b in next.iter_mut().rev() {
+                    if *b != 0xff {
+                        *b += 1;
+                        carried = false;
+                        break;
+                    }
+                    *b = 0;
+                }
+                if carried {
+                    // All-0xff address: nothing sorts after its prefix.
+                    vec![0xffu8; 73]
+                } else {
+                    next
+                }
+            }
+        };
         let mut out = Vec::new();
-        for entry in table.range::<&[u8]>(start.as_slice()..end.as_slice())? {
+        for entry in table
+            .range::<&[u8]>(start.as_slice()..end.as_slice())?
+            .rev()
+        {
             let (k, _) = entry?;
             let key = k.value();
-            if key.len() != 72 {
+            if key.len() != 72 || &key[..32] != addr.as_slice() {
                 continue;
             }
             let height = u64::from_be_bytes(key[32..40].try_into()?);
@@ -447,7 +478,6 @@ impl ChainStore {
                 break;
             }
         }
-        out.sort_by_key(|(h, _)| *h);
         Ok(out)
     }
 
@@ -1696,15 +1726,24 @@ mod tests {
         assert_eq!(tx.txid(), transfer_txid);
 
         // Address history: A is credited at heights 0 and 1, B at height 2.
-        let hist_a = store.address_history(&addr_a, 100).unwrap();
+        let hist_a = store.address_history(&addr_a, None, 100).unwrap();
         assert!(hist_a.iter().any(|(h, t)| *h == 0 && *t == genesis_txid));
         assert!(hist_a.iter().any(|(h, t)| *h == 1 && *t == funding_txid));
-        let hist_b = store.address_history(&addr_b, 100).unwrap();
+        let hist_b = store.address_history(&addr_b, None, 100).unwrap();
         assert!(hist_b.iter().any(|(h, t)| *h == 2 && *t == transfer_txid));
+
+        // Newest first, and paging continues after the cursor without gaps.
+        assert!(hist_a.windows(2).all(|w| w[0].0 >= w[1].0));
+        let first = store.address_history(&addr_a, None, 1).unwrap();
+        assert_eq!(first.len(), 1);
+        let rest = store.address_history(&addr_a, Some(first[0]), 100).unwrap();
+        let mut paged = first.clone();
+        paged.extend(rest);
+        assert_eq!(paged, hist_a);
 
         // Unrelated address has no history.
         assert!(store
-            .address_history(&[0x77u8; 32], 100)
+            .address_history(&[0x77u8; 32], None, 100)
             .unwrap()
             .is_empty());
 

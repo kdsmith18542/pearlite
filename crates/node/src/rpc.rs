@@ -381,15 +381,28 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 .get(1)
                 .and_then(|v| v.as_u64())
                 .unwrap_or(200)
-                .min(MAX_RPC_LIST_ITEMS as u64) as usize;
-            let history: Vec<Value> = state
-                .store
-                .address_history(&addr, limit)?
+                .clamp(1, MAX_RPC_LIST_ITEMS as u64) as usize;
+            // Newest first. `before` is the `next_before` of the previous page.
+            let before = match params.get(2).and_then(|v| v.as_str()) {
+                Some(cursor) => Some(parse_history_cursor(cursor)?),
+                None => None,
+            };
+            let page = state.store.address_history(&addr, before, limit)?;
+            let next_before = (page.len() == limit)
+                .then(|| page.last().map(|(h, t)| format!("{h}:{}", hex::encode(t))))
+                .flatten();
+            let history: Vec<Value> = page
                 .into_iter()
                 .map(|(height, txid)| json!({ "height": height, "txid": hex::encode(txid) }))
                 .collect();
             let balance = state.store.balance_of(&addr)?;
-            Ok(json!({ "address": addr_hex, "balance": balance, "history": history }))
+            Ok(json!({
+                "address": addr_hex,
+                "balance": balance,
+                "history": history,
+                "order": "newest first",
+                "next_before": next_before,
+            }))
         }
         "getchainstats" => {
             let tip = state.store.tip()?;
@@ -573,6 +586,18 @@ fn is_write_method(method: &str) -> bool {
     matches!(method, "sendrawtx" | "submitjobpayload" | "putblob")
 }
 
+/// Parse an address-history cursor, `height:txid` (txid in hex).
+fn parse_history_cursor(cursor: &str) -> Result<(u64, Hash)> {
+    let (height, txid) = cursor
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("cursor must be height:txid"))?;
+    let height: u64 = height.parse()?;
+    let txid: Hash = hex::decode(txid)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("cursor txid must be 32 bytes hex"))?;
+    Ok((height, txid))
+}
+
 /// Multiply-adds in one attempt (`dim^3`): one PRLT H is one INT8 MAC
 /// (HARDWARE_COMPATIBILITY.md section 1).
 const MACS_PER_ATTEMPT: u128 = (consensus::POUW_MATRIX_DIM as u128).pow(3);
@@ -599,6 +624,16 @@ fn realized_attempts_per_sec(headers: &[BlockHeader]) -> (u128, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_history_cursor_round_trips() {
+        let txid = [0xabu8; 32];
+        let cursor = format!("{}:{}", 1234, hex::encode(txid));
+        assert_eq!(parse_history_cursor(&cursor).unwrap(), (1234, txid));
+        assert!(parse_history_cursor("1234").is_err());
+        assert!(parse_history_cursor("x:00").is_err());
+        assert!(parse_history_cursor("5:abcd").is_err());
+    }
 
     #[test]
     fn test_realized_rate_uses_work_over_elapsed_time() {
