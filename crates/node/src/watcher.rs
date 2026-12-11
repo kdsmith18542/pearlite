@@ -212,6 +212,23 @@ mod tests {
         txs: Vec<Transaction>,
         miner_addr: utxo::Hash,
     ) {
+        mine_block_in_mode(
+            state,
+            backend,
+            txs,
+            miner_addr,
+            consensus::PouwMode::FallbackGemm,
+        )
+        .unwrap();
+    }
+
+    fn mine_block_in_mode(
+        state: &NodeState,
+        backend: &ComputeBackend,
+        txs: Vec<Transaction>,
+        miner_addr: utxo::Hash,
+        mode: consensus::PouwMode,
+    ) -> anyhow::Result<()> {
         let (tip_h, tip_hash, _) = state.store.tip().unwrap().unwrap();
         let height = tip_h + 1;
         let target = state.next_difficulty_target().unwrap();
@@ -233,16 +250,112 @@ mod tests {
                 merkle_root,
                 timestamp: 1_700_000_000 + height,
                 difficulty_target: target,
-                mode: consensus::PouwMode::FallbackGemm,
+                mode,
                 matrix_dim: consensus::POUW_MATRIX_DIM,
                 accept_target: None,
                 nonce_start: 0,
             },
         );
-        state
-            .store
-            .commit_block(&Block { header, txs: all })
+        state.store.commit_block(&Block { header, txs: all })
+    }
+
+    /// The claim solo miners and the pool put in their blocks: valid against
+    /// consensus re-execution, bonded to the claiming key, and mined in the
+    /// `PaidJob` mode the pool derives from its template.
+    #[test]
+    fn test_built_job_claim_is_accepted_and_bonds_the_claimer() {
+        let dir = std::env::temp_dir().join(format!("pearlite_built_claim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+        let backend = ComputeBackend::new_auto();
+        let buyer = SigningKey::generate();
+        let pool = SigningKey::generate();
+        let buyer_addr = buyer.address();
+
+        let state = NodeState::new(store, blobs, 60);
+        state.store.set_coinbase_bond_required(false).unwrap();
+        state.ensure_genesis(buyer_addr).unwrap();
+        mine_block(&state, &backend, vec![], buyer_addr);
+        mine_block(&state, &backend, vec![], buyer_addr);
+
+        let payload = ComputeJobPayload {
+            dim: 4,
+            layers: 2,
+            weights_a: (0..16).map(|v| v as i8 - 8).collect(),
+            input_b: (0..16).map(|v| 8 - v as i8).collect(),
+        };
+        let utxos = state.store.load_utxo_set().unwrap();
+        let (funding_op, funding_amount) = utxos
+            .entries
+            .iter()
+            .filter(|(_, out)| matches!(out.lock, OutputLock::PqcHash(h) if h == buyer_addr))
+            .map(|(op, out)| (*op, out.amount))
+            .max_by_key(|(_, amount)| *amount)
             .unwrap();
+        let job_amount = 20_000;
+        let mut escrow = Transaction {
+            kind: TxKind::JobEscrow,
+            inputs: vec![TxInput {
+                prev_out: funding_op,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: vec![],
+            }],
+            outputs: vec![
+                TxOutput {
+                    amount: job_amount,
+                    lock: OutputLock::JobEscrow {
+                        model_hash: payload.model_hash(),
+                        input_hash: payload.input_hash(),
+                        work_units: 32,
+                        expiry_height: 1_000,
+                        buyer_pubkey_hash: buyer_addr,
+                        min_vram_mb: utxo::DEFAULT_MIN_VRAM_MB,
+                    },
+                },
+                TxOutput {
+                    amount: funding_amount - job_amount - 1,
+                    lock: OutputLock::PqcHash(buyer_addr),
+                },
+            ],
+        };
+        escrow.sign_all(
+            &buyer,
+            &utxos.spent_outputs(&escrow).unwrap(),
+            &state.store.chain_id().unwrap(),
+        );
+        mine_block(&state, &backend, vec![escrow.clone()], buyer_addr);
+        state.register_peer_job_payload(payload).unwrap();
+
+        let height = state.store.tip().unwrap().unwrap().0 + 1;
+        let mut utxos = state.store.load_utxo_set().unwrap();
+        let (claim, _fee, mode) = state
+            .build_job_claim(&mut utxos, height, &pool)
+            .expect("an open, paid-for job is claimable");
+        assert_eq!(
+            crate::pool::template_mode(std::slice::from_ref(&claim)),
+            mode
+        );
+        let consensus::PouwMode::PaidJob { job_txid, .. } = mode else {
+            panic!("a claim block is mined in PaidJob mode");
+        };
+        assert_eq!(job_txid, escrow.txid());
+        assert!(matches!(
+            claim.outputs[0].lock,
+            OutputLock::ChallengeLocked { miner_pubkey_hash, unlock_height, .. }
+                if miner_pubkey_hash == pool.address()
+                    && unlock_height == height + utxo::CHALLENGE_WINDOW
+        ));
+        assert_eq!(
+            claim.outputs[0].amount,
+            job_amount - job_amount * 500 / 10_000
+        );
+
+        // Consensus re-executes the claim and checks the PaidJob header against it.
+        mine_block_in_mode(&state, &backend, vec![claim], buyer_addr, mode).unwrap();
+        assert!(state.open_escrows().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

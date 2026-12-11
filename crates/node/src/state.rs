@@ -724,6 +724,65 @@ impl NodeState {
         self.miner_vram_mb.store(mb, Ordering::Relaxed);
     }
 
+    /// A signed `JobClaim` for the first open job this node can run, applied to
+    /// `utxos` at `height`. Returns the claim, its fee and the block's `PaidJob`
+    /// mode, or `None` when there is no job or the claim does not apply. The
+    /// bond is locked to `key`'s address, so solo miners and pools both claim
+    /// with the key that will later spend it. Jobs are bounded
+    /// (`MAX_JOB_DIM`, `MAX_JOB_LAYERS`), so the CPU reference is fast and,
+    /// being what consensus re-executes, cannot disagree with it.
+    pub fn build_job_claim(
+        &self,
+        utxos: &mut UtxoSet,
+        height: u64,
+        key: &utxo::SigningKey,
+    ) -> Option<(Transaction, u64, PouwMode)> {
+        let (op, amount, payload) = self.find_claimable_job()?;
+        let run = match consensus::execute_compute_job_cpu(&payload) {
+            Ok(run) => run,
+            Err(e) => {
+                eprintln!("job claim: payload does not execute, skipping: {e}");
+                return None;
+            }
+        };
+        let mut claim = Transaction {
+            kind: TxKind::JobClaim {
+                output_hash: run.output_hash,
+                layer_roots: run.layer_roots,
+                payload,
+            },
+            inputs: vec![utxo::TxInput {
+                prev_out: op,
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: Vec::new(),
+                signature: Vec::new(),
+            }],
+            outputs: vec![TxOutput {
+                amount: amount.saturating_sub(amount.saturating_mul(500) / 10_000),
+                lock: OutputLock::ChallengeLocked {
+                    miner_pubkey_hash: key.address(),
+                    unlock_height: height + utxo::CHALLENGE_WINDOW,
+                    job_txid: op.txid,
+                    claimed_output_hash: run.output_hash,
+                },
+            }],
+        };
+        let spent = match utxos.spent_outputs(&claim) {
+            Ok(spent) => spent,
+            Err(e) => {
+                eprintln!("job claim: escrow input missing, skipping: {e}");
+                return None;
+            }
+        };
+        claim.sign_all(key, &spent, &utxos.chain_id);
+        let fee = utxos.apply_tx(&claim, height, 0).ok()?;
+        let mode = PouwMode::PaidJob {
+            job_txid: op.txid,
+            output_hash: run.output_hash,
+        };
+        Some((claim, fee, mode))
+    }
+
     pub fn find_claimable_job(&self) -> Option<(OutPoint, u64, ComputeJobPayload)> {
         let escrows = self.open_escrows().ok()?;
         let budget = self.miner_vram_mb.load(Ordering::Relaxed);

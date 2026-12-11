@@ -117,6 +117,7 @@ Each block header commits to:
 * Sync uses block locators. Replies are capped at 2,000 blocks and 8 MiB. A competing fork is buffered only after each block passes full work at the difficulty the chain rule requires, then applied as one reorg if it has more total work.
 * The Stratum-PRLT pool pushes a new work template to every worker within 2 s of any tip change (its own block, a peer's block or a reorg), and the worker switches to it at once, so nobody hashes stale work. A quiet connection gets a `Ping` every 60 s, answered with `Pong`, which keeps it and any NAT mapping alive; writes time out after 30 s and a worker silent for 15 min is dropped.
 * The Stratum-PRLT pool records each found block with the shares that earned it. `pool-payout` pays each block's reward to its own shares once the 720-block lock ends, keeps credits below the minimum as change, and records every payout before sending it so a halted run can never pay twice.
+* The Stratum-PRLT pool claims open paid jobs like a solo miner: it runs the job on the CPU reference, puts its signed `JobClaim` in the work template and tells workers to mine in `PaidJob` mode. The claim bond is locked to the pool address and paid to the block's shares once it unlocks.
 
 ## 5. Tokenomics
 * **Target Block Time:** `60s`, fixed by consensus (`TARGET_BLOCK_TIME_SECS`).

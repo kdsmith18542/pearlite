@@ -11,7 +11,7 @@ use consensus::{
     verify_pouw_certificate, Block, PouwMode, MEDIAN_TIME_PAST_WINDOW, POUW_MATRIX_DIM,
     TARGET_BLOCK_TIME_SECS,
 };
-use pouw_miner::{execute_compute_job, mine_header, run_benchmark, ComputeBackend, MineParams};
+use pouw_miner::{mine_header, run_benchmark, ComputeBackend, MineParams};
 use state::{Network, NodeState, P2pMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -520,48 +520,12 @@ fn main() -> Result<()> {
                         );
 
                         let mut mode = PouwMode::FallbackGemm;
-                        if let Some((op, amount, payload)) = st.find_claimable_job() {
-                            let (output_hash, _, layer_roots) =
-                                execute_compute_job(&backend, &payload);
-                            let mut claim_tx = Transaction {
-                                kind: TxKind::JobClaim {
-                                    output_hash,
-                                    layer_roots,
-                                    payload,
-                                },
-                                inputs: vec![TxInput {
-                                    prev_out: op,
-                                    sig_type: utxo::SigType::MlDsa44,
-                                    pubkey: Vec::new(),
-                                    signature: Vec::new(),
-                                }],
-                                outputs: vec![TxOutput {
-                                    amount: amount
-                                        .saturating_sub(amount.saturating_mul(500) / 10_000),
-                                    lock: OutputLock::ChallengeLocked {
-                                        miner_pubkey_hash: miner_addr,
-                                        unlock_height: height + CHALLENGE_WINDOW,
-                                        job_txid: op.txid,
-                                        claimed_output_hash: output_hash,
-                                    },
-                                }],
-                            };
-                            match utxos.spent_outputs(&claim_tx) {
-                                Ok(spent) => {
-                                    claim_tx.sign_all(&node_key, &spent, &utxos.chain_id);
-                                    if let Ok(claim_fee) = utxos.apply_tx(&claim_tx, height, 0) {
-                                        fees = fees.saturating_add(claim_fee);
-                                        mode = PouwMode::PaidJob {
-                                            job_txid: op.txid,
-                                            output_hash,
-                                        };
-                                        included.push(claim_tx);
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("mining: claim input missing, skipping PaidJob: {e}");
-                                }
-                            }
+                        if let Some((claim, claim_fee, paid)) =
+                            st.build_job_claim(&mut utxos, height, &node_key)
+                        {
+                            fees = fees.saturating_add(claim_fee);
+                            mode = paid;
+                            included.push(claim);
                         }
 
                         let mut txs = vec![Transaction {
@@ -649,14 +613,8 @@ fn main() -> Result<()> {
                 if let Some(addr) = public_rpc {
                     rpc::start_public_rpc(addr, Arc::clone(&state)).await?;
                 }
-                pool::start_pool_server(
-                    listen,
-                    Arc::clone(&state),
-                    pool_addr,
-                    shares_path,
-                    pool_fee_bps,
-                )
-                .await?;
+                pool::start_pool_server(listen, Arc::clone(&state), key, shares_path, pool_fee_bps)
+                    .await?;
                 tokio::signal::ctrl_c().await?;
                 Ok::<(), anyhow::Error>(())
             })?;

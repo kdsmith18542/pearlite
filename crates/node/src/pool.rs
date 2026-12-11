@@ -495,6 +495,20 @@ pub fn verify_share(header: &BlockHeader, share_target: &Hash) -> Result<Hash> {
     Ok(work_hash)
 }
 
+/// The PoUW mode a template's block must be mined in: `PaidJob` when it
+/// carries the pool's job claim, `FallbackGemm` otherwise.
+pub fn template_mode(txs: &[Transaction]) -> PouwMode {
+    txs.iter()
+        .find_map(|tx| match &tx.kind {
+            TxKind::JobClaim { output_hash, .. } => tx.inputs.first().map(|i| PouwMode::PaidJob {
+                job_txid: i.prev_out.txid,
+                output_hash: *output_hash,
+            }),
+            _ => None,
+        })
+        .unwrap_or(PouwMode::FallbackGemm)
+}
+
 type TemplateReply = (String, Vec<Transaction>, Hash, u64, Hash, Hash, u64);
 
 pub fn make_share_target(network_target: &Hash) -> Hash {
@@ -536,11 +550,13 @@ fn template_timestamp(recent: &[BlockHeader], now: u64) -> u64 {
 pub async fn start_pool_server(
     listen_addr: String,
     state: Arc<NodeState>,
-    pool_addr: Hash,
+    pool_key: SigningKey,
     shares_path: PathBuf,
     pool_fee_bps: Option<u64>,
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
+    // Signs the pool's job claims; the claim bond is locked to the pool address.
+    let pool_key = Arc::new(pool_key);
     let mut loaded = PoolAccounting::load(&shares_path);
     if loaded.round_start.is_none() {
         // Upgrade from cumulative accounting: blocks found so far are split by
@@ -595,9 +611,10 @@ pub async fn start_pool_server(
             let acc = Arc::clone(&accounting);
             let shares = shares_path.clone();
             let seen = Arc::clone(&seen_shares);
+            let key = Arc::clone(&pool_key);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_worker(stream, st, acc, pool_addr, shares, seen).await;
+                let _ = handle_worker(stream, st, acc, key, shares, seen).await;
             });
         }
     });
@@ -609,10 +626,11 @@ async fn handle_worker(
     stream: AsyncTcpStream,
     state: Arc<NodeState>,
     accounting: Arc<Mutex<PoolAccounting>>,
-    pool_addr: Hash,
+    pool_key: Arc<SigningKey>,
     shares_path: PathBuf,
     seen_shares: SeenShares,
 ) -> Result<()> {
+    let pool_addr = pool_key.address();
     let (reader, mut writer) = stream.into_split();
     // Cancel-safe reads: dedicated task owns the BufReader and passes whole
     // lines over a channel. A timeout on `recv` never cancels a partial read,
@@ -648,7 +666,7 @@ async fn handle_worker(
                     difficulty_target: *cached_target,
                     share_target: make_share_target(cached_target),
                     matrix_dim: POUW_MATRIX_DIM,
-                    mode: PouwMode::FallbackGemm,
+                    mode: template_mode(cached_txs),
                 };
                 let merkle_root = compute_merkle_root(cached_txs);
                 let line = serde_json::to_string(&msg).ok()?;
@@ -673,8 +691,17 @@ async fn handle_worker(
             return None;
         };
         // Respect every consensus block limit, or the found block is rejected.
-        let (included, fees) =
-            state.select_template_txs(&mut utxos, height, 0, crate::state::TEMPLATE_RESERVED_BYTES);
+        // One job slot and room for the claim stay free for the pool's own claim.
+        let (mut included, mut fees) = state.select_template_txs(
+            &mut utxos,
+            height,
+            1,
+            crate::state::TEMPLATE_RESERVED_BYTES + crate::state::TEMPLATE_CLAIM_RESERVED_BYTES,
+        );
+        if let Some((claim, claim_fee, _)) = state.build_job_claim(&mut utxos, height, &pool_key) {
+            fees = fees.saturating_add(claim_fee);
+            included.push(claim);
+        }
 
         let cb = Transaction {
             kind: TxKind::Coinbase { height },
@@ -709,7 +736,7 @@ async fn handle_worker(
             difficulty_target: network_target,
             share_target,
             matrix_dim: POUW_MATRIX_DIM,
-            mode: PouwMode::FallbackGemm,
+            mode: template_mode(&txs),
         };
         let line = serde_json::to_string(&msg).ok()?;
         Some((
@@ -812,7 +839,7 @@ async fn handle_worker(
                     || header.merkle_root != tmpl_merkle
                     || header.timestamp != tmpl_ts
                     || header.difficulty_target != tmpl_target
-                    || !matches!(header.pouw_cert.mode, PouwMode::FallbackGemm)
+                    || header.pouw_cert.mode != template_mode(&current_txs)
                 {
                     let res = {
                         let acc = accounting.lock().unwrap();
@@ -1452,31 +1479,47 @@ fn fetch_block(rpc: &str, height: u64) -> Result<(String, Vec<Transaction>)> {
     Ok((hash, txs))
 }
 
-/// The pool's block reward outputs in a block's coinbase.
+/// What a pool block pays the pool: its block reward and, when the block
+/// carries the pool's job claim, the claim bond. Both unlock `CHALLENGE_WINDOW`
+/// blocks after the block, so they mature with the round.
 fn pool_rewards(txs: &[Transaction], pool_addr: Hash) -> Vec<(utxo::OutPoint, TxOutput)> {
-    let Some(cb) = txs
+    if !txs
         .first()
-        .filter(|t| matches!(t.kind, TxKind::Coinbase { .. }))
-    else {
+        .is_some_and(|t| matches!(t.kind, TxKind::Coinbase { .. }))
+    {
         return Vec::new();
-    };
-    let txid = cb.txid();
-    cb.outputs
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| {
-            matches!(o.lock, OutputLock::BlockReward { miner_pubkey_hash, .. } if miner_pubkey_hash == pool_addr)
-        })
-        .map(|(vout, o)| {
-            (
-                utxo::OutPoint {
-                    txid,
-                    vout: vout as u32,
-                },
-                o.clone(),
-            )
-        })
-        .collect()
+    }
+    let mut found = Vec::new();
+    for tx in txs {
+        let txid = tx.txid();
+        for (vout, o) in tx.outputs.iter().enumerate() {
+            let ours = match (&tx.kind, &o.lock) {
+                (
+                    TxKind::Coinbase { .. },
+                    OutputLock::BlockReward {
+                        miner_pubkey_hash, ..
+                    },
+                )
+                | (
+                    TxKind::JobClaim { .. },
+                    OutputLock::ChallengeLocked {
+                        miner_pubkey_hash, ..
+                    },
+                ) => *miner_pubkey_hash == pool_addr,
+                _ => false,
+            };
+            if ours {
+                found.push((
+                    utxo::OutPoint {
+                        txid,
+                        vout: vout as u32,
+                    },
+                    o.clone(),
+                ));
+            }
+        }
+    }
+    found
 }
 
 fn read_rounds(shares_path: &Path) -> Result<Vec<RoundRecord>> {
@@ -2013,6 +2056,54 @@ mod tests {
     }
 
     #[test]
+    fn test_pool_rewards_include_the_pools_claim_bond() {
+        let pool = [7u8; 32];
+        let cb = Transaction {
+            kind: TxKind::Coinbase { height: 10 },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 500,
+                lock: OutputLock::BlockReward {
+                    miner_pubkey_hash: pool,
+                    unlock_height: 10 + CHALLENGE_WINDOW,
+                    block_height: 10,
+                },
+            }],
+        };
+        let bond = |who: Hash| OutputLock::ChallengeLocked {
+            miner_pubkey_hash: who,
+            unlock_height: 10 + CHALLENGE_WINDOW,
+            job_txid: [1u8; 32],
+            claimed_output_hash: [2u8; 32],
+        };
+        let claim = Transaction {
+            kind: TxKind::JobClaim {
+                output_hash: [2u8; 32],
+                layer_roots: vec![[2u8; 32]],
+                payload: utxo::ComputeJobPayload {
+                    dim: 4,
+                    layers: 1,
+                    weights_a: vec![0; 16],
+                    input_b: vec![0; 16],
+                },
+            },
+            inputs: vec![],
+            outputs: vec![TxOutput {
+                amount: 95,
+                lock: bond(pool),
+            }],
+        };
+        let mut foreign = claim.clone();
+        foreign.outputs[0].lock = bond([8u8; 32]);
+        let found = pool_rewards(&[cb, claim.clone(), foreign], pool);
+        let amounts: Vec<u64> = found.iter().map(|(_, o)| o.amount).collect();
+        assert_eq!(amounts, vec![500, 95]);
+        assert_eq!(found[1].0.txid, claim.txid());
+        // A block without a coinbase is not a pool block.
+        assert!(pool_rewards(&[claim], pool).is_empty());
+    }
+
+    #[test]
     fn test_round_shares_are_the_difference_since_the_last_block() {
         let start: HashMap<String, u64> = [("aa".to_string(), 5)].into_iter().collect();
         let now: HashMap<String, u64> = [("aa".to_string(), 8), ("bb".to_string(), 2)]
@@ -2301,7 +2392,7 @@ mod tests {
         start_pool_server(
             listen.clone(),
             Arc::clone(&state),
-            [2u8; 32],
+            SigningKey::generate(),
             dir.join("chain.pool.shares.json"),
             None,
         )
