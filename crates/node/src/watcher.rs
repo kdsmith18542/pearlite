@@ -17,10 +17,18 @@ pub fn start_challenge_watcher(state: Arc<NodeState>, verifier_key: SigningKey) 
         let mut checked_blocks: HashSet<utxo::Hash> = HashSet::new();
         // Claim outputs verified honest, so each is re-executed once, not every tick.
         let mut checked_claims: HashSet<Hash> = HashSet::new();
+        // Whether the "cannot afford a bond" warning was already printed, so a
+        // permanently unfunded verifier logs once instead of every tick.
+        let mut bond_warned = false;
         loop {
             interval.tick().await;
 
-            for challenge in detect_fraudulent_claims(&state, &verifier_key, &mut checked_claims) {
+            for challenge in detect_fraudulent_claims(
+                &state,
+                &verifier_key,
+                &mut checked_claims,
+                &mut bond_warned,
+            ) {
                 let txid = challenge.txid();
                 match state.add_verified_job_challenge(challenge) {
                     Ok(_) => println!(
@@ -114,6 +122,7 @@ pub fn detect_fraudulent_claims(
     state: &NodeState,
     verifier_key: &SigningKey,
     checked: &mut HashSet<Hash>,
+    bond_warned: &mut bool,
 ) -> Vec<Transaction> {
     let verifier_addr = verifier_key.address();
     let Ok(Some((tip_h, _, _))) = state.store.tip() else {
@@ -130,6 +139,7 @@ pub fn detect_fraudulent_claims(
     });
 
     let mut challenges = Vec::new();
+    let mut unexpired_claims = 0usize;
     for (op, out) in &utxos.entries {
         let OutputLock::ChallengeLocked {
             unlock_height,
@@ -142,6 +152,7 @@ pub fn detect_fraudulent_claims(
         if tip_h >= *unlock_height {
             continue;
         }
+        unexpired_claims += 1;
         let Some((bond_op, bond_out)) = bond.clone() else {
             continue;
         };
@@ -211,6 +222,18 @@ pub fn detect_fraudulent_claims(
         };
         challenge.sign_all(verifier_key, &[out.clone(), bond_out], &utxos.chain_id);
         challenges.push(challenge);
+    }
+    // Say why nothing is being challenged: a verifier without a spendable bond
+    // used to sit silent while work went unreported.
+    if bond.is_some() {
+        *bond_warned = false;
+    } else if unexpired_claims > 0 && !*bond_warned {
+        eprintln!(
+            "ChallengeWatcher: {unexpired_claims} claim(s) to audit but {} holds no spendable {} nacre bond; fund it to police paid work",
+            hex::encode(verifier_addr),
+            MIN_CHALLENGE_BOND
+        );
+        *bond_warned = true;
     }
     challenges
 }
@@ -678,7 +701,9 @@ mod tests {
 
         // Only the dishonest claim is challenged.
         let mut checked_claims = HashSet::new();
-        let challenges = detect_fraudulent_claims(&state, &verifier, &mut checked_claims);
+        let mut bond_warned = false;
+        let challenges =
+            detect_fraudulent_claims(&state, &verifier, &mut checked_claims, &mut bond_warned);
         assert_eq!(challenges.len(), 1, "expected exactly one fraud proof");
         state
             .add_verified_job_challenge(challenges[0].clone())

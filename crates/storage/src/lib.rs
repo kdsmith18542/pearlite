@@ -565,7 +565,11 @@ impl ChainStore {
         for entry in table.range::<&[u8]>(start.as_slice()..=end.as_slice())? {
             let (k, v) = entry?;
             if k.value().len() == 68 {
-                total = total.saturating_add(u64::from_le_bytes(*v.value()));
+                // Fail closed: a saturating sum would report a plausible balance
+                // for an index that has already diverged.
+                total = total
+                    .checked_add(u64::from_le_bytes(*v.value()))
+                    .ok_or_else(|| anyhow::anyhow!("address balance overflows u64"))?;
             }
         }
         Ok(total)
@@ -580,17 +584,27 @@ impl ChainStore {
         for (_, out) in utxos {
             match &out.lock {
                 OutputLock::PqcHash(_) | OutputLock::PubKeyHash(_) => {
-                    spendable = spendable.saturating_add(out.amount);
+                    spendable = spendable
+                        .checked_add(out.amount)
+                        .ok_or_else(|| anyhow::anyhow!("spendable balance overflows u64"))?;
                 }
                 OutputLock::BlockReward { unlock_height, .. }
                 | OutputLock::ChallengeLocked { unlock_height, .. } => {
                     if height >= *unlock_height {
-                        spendable = spendable.saturating_add(out.amount);
+                        spendable = spendable
+                            .checked_add(out.amount)
+                            .ok_or_else(|| anyhow::anyhow!("spendable balance overflows u64"))?;
                     } else {
-                        locked = locked.saturating_add(out.amount);
+                        locked = locked
+                            .checked_add(out.amount)
+                            .ok_or_else(|| anyhow::anyhow!("locked balance overflows u64"))?;
                     }
                 }
-                OutputLock::JobEscrow { .. } => locked = locked.saturating_add(out.amount),
+                OutputLock::JobEscrow { .. } => {
+                    locked = locked
+                        .checked_add(out.amount)
+                        .ok_or_else(|| anyhow::anyhow!("locked balance overflows u64"))?;
+                }
             }
         }
         Ok((spendable, locked))
@@ -1092,9 +1106,7 @@ impl ChainStore {
                 }
             }
             let spent_outputs: Vec<(OutPoint, TxOutput)> = spent_map.into_iter().collect();
-            let spent_sum: u64 = spent_outputs
-                .iter()
-                .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
+            let spent_sum = sum_output_amounts(&spent_outputs)?;
 
             apply_block_txs(
                 utxos,
@@ -1129,21 +1141,44 @@ impl ChainStore {
                 return Err(e);
             }
         };
-        let created_sum: u64 = created_outputs
-            .iter()
-            .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
+        let created_sum = sum_output_amounts(&created_outputs)?;
         let created_count = created_outputs.len() as i64;
         let spent_count = spent_outputs.len() as i64;
 
+        // Accounting fails closed. A saturating sum or a clamped count would keep
+        // reporting a plausible supply and UTXO count after the index diverged,
+        // which is exactly when an operator needs to hear about it.
         let (old_supply, old_count) = self.utxo_totals()?;
         let new_supply = old_supply
-            .saturating_add(created_sum)
-            .saturating_sub(spent_sum);
-        let new_count = (old_count as i64 + created_count - spent_count).max(0) as u64;
+            .checked_add(created_sum)
+            .and_then(|supply| supply.checked_sub(spent_sum))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "supply accounting diverged at block #{}: {old_supply} + {created_sum} - {spent_sum}",
+                    block.header.height
+                )
+            })?;
+        let count_delta = match old_count as i64 + created_count - spent_count {
+            delta if delta >= 0 => delta as u64,
+            delta => {
+                anyhow::bail!(
+                    "utxo count accounting diverged at block #{}: {old_count} outputs, delta {delta}",
+                    block.header.height
+                )
+            }
+        };
+        let new_count = count_delta;
 
         let block_bytes = bincode::serialize(block)?;
         let block_hash = block.header.block_hash();
-        let new_work = current_work.saturating_add(block_work(&block.header));
+        let new_work = current_work
+            .checked_add(block_work(&block.header))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "total work overflows u128 at block #{}",
+                    block.header.height
+                )
+            })?;
 
         let w = self.db.begin_write()?;
         {
@@ -1608,6 +1643,15 @@ pub fn verify_job_claim(claim: &Transaction, utxos: &UtxoSet) -> Result<()> {
         "job claim layer commitments do not match re-execution"
     );
     Ok(())
+}
+
+/// Sum the amounts of a set of outputs, failing instead of saturating: a value
+/// that does not fit means the block (or the index) is already wrong.
+fn sum_output_amounts(outputs: &[(OutPoint, TxOutput)]) -> Result<u64> {
+    outputs.iter().try_fold(0u64, |acc, (_, out)| {
+        acc.checked_add(out.amount)
+            .ok_or_else(|| anyhow::anyhow!("block output amounts overflow u64"))
+    })
 }
 
 fn apply_block_txs(
@@ -3142,5 +3186,26 @@ mod tests {
         assert_eq!(store.tip().unwrap().unwrap().0, 0);
 
         let _ = std::fs::remove_file(&path);
+    }
+    /// Accounting fails closed: a value that does not fit means the block or the
+    /// index is already wrong, so it must be an error, not a saturated number.
+    #[test]
+    fn test_amount_sums_fail_closed() {
+        let out = |amount: u64| {
+            (
+                OutPoint {
+                    txid: [0u8; 32],
+                    vout: 0,
+                },
+                TxOutput {
+                    amount,
+                    lock: OutputLock::PqcHash([0u8; 32]),
+                },
+            )
+        };
+        assert_eq!(sum_output_amounts(&[]).unwrap(), 0);
+        assert_eq!(sum_output_amounts(&[out(1), out(2)]).unwrap(), 3);
+        assert!(sum_output_amounts(&[out(u64::MAX), out(1)]).is_err());
+        assert_eq!(sum_output_amounts(&[out(u64::MAX)]).unwrap(), u64::MAX);
     }
 }
