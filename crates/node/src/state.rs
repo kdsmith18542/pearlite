@@ -491,6 +491,11 @@ impl NodeState {
         };
         let height = tip_height + 1;
 
+        // Prove a fraud proof before taking the mempool locks: re-executing a
+        // challenged block or claim is far more work than the bookkeeping below,
+        // and templates need those locks to build a block.
+        let fraud = self.fraud_verdict(&tx)?;
+
         let mut pool = self.mempool.lock().unwrap_or_else(|e| e.into_inner());
         if self
             .mempool_meta
@@ -539,7 +544,6 @@ impl NodeState {
             })
             .collect();
         // `apply_tx_with_fraud` only mutates the set after every check passes.
-        let fraud = self.fraud_verdict(&tx)?;
         let outcome = view.apply_tx_with_fraud(&tx, height, 0, fraud)?;
         let paid = outcome.fee.saturating_add(outcome.burned);
         let is_fraud_proof = matches!(
