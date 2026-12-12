@@ -1751,7 +1751,7 @@ mod tests {
         let err = utxos.apply_tx(&bad, 4, 0).unwrap_err().to_string();
         assert!(err.contains("ML-DSA"), "unexpected error: {err}");
 
-        // Legacy Ed25519 is rejected from genesis (sunset height 0).
+        // Legacy Ed25519 outputs are refused from the sunset height (1) onward.
         let legacy = Ed25519SigningKey::generate(&mut rand::rngs::OsRng);
         let legacy_cb = Transaction {
             kind: TxKind::Coinbase { height: 2 },

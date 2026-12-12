@@ -348,6 +348,17 @@ pub fn compute_spot_check_dot(a: &[i8], b: &[i8], dim: u32, row: u32, col: u32) 
 /// Used for pool share validation, where a share must be a genuine PoUW output
 /// but need not meet the network difficulty.
 pub fn verify_pouw_work(header: &BlockHeader) -> Result<Hash> {
+    let work_hash = verify_certificate_shape_and_work_hash(header)?;
+    let seed = header.work_seed();
+    let (a, b) = generate_matrices(&seed, header.pouw_cert.matrix_dim);
+    verify_spot_checks(header, &seed, &a, &b)?;
+    Ok(work_hash)
+}
+
+/// Shape checks and the `work_hash` recomputation, shared by every entry point.
+/// This part needs no matrices, so a full verification can run it first and then
+/// generate one matrix pair for both the spot checks and the commitment.
+fn verify_certificate_shape_and_work_hash(header: &BlockHeader) -> Result<Hash> {
     let cert = &header.pouw_cert;
     ensure!(
         cert.matrix_dim == POUW_MATRIX_DIM,
@@ -365,14 +376,18 @@ pub fn verify_pouw_work(header: &BlockHeader) -> Result<Hash> {
     let seed = header.work_seed();
     let expected_work_hash = compute_work_hash(&seed, &cert.output_commitment);
     ensure!(cert.work_hash == expected_work_hash, "work_hash mismatch");
+    Ok(expected_work_hash)
+}
 
+/// The spot-check half of verification, with the matrices already generated.
+fn verify_spot_checks(header: &BlockHeader, seed: &Hash, a: &[i8], b: &[i8]) -> Result<()> {
+    let cert = &header.pouw_cert;
     let expected_indices = derive_spot_check_indices(
-        &seed,
+        seed,
         &cert.output_commitment,
         cert.matrix_dim,
         SPOT_CHECK_COUNT,
     );
-    let (a, b) = generate_matrices(&seed, cert.matrix_dim);
 
     for (i, (er, ec)) in expected_indices.into_iter().enumerate() {
         let sc = &cert.spot_checks[i];
@@ -380,15 +395,14 @@ pub fn verify_pouw_work(header: &BlockHeader) -> Result<Hash> {
             sc.row == er && sc.col == ec,
             "spot check index mismatch at {i}"
         );
-        let expected_val = compute_spot_check_dot(&a, &b, cert.matrix_dim, er, ec);
+        let expected_val = compute_spot_check_dot(a, b, cert.matrix_dim, er, ec);
         ensure!(
             sc.value == expected_val,
             "spot check value mismatch at ({er}, {ec}): got {}, expected {expected_val}",
             sc.value
         );
     }
-
-    Ok(expected_work_hash)
+    Ok(())
 }
 
 /// Verify a block header's PoUW certificate in O(N * SPOT_CHECK_COUNT) time.
@@ -442,31 +456,56 @@ pub fn commitment_is_forged(header: &BlockHeader) -> Result<bool> {
         "matrix_dim must be {POUW_MATRIX_DIM}, got {dim}"
     );
     let (a, b) = generate_matrices(&seed, dim);
-    let output = gemm_full_cpu(&a, &b, dim);
-    Ok(hash_i32s(&output) != header.pouw_cert.output_commitment)
+    Ok(!commitment_matches(
+        &a,
+        &b,
+        dim,
+        &header.pouw_cert.output_commitment,
+    ))
+}
+
+/// Re-execute the full GEMM on generated matrices and compare its hash with a
+/// claimed commitment.
+fn commitment_matches(a: &[i8], b: &[i8], dim: u32, commitment: &Hash) -> bool {
+    let output = gemm_full_cpu(a, b, dim);
+    hash_i32s(&output) == *commitment
+}
+
+/// Full verification of a header whose shape and `work_hash` already checked out.
+///
+/// One matrix pair serves both halves: the spot checks and the commitment
+/// re-execution used to generate it separately, doubling the XOF cost of every
+/// full verification.
+fn verify_full_with_one_matrix_pair(header: &BlockHeader) -> Result<()> {
+    let seed = header.work_seed();
+    let cert = &header.pouw_cert;
+    let (a, b) = generate_matrices(&seed, cert.matrix_dim);
+    verify_spot_checks(header, &seed, &a, &b)?;
+    ensure!(
+        commitment_matches(&a, &b, cert.matrix_dim, &cert.output_commitment),
+        "full GEMM commitment mismatch at height {}",
+        header.height
+    );
+    Ok(())
 }
 
 /// Full work verification without the network difficulty check. Used by pools:
 /// a share must be a genuine full GEMM under the easier share target.
 pub fn verify_pouw_full_work(header: &BlockHeader) -> Result<Hash> {
-    let work_hash = verify_pouw_work(header)?;
-    ensure!(
-        !commitment_is_forged(header)?,
-        "full GEMM commitment mismatch at height {}",
-        header.height
-    );
+    let work_hash = verify_certificate_shape_and_work_hash(header)?;
+    verify_full_with_one_matrix_pair(header)?;
     Ok(work_hash)
 }
 
 /// Full consensus verification: re-execute the entire GEMM and compare the output
 /// commitment, then apply the normal certificate and difficulty checks.
 pub fn verify_pouw_full(header: &BlockHeader) -> Result<()> {
-    verify_pouw_certificate(header)?;
+    let work_hash = verify_certificate_shape_and_work_hash(header)?;
     ensure!(
-        !commitment_is_forged(header)?,
-        "full GEMM commitment mismatch at height {}",
-        header.height
+        work_hash <= header.difficulty_target,
+        "work_hash does not meet difficulty target"
     );
+    verify_full_with_one_matrix_pair(header)?;
     Ok(())
 }
 

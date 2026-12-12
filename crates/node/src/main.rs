@@ -81,8 +81,11 @@ enum Commands {
         /// Worker VRAM budget in MB; paid jobs declaring more are skipped.
         #[arg(long, default_value_t = utxo::DEFAULT_MIN_VRAM_MB)]
         vram_mb: u64,
-        /// Chain identity. Testnet/devnet get a distinct genesis hash.
-        #[arg(long, value_enum, default_value = "mainnet")]
+        /// Chain identity. Testnet/devnet get a distinct genesis hash. Defaults
+        /// to testnet until the mainnet genesis is frozen; every operator guide
+        /// uses testnet, and a node refuses a data directory from another
+        /// network, so a mismatch is loud.
+        #[arg(long, value_enum, default_value = "testnet")]
         network: Network,
     },
     /// Run a Stratum-PRLT pool server that hands out work templates and tracks worker shares.
@@ -110,8 +113,11 @@ enum Commands {
         /// Path to the pool's secret key file (default: next to the chain data).
         #[arg(long)]
         pool_key: Option<String>,
-        /// Chain identity. Testnet/devnet get a distinct genesis hash.
-        #[arg(long, value_enum, default_value = "mainnet")]
+        /// Chain identity. Testnet/devnet get a distinct genesis hash. Defaults
+        /// to testnet until the mainnet genesis is frozen; every operator guide
+        /// uses testnet, and a node refuses a data directory from another
+        /// network, so a mismatch is loud.
+        #[arg(long, value_enum, default_value = "testnet")]
         network: Network,
         /// Pool fee in basis points, shown on the explorer's Pool page. Display
         /// only: payouts use `pool-payout --pool-fee-bps`, so set the same value.
@@ -219,6 +225,23 @@ fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<
         opts.mode(0o600);
     }
     opts.open(path)?.write_all(contents.as_bytes())
+}
+
+/// Say which chain this process serves. `--network` defaults to testnet until
+/// the mainnet genesis is frozen, and a node refuses a data directory from
+/// another network, so an operator can see the answer instead of inferring it.
+fn announce_network(network: Network) {
+    let genesis = state::genesis_block(network).header.block_hash();
+    println!(
+        "Network: {} | genesis {}",
+        network.name(),
+        hex::encode(genesis)
+    );
+    if matches!(network, Network::Mainnet) {
+        eprintln!(
+            "warning: the mainnet genesis is not frozen yet; the public testnet runs with --network testnet"
+        );
+    }
 }
 
 fn main() -> Result<()> {
@@ -501,6 +524,7 @@ fn main() -> Result<()> {
             state.set_miner_vram_mb(vram_mb);
             state.ensure_genesis_for(network, miner_addr)?;
             state.ensure_production_flags()?;
+            announce_network(network);
 
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
@@ -650,6 +674,7 @@ fn main() -> Result<()> {
             let state = NodeState::new(store, blobs, block_time);
             state.ensure_genesis_for(network, pool_addr)?;
             state.ensure_production_flags()?;
+            announce_network(network);
 
             println!("Pool payout addr: {}", hex::encode(pool_addr));
             let shares_path = data_dir.with_extension("pool.shares.json");

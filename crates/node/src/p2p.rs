@@ -272,19 +272,21 @@ pub(crate) async fn read_line_max<R: AsyncBufReadExt + Unpin>(
     max: usize,
 ) -> std::io::Result<Option<String>> {
     let mut buf: Vec<u8> = Vec::new();
-    let mut limited = reader.take(max as u64 + 1);
+    // Two bytes of headroom so a line whose content is exactly `max` bytes still
+    // fits with its "\r\n"; the limit is applied to the content, not the framing.
+    let mut limited = reader.take(max.saturating_add(2) as u64);
     let n = limited.read_until(b'\n', &mut buf).await?;
     if n == 0 {
         return Ok(None);
+    }
+    while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
+        buf.pop();
     }
     if buf.len() > max {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "p2p message too large",
         ));
-    }
-    while matches!(buf.last(), Some(b'\n') | Some(b'\r')) {
-        buf.pop();
     }
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
@@ -995,6 +997,33 @@ mod tests {
             handle_peer(stream, st, true).await;
         });
         TcpStream::connect(addr).await.unwrap()
+    }
+
+    /// A line whose content is exactly the limit is legal; only the framing bytes
+    /// are extra. The old reader compared the framed length and rejected it.
+    #[tokio::test]
+    async fn test_read_line_accepts_exactly_max_bytes() {
+        let max = 16;
+        let exact = format!("{}\n", "a".repeat(max));
+        let mut r = tokio::io::BufReader::new(exact.as_bytes());
+        assert_eq!(
+            read_line_max(&mut r, max).await.unwrap(),
+            Some("a".repeat(max))
+        );
+
+        let crlf = format!("{}\r\n", "b".repeat(max));
+        let mut r = tokio::io::BufReader::new(crlf.as_bytes());
+        assert_eq!(
+            read_line_max(&mut r, max).await.unwrap(),
+            Some("b".repeat(max))
+        );
+
+        let over = format!("{}\n", "c".repeat(max + 1));
+        let mut r = tokio::io::BufReader::new(over.as_bytes());
+        assert!(read_line_max(&mut r, max).await.is_err());
+
+        let mut r = tokio::io::BufReader::new(&b""[..]);
+        assert_eq!(read_line_max(&mut r, max).await.unwrap(), None);
     }
 
     /// A request that arrives in pieces must survive gossip being sent while it

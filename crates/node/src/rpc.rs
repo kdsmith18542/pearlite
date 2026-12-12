@@ -275,22 +275,8 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         buf.extend_from_slice(&chunk[..n]);
     };
 
-    let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
-    let mut lines = headers.lines();
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
-    let path = parts.next().unwrap_or("/").to_string();
-    let content_length = headers
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length:"))
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_length > MAX_RPC_BODY {
-        anyhow::bail!("request body too large ({content_length} bytes)");
-    }
-
-    while buf.len() < header_end + content_length {
+    let head = parse_request_head(&String::from_utf8_lossy(&buf[..header_end]))?;
+    while buf.len() < header_end + head.content_length {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
@@ -298,16 +284,63 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         buf.extend_from_slice(&chunk[..n]);
     }
 
+    let end = (header_end + head.content_length).min(buf.len());
+    Ok(HttpRequest {
+        method: head.method,
+        path: head.path,
+        body: buf[header_end..end].to_vec(),
+        has_origin: head.has_origin,
+        if_none_match: head.if_none_match,
+    })
+}
+
+/// The parts of a request head the handler needs, parsed from the request line
+/// and headers alone so the framing rules can be tested without a socket.
+struct RequestHead {
+    method: String,
+    path: String,
+    content_length: usize,
+    has_origin: bool,
+    if_none_match: Option<String>,
+}
+
+fn parse_request_head(head: &str) -> Result<RequestHead> {
+    let headers = head.to_ascii_lowercase();
+    let mut lines = headers.lines();
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    // A request line needs both a method and a target. Defaulting to "GET /"
+    // turned a malformed line into a successful page serve.
+    let Some(method) = parts.next() else {
+        anyhow::bail!("request line names no method");
+    };
+    let Some(path) = parts.next() else {
+        anyhow::bail!("request line names no target");
+    };
+    // Chunked bodies are not decoded, and reading `Content-Length` while a proxy
+    // forwards `Transfer-Encoding` would mis-frame the request.
+    anyhow::ensure!(
+        !headers.contains("\r\ntransfer-encoding:"),
+        "Transfer-Encoding is not supported; send a Content-Length body"
+    );
+    let content_length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    anyhow::ensure!(
+        content_length <= MAX_RPC_BODY,
+        "request body too large ({content_length} bytes)"
+    );
     let has_origin = headers.lines().any(|line| line.starts_with("origin:"));
     let if_none_match = headers
         .lines()
         .find_map(|line| line.strip_prefix("if-none-match:"))
         .map(|value| value.trim().to_string());
-    let end = (header_end + content_length).min(buf.len());
-    Ok(HttpRequest {
-        method,
-        path,
-        body: buf[header_end..end].to_vec(),
+    Ok(RequestHead {
+        method: method.to_ascii_uppercase(),
+        path: path.to_string(),
+        content_length,
         has_origin,
         if_none_match,
     })
@@ -344,6 +377,8 @@ async fn handle_http(
     } = match read {
         Ok(req) => req,
         Err(e) => {
+            // Malformed framing is an HTTP error, not a JSON-RPC result: answer
+            // 400 so a proxy or client sees the request itself was wrong.
             let json_body = serde_json::to_string(&RpcResponse {
                 jsonrpc: "2.0",
                 id: Value::Null,
@@ -352,8 +387,8 @@ async fn handle_http(
             })?;
             write_http(
                 &mut stream,
-                200,
-                "OK",
+                400,
+                "Bad Request",
                 CONTENT_JSON,
                 CACHE_WRITE,
                 json_body.as_bytes(),
@@ -1050,6 +1085,39 @@ mod tests {
         assert!(parse_history_cursor("1234").is_err());
         assert!(parse_history_cursor("x:00").is_err());
         assert!(parse_history_cursor("5:abcd").is_err());
+    }
+
+    #[test]
+    fn test_request_head_parsing_rejects_malformed_framing() {
+        let ok = parse_request_head(
+            "POST /rpc HTTP/1.1\r\ncontent-length: 12\r\nif-none-match: \"abc\"\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(ok.method, "POST");
+        assert_eq!(ok.path, "/rpc");
+        assert_eq!(ok.content_length, 12);
+        assert_eq!(ok.if_none_match.as_deref(), Some("\"abc\""));
+        assert!(!ok.has_origin);
+
+        // A request line needs a method and a target.
+        assert!(parse_request_head("GET\r\n\r\n").is_err());
+        assert!(parse_request_head("\r\n\r\n").is_err());
+        // A chunked body is refused instead of being mis-framed.
+        assert!(
+            parse_request_head("POST /rpc HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n").is_err()
+        );
+        // An oversize declared body is refused before it is read.
+        let big = format!(
+            "POST /rpc HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+            MAX_RPC_BODY + 1
+        );
+        assert!(parse_request_head(&big).is_err());
+        // A browser POST is visible to the write gate.
+        assert!(
+            parse_request_head("POST /rpc HTTP/1.1\r\norigin: https://example.test\r\n\r\n")
+                .unwrap()
+                .has_origin
+        );
     }
 
     #[test]
