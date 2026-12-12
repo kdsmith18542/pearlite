@@ -1022,6 +1022,13 @@ impl UtxoSet {
             if matches!(tx.kind, TxKind::JobClaim { .. })
                 && matches!(prev.lock, OutputLock::JobEscrow { .. })
             {
+                // The burn is charged when a job is claimed, not when it is
+                // refunded after expiry: a refund returns the buyer's own
+                // escrow untouched because no work was bought, while a claim
+                // sells finished compute and pays the protocol fee on it. This
+                // is deliberate and bounded (one burn per escrow, since a
+                // claimed escrow leaves the set); `refund-job` documents the
+                // same rule.
                 burned = prev
                     .amount
                     .checked_mul(JOB_FEE_BURN_BPS)

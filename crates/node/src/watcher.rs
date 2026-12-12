@@ -11,8 +11,10 @@ use utxo::{
 pub fn start_challenge_watcher(state: Arc<NodeState>, verifier_key: SigningKey) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
-        // Heights already full-verified, so steady-state work stays near zero.
-        let mut checked_blocks: HashSet<u64> = HashSet::new();
+        // Block hashes already full-verified, so steady-state work stays near zero.
+        // Keyed by hash, not height: a reorg replaces the block at a height and the
+        // replacement must be audited too.
+        let mut checked_blocks: HashSet<utxo::Hash> = HashSet::new();
         // Claim outputs verified honest, so each is re-executed once, not every tick.
         let mut checked_claims: HashSet<Hash> = HashSet::new();
         loop {
@@ -48,7 +50,7 @@ pub fn start_challenge_watcher(state: Arc<NodeState>, verifier_key: SigningKey) 
 pub fn detect_block_challenges(
     state: &NodeState,
     verifier_key: &SigningKey,
-    checked: &mut HashSet<u64>,
+    checked: &mut HashSet<utxo::Hash>,
 ) -> Vec<Transaction> {
     let verifier_addr = verifier_key.address();
     let Ok(Some((tip_h, _, _))) = state.store.tip() else {
@@ -68,15 +70,22 @@ pub fn detect_block_challenges(
         else {
             continue;
         };
-        if tip_h >= unlock_height || checked.contains(&block_height) {
+        if tip_h >= unlock_height {
             continue;
         }
-        checked.insert(block_height);
 
         let Ok(Some(block)) = state.store.get_block(block_height) else {
             continue;
         };
-        if !consensus::commitment_is_forged(&block.header).unwrap_or(false) {
+        let block_hash = block.header.block_hash();
+        if checked.contains(&block_hash) {
+            continue;
+        }
+        let forged = consensus::commitment_is_forged(&block.header).unwrap_or(false);
+        // Recorded only after the audit finished: a transient store error must not
+        // mark a height as checked for the life of the process.
+        checked.insert(block_hash);
+        if !forged {
             continue;
         }
 

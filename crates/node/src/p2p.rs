@@ -94,15 +94,24 @@ fn headers_below(state: &NodeState, below: u64, count: usize) -> Option<Vec<Bloc
 }
 
 /// Header checks a fork block must pass before it is buffered: full work, the
-/// difficulty target the chain rule requires after `context`, and the
-/// median-time-past bound. Without them, blocks with a self-chosen easy target
-/// cost nothing to make and could fill memory.
-fn screen_fork_header(context: &[BlockHeader], header: &BlockHeader) -> bool {
+/// difficulty target the chain rule requires after `context`, the median-time-past
+/// bound, and the same future-drift limit block acceptance applies (a block from
+/// beyond the clock is invalid, so buffering it only wastes memory). Without them,
+/// blocks with a self-chosen easy target cost nothing to make.
+fn screen_fork_header(context: &[BlockHeader], header: &BlockHeader, now: u64) -> bool {
     let expected =
         consensus::retarget_difficulty_target(context, consensus::TARGET_BLOCK_TIME_SECS);
     header.difficulty_target == expected
         && header.timestamp > consensus::median_time_past(context).unwrap_or(0)
+        && header.timestamp <= now.saturating_add(consensus::MAX_FUTURE_DRIFT_SECS)
         && consensus::verify_pouw_full(header).is_ok()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn locator_request(state: &NodeState) -> Option<String> {
@@ -214,6 +223,7 @@ pub(crate) fn handle_blocks_chunk(
         Some(last) => (last.header.height + 1, last.header.block_hash()),
         None => (first.header.height, first.header.prev_hash),
     };
+    let now = now_secs();
     for blk in &blocks {
         // Heights and prev links must be contiguous inside one chunk too: only the
         // first block was previously checked, so a peer could glue unrelated blocks
@@ -223,7 +233,14 @@ pub(crate) fn handle_blocks_chunk(
             *buf = SyncBuffer::default();
             return None;
         }
-        if blk.header.height > 0 && !screen_fork_header(&buf.context, &blk.header) {
+        // A fork chunk can never legitimately contain height 0: every node creates
+        // its own genesis at startup and the handshake pins which one, so a block
+        // claiming height 0 in a fork is a different chain.
+        if blk.header.height == 0 {
+            *buf = SyncBuffer::default();
+            return None;
+        }
+        if !screen_fork_header(&buf.context, &blk.header, now) {
             *buf = SyncBuffer::default();
             return None;
         }
@@ -997,6 +1014,35 @@ mod tests {
             handle_peer(stream, st, true).await;
         });
         TcpStream::connect(addr).await.unwrap()
+    }
+
+    /// A buffered fork costs its sender work only if the screen applies every rule
+    /// block acceptance does. A header stamped past the clock allowance used to be
+    /// accepted for buffering and rejected much later.
+    #[tokio::test]
+    async fn test_fork_screen_enforces_future_drift() {
+        let (_dir, state) = node("drift");
+        let backend = ComputeBackend::new_auto();
+        mine(&state, &backend, [1; 32]);
+        let block = state.store.get_block(1).unwrap().unwrap();
+        let genesis = state.store.get_block(0).unwrap().unwrap();
+        let context = vec![genesis.header.clone()];
+
+        assert!(
+            screen_fork_header(&context, &block.header, block.header.timestamp),
+            "an on-time header must pass"
+        );
+        // Judge the same header against a clock far behind it: the timestamp then
+        // lies beyond the allowance and the screen refuses it.
+        let behind = block
+            .header
+            .timestamp
+            .saturating_sub(consensus::MAX_FUTURE_DRIFT_SECS + 1);
+        assert!(
+            !screen_fork_header(&context, &block.header, behind),
+            "a header beyond the future-drift allowance must be refused"
+        );
+        let _ = std::fs::remove_dir_all(&_dir);
     }
 
     /// A line whose content is exactly the limit is legal; only the framing bytes

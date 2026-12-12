@@ -307,7 +307,10 @@ impl PoolView {
         json!({
             "pool_running": true,
             "stratum_port": self.stratum_port,
-            "pool_fee_bps": self.pool_fee_bps,
+            // The rate workers are actually charged, plus the advertised value
+            // when the two differ so the explorer cannot mislead a miner.
+            "pool_fee_bps": self.effective_fee_bps(),
+            "pool_fee_bps_advertised": self.pool_fee_bps,
             "tip_height": tip,
             "challenge_window": CHALLENGE_WINDOW,
             "total_shares": total_shares,
@@ -351,6 +354,22 @@ impl PoolView {
         Ok(Some(ledger))
     }
 
+    /// Pool fee in basis points this pool actually charges.
+    ///
+    /// `node pool --pool-fee-bps` is only a display default; the payout is
+    /// authoritative, so the ledger's recorded rate wins whenever it has one.
+    fn effective_fee_bps(&self) -> Option<u64> {
+        let recorded = self.ledger_path.as_ref().and_then(|path| {
+            self.cached_ledger(path)
+                .ok()
+                .flatten()
+                .and_then(|ledger| ledger.state.fee_bps)
+        });
+        // `None` keeps meaning "no fee was configured or charged", which the
+        // explorer shows as unknown rather than as a zero fee.
+        recorded.or(self.pool_fee_bps).map(|bps| bps.min(10_000))
+    }
+
     pub fn worker_json(&self, addr: &str, tip: u64) -> Result<Value> {
         ensure!(
             addr.len() == 64 && addr.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -368,7 +387,7 @@ impl PoolView {
                 .unwrap_or(0);
             (total, total.saturating_sub(start))
         };
-        let fee_bps = self.pool_fee_bps.unwrap_or(0).min(10_000);
+        let fee_bps = self.effective_fee_bps().unwrap_or(0);
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let rounds: Vec<Value> = recent
             .iter()
@@ -1264,6 +1283,11 @@ pub struct LedgerState {
     /// Total paid to each worker, counted from when this field was added.
     #[serde(default)]
     pub paid: HashMap<String, u64>,
+    /// Pool fee in basis points the last payout actually charged, so the pool
+    /// view can report what is taken instead of what was advertised on the
+    /// command line. Absent in ledgers written before this field existed.
+    #[serde(default)]
+    pub fee_bps: Option<u64>,
 }
 
 /// Payout ledger. A payout's effects are recorded in `pending` before it is
@@ -1692,6 +1716,9 @@ pub fn run_pool_payout(
     let info = rpc_call(rpc, "getinfo", json!([]))?;
     let next_height = info["height"].as_u64().unwrap_or(0) + 1;
     let mut after = ledger.state.clone();
+    // Recorded with the settlement so the pool view reports the fee this payout
+    // charged, not whatever the serving process was started with.
+    after.fee_bps = Some(pool_fee_bps);
     let mut matured = Vec::new();
     for record in records.iter().skip(after.settled_rounds) {
         if matured.len() >= MAX_ROUNDS_PER_RUN {
@@ -2276,6 +2303,40 @@ mod tests {
         assert_eq!(s["rounds_locked"], 2);
         assert_eq!(s["next_unlock_height"], 900 + CHALLENGE_WINDOW);
         assert_eq!(s["recent_blocks"][0]["workers"], 1);
+    }
+
+    /// The payout is authoritative on the fee: a ledger recording 250 bps must
+    /// win over a pool process started with 50, and the advertised value stays
+    /// visible so the explorer cannot quietly overstate a worker's share.
+    #[test]
+    fn test_pool_fee_comes_from_the_ledger_when_recorded() {
+        let dir = std::env::temp_dir().join(format!("pearlite_pool_fee_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shares = dir.join("chain.pool.shares.json");
+        let mut ledger = PayoutLedger::default();
+        ledger.state.fee_bps = Some(250);
+        ledger.save(&shares).unwrap();
+
+        let acc = || {
+            Arc::new(Mutex::new(PoolAccounting {
+                shares: HashMap::new(),
+                total_shares: 0,
+                blocks_found: 0,
+                round_start: None,
+            }))
+        };
+        let view = PoolView::new(9340, Some(50), acc(), &[]).with_ledger(&shares);
+        let s = view.stats_json(10);
+        assert_eq!(s["pool_fee_bps"], 250, "the ledger's rate wins");
+        assert_eq!(s["pool_fee_bps_advertised"], 50);
+
+        // With no ledger there is nothing to be authoritative, so the value the
+        // process was started with is reported.
+        let bare = PoolView::new(9340, Some(50), acc(), &[]);
+        assert_eq!(bare.stats_json(10)["pool_fee_bps"], 50);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
