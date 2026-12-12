@@ -217,8 +217,8 @@ mod tests {
     use pouw_miner::{mine_header, ComputeJobPayload, MineParams};
     use storage::{blobs::BlobStore, ChainStore};
     use utxo::{
-        OutPoint, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, CHALLENGE_WINDOW,
-        MIN_CHALLENGE_BOND,
+        FraudVerified, OutPoint, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput,
+        CHALLENGE_WINDOW, MIN_CHALLENGE_BOND,
     };
 
     /// Helper: mine and commit a block at `height` on top of the current tip.
@@ -738,7 +738,7 @@ mod tests {
         let mut utxos = state.store.load_utxo_set().unwrap();
         let height = state.store.tip().unwrap().unwrap().0 + 1;
         utxos
-            .apply_tx_with_fraud(challenge, height, 0, false, true)
+            .apply_tx_with_fraud(challenge, height, 0, FraudVerified::job())
             .unwrap();
         assert_eq!(
             utxos.balance_of(&verifier.address()),

@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use utxo::{
-    Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet, CHALLENGE_WINDOW,
-    MIN_CHALLENGE_BOND,
+    FraudVerified, Hash, OutPoint, OutputLock, Transaction, TxKind, TxOutput, UtxoSet,
+    CHALLENGE_WINDOW, MIN_CHALLENGE_BOND,
 };
 
 const BLOCKS_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
@@ -1624,10 +1624,16 @@ fn apply_block_txs(
     );
     let mut fees = 0u64;
     for tx in block.txs.iter().skip(1) {
-        let block_verified = verified_challenges.contains(&tx.txid());
-        let job_verified = verified_job_challenges.contains(&tx.txid());
-        let outcome =
-            utxos.apply_tx_with_fraud(tx, block.header.height, 0, block_verified, job_verified)?;
+        // The two sets hold the challenges this block's validation actually
+        // re-executed, so the proof travels as one typed value.
+        let fraud = if verified_challenges.contains(&tx.txid()) {
+            FraudVerified::block()
+        } else if verified_job_challenges.contains(&tx.txid()) {
+            FraudVerified::job()
+        } else {
+            FraudVerified::none()
+        };
+        let outcome = utxos.apply_tx_with_fraud(tx, block.header.height, 0, fraud)?;
         fees = fees
             .checked_add(outcome.fee)
             .ok_or_else(|| anyhow::anyhow!("block fee overflow"))?;

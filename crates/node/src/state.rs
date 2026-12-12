@@ -403,7 +403,7 @@ impl NodeState {
     }
 
     pub fn add_to_mempool(&self, tx: Transaction) -> Result<Hash> {
-        self.insert_mempool_tx(tx, false, false)
+        self.insert_mempool_tx(tx)
     }
 
     /// A transaction relayed by a P2P peer. Job claims are refused: a claim
@@ -416,48 +416,61 @@ impl NodeState {
             !matches!(tx.kind, TxKind::JobClaim { .. }),
             "job claims are not relayed"
         );
-        // Fraud proofs are relayed like any other transaction, but their validity
-        // cannot be inferred from the tx kind: prove them here, at admission, and
-        // pass the real flags. Without this a verify-only watcher's proof was
-        // rejected by every peer, so only the mining node could ever publish one.
+        // Fraud proofs are relayed like any other transaction. Their validity
+        // cannot be inferred from the tx kind, so insertion proves them (see
+        // `fraud_verdict`); without that a verify-only watcher's proof was
+        // rejected by every peer and only the mining node could publish one.
+        self.insert_mempool_tx(tx)
+    }
+
+    /// Insert a job-fraud challenge. The watcher proved it before signing, but
+    /// the proof is re-executed here rather than taken on the caller's word, so
+    /// this entry point cannot be used to smuggle an unproved challenge in.
+    pub fn add_verified_job_challenge(&self, tx: Transaction) -> Result<Hash> {
+        anyhow::ensure!(
+            matches!(tx.kind, TxKind::Challenge { .. }),
+            "not a job challenge"
+        );
+        self.insert_mempool_tx(tx)
+    }
+
+    /// Insert a block-fraud proof, re-executing the challenged commitment here.
+    pub fn add_verified_block_challenge(&self, tx: Transaction) -> Result<Hash> {
+        anyhow::ensure!(
+            matches!(tx.kind, TxKind::BlockChallenge { .. }),
+            "not a block challenge"
+        );
+        self.insert_mempool_tx(tx)
+    }
+
+    /// What this node proves about a transaction that carries a fraud proof.
+    ///
+    /// Only a real re-execution yields a `FraudVerified`, and every path that
+    /// applies a challenge asks this instead of trusting a flag: mempool
+    /// admission, the mempool view rebuild, revalidation and template selection.
+    /// A challenge that cannot be proved right now therefore never reaches a
+    /// block template.
+    fn fraud_verdict(&self, tx: &Transaction) -> Result<utxo::FraudVerified> {
         match tx.kind {
             TxKind::BlockChallenge { .. } => {
                 anyhow::ensure!(
-                    self.fraud_proof_is_valid(&tx),
-                    "block challenge does not prove fraud"
+                    self.fraud_proof_is_valid(tx),
+                    "block challenge proof is not valid"
                 );
-                self.insert_mempool_tx(tx, true, false)
+                Ok(utxo::FraudVerified::block())
             }
             TxKind::Challenge { .. } => {
                 anyhow::ensure!(
-                    self.fraud_proof_is_valid(&tx),
-                    "job challenge does not prove fraud"
+                    self.fraud_proof_is_valid(tx),
+                    "job challenge proof is not valid"
                 );
-                self.insert_mempool_tx(tx, false, true)
+                Ok(utxo::FraudVerified::job())
             }
-            _ => self.add_to_mempool(tx),
+            _ => Ok(utxo::FraudVerified::none()),
         }
     }
 
-    /// Insert a job-fraud challenge that the watcher has already proved by
-    /// re-executing the claim. Ordinary mempool validation cannot prove fraud
-    /// without the job payload, so this is the only path that accepts one.
-    pub fn add_verified_job_challenge(&self, tx: Transaction) -> Result<Hash> {
-        self.insert_mempool_tx(tx, false, true)
-    }
-
-    /// Insert a block-fraud proof that the watcher has already verified by
-    /// re-executing the challenged block.
-    pub fn add_verified_block_challenge(&self, tx: Transaction) -> Result<Hash> {
-        self.insert_mempool_tx(tx, true, false)
-    }
-
-    fn insert_mempool_tx(
-        &self,
-        tx: Transaction,
-        block_fraud_verified: bool,
-        job_fraud_verified: bool,
-    ) -> Result<Hash> {
+    fn insert_mempool_tx(&self, tx: Transaction) -> Result<Hash> {
         let txid = tx.txid();
         let size = tx.canonical_size() as u64;
         anyhow::ensure!(size > 0, "empty transaction");
@@ -505,10 +518,13 @@ impl NodeState {
         if !view_is_current {
             let mut view = self.store.load_utxo_set()?;
             for (_, existing) in pool.iter() {
-                let existing_block = matches!(existing.kind, TxKind::BlockChallenge { .. });
-                let existing_job = matches!(existing.kind, TxKind::Challenge { .. });
+                // Prove again here: an entry whose proof no longer verifies is
+                // simply left out, and `revalidate_mempool` evicts it.
+                let Ok(fraud) = self.fraud_verdict(existing) else {
+                    continue;
+                };
                 // A stale entry is dropped later by `revalidate_mempool`.
-                let _ = view.apply_tx_with_fraud(existing, height, 0, existing_block, existing_job);
+                let _ = view.apply_tx_with_fraud(existing, height, 0, fraud);
             }
             *view_guard = Some((tip_hash, view));
         }
@@ -523,8 +539,8 @@ impl NodeState {
             })
             .collect();
         // `apply_tx_with_fraud` only mutates the set after every check passes.
-        let outcome =
-            view.apply_tx_with_fraud(&tx, height, 0, block_fraud_verified, job_fraud_verified)?;
+        let fraud = self.fraud_verdict(&tx)?;
+        let outcome = view.apply_tx_with_fraud(&tx, height, 0, fraud)?;
         let paid = outcome.fee.saturating_add(outcome.burned);
         let is_fraud_proof = matches!(
             tx.kind,
@@ -640,16 +656,18 @@ impl NodeState {
                 tx.kind,
                 TxKind::BlockChallenge { .. } | TxKind::Challenge { .. }
             );
-            if is_fraud_proof && !self.fraud_proof_is_valid(&tx) {
-                meta.remove(&txid);
-                continue;
-            }
-            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
-            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
-            if utxos
-                .apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
-                .is_ok()
-            {
+            let fraud = if is_fraud_proof {
+                match self.fraud_verdict(&tx) {
+                    Ok(fraud) => fraud,
+                    Err(_) => {
+                        meta.remove(&txid);
+                        continue;
+                    }
+                }
+            } else {
+                utxo::FraudVerified::none()
+            };
+            if utxos.apply_tx_with_fraud(&tx, height, 0, fraud).is_ok() {
                 let size = meta
                     .get(&txid)
                     .map(|m| m.size)
@@ -734,14 +752,15 @@ impl NodeState {
                 tx.kind,
                 TxKind::BlockChallenge { .. } | TxKind::Challenge { .. }
             );
-            if is_fraud_proof && !self.fraud_proof_is_valid(&tx) {
-                continue;
-            }
-            let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
-            let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
-            if let Ok(outcome) =
-                utxos.apply_tx_with_fraud(&tx, height, 0, block_verified, job_verified)
-            {
+            let fraud = if is_fraud_proof {
+                match self.fraud_verdict(&tx) {
+                    Ok(fraud) => fraud,
+                    Err(_) => continue,
+                }
+            } else {
+                utxo::FraudVerified::none()
+            };
+            if let Ok(outcome) = utxos.apply_tx_with_fraud(&tx, height, 0, fraud) {
                 fees = fees.saturating_add(outcome.fee);
                 bytes += size;
                 if is_job {
@@ -1487,6 +1506,80 @@ mod tests {
         assert_eq!(loaded.layers, payload.layers);
         assert_eq!(loaded.weights_a, payload.weights_a);
         assert_eq!(loaded.input_b, payload.input_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A challenge is only applied when this node re-executes the referenced
+    /// work. Every entry point used to take that verdict as a `bool` from its
+    /// caller, so a watcher bug (or any caller) could assert it; now each path
+    /// proves for itself and an unproved challenge is refused everywhere.
+    #[test]
+    fn test_unproved_challenge_is_refused_by_every_entry_point() {
+        let dir = std::env::temp_dir().join(format!("pearlite_state_fraud_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+        let key = SigningKey::generate();
+        let state = NodeState::new(store, blobs, 60);
+        state.store.set_coinbase_bond_required(false).unwrap();
+        state.ensure_genesis(key.address()).unwrap();
+
+        // Garbage proof: the claim it names does not exist, so no re-execution
+        // can confirm fraud.
+        let job_challenge = Transaction {
+            kind: TxKind::Challenge {
+                layer: 0,
+                actual_output_hash: [0x11; 32],
+            },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: [0x22; 32],
+                    vout: 0,
+                },
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![],
+        };
+        let block_challenge = Transaction {
+            kind: TxKind::BlockChallenge { block_height: 1 },
+            inputs: vec![TxInput {
+                prev_out: OutPoint {
+                    txid: [0x33; 32],
+                    vout: 0,
+                },
+                sig_type: utxo::SigType::MlDsa44,
+                pubkey: vec![],
+                signature: vec![],
+            }],
+            outputs: vec![],
+        };
+
+        assert!(state.fraud_verdict(&job_challenge).is_err());
+        assert!(state.fraud_verdict(&block_challenge).is_err());
+        // The watcher's own path no longer trusts its verdict.
+        assert!(state
+            .add_verified_job_challenge(job_challenge.clone())
+            .is_err());
+        assert!(state
+            .add_verified_block_challenge(block_challenge.clone())
+            .is_err());
+        // Nor does the generic or peer path.
+        assert!(state.add_to_mempool(job_challenge.clone()).is_err());
+        assert!(state.add_peer_tx(block_challenge).is_err());
+        // A wrapper refuses the wrong kind before it even looks at a proof.
+        let wrong = state.add_verified_job_challenge(Transaction {
+            kind: TxKind::BlockChallenge { block_height: 1 },
+            inputs: vec![],
+            outputs: vec![],
+        });
+        assert!(wrong
+            .unwrap_err()
+            .to_string()
+            .contains("not a job challenge"));
+        assert_eq!(state.mempool_bytes(), 0, "nothing may enter the pool");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

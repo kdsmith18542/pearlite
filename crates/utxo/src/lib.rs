@@ -273,6 +273,57 @@ pub struct ApplyOutcome {
     pub burned: u64,
 }
 
+/// What a caller proved before a fraud-proof transaction may be applied.
+///
+/// A `BlockChallenge` or `Challenge` is only valid once the chain layer has
+/// re-executed the referenced work and confirmed the mismatch. That used to be
+/// two loose booleans, which let a caller assert the verdict (or pass the wrong
+/// one of the pair) instead of proving it. The answer now travels as one value
+/// with a constructor per predicate, so which work was re-executed is part of
+/// the type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FraudVerified {
+    block: bool,
+    job: bool,
+}
+
+impl FraudVerified {
+    /// Nothing was re-executed: every challenge is rejected (the `apply_tx`
+    /// default).
+    pub const fn none() -> Self {
+        Self {
+            block: false,
+            job: false,
+        }
+    }
+
+    /// The challenged block's commitment was re-executed and proved forged.
+    pub const fn block() -> Self {
+        Self {
+            block: true,
+            job: false,
+        }
+    }
+
+    /// The challenged job claim was re-executed and proved wrong.
+    pub const fn job() -> Self {
+        Self {
+            block: false,
+            job: true,
+        }
+    }
+
+    /// Whether a block commitment was re-executed and proved forged.
+    pub const fn block_verified(self) -> bool {
+        self.block
+    }
+
+    /// Whether a job claim was re-executed and proved wrong.
+    pub const fn job_verified(self) -> bool {
+        self.job
+    }
+}
+
 fn put_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
@@ -614,34 +665,32 @@ impl UtxoSet {
         max_coinbase: u64,
     ) -> Result<u64> {
         Ok(self
-            .apply_tx_with_fraud(tx, block_height, max_coinbase, false, false)?
+            .apply_tx_with_fraud(tx, block_height, max_coinbase, FraudVerified::none())?
             .fee)
     }
 
-    /// Like [`Self::apply_tx`], but `block_fraud_verified` asserts that the chain
-    /// layer has already re-executed the challenged block and confirmed forgery.
+    /// Like [`Self::apply_tx`], but `fraud` carries what the chain layer proved.
     pub fn apply_tx_verified(
         &mut self,
         tx: &Transaction,
         block_height: u64,
         max_coinbase: u64,
-        block_fraud_verified: bool,
+        fraud: FraudVerified,
     ) -> Result<u64> {
         Ok(self
-            .apply_tx_with_fraud(tx, block_height, max_coinbase, block_fraud_verified, false)?
+            .apply_tx_with_fraud(tx, block_height, max_coinbase, fraud)?
             .fee)
     }
 
-    /// Full validation path used by the chain layer. Both flags are claims made
-    /// by the caller after cryptographic re-execution; the UTXO layer enforces
-    /// their consequences (a challenge is only valid when fraud was proved).
+    /// Full validation path used by the chain layer. `fraud` names which fraud
+    /// predicate the caller re-executed; the UTXO layer enforces its consequence
+    /// (a challenge is only valid when the matching predicate was proved).
     pub fn apply_tx_with_fraud(
         &mut self,
         tx: &Transaction,
         block_height: u64,
         max_coinbase: u64,
-        block_fraud_verified: bool,
-        job_fraud_verified: bool,
+        fraud: FraudVerified,
     ) -> Result<ApplyOutcome> {
         let txid = tx.txid();
 
@@ -913,7 +962,7 @@ impl UtxoSet {
                     },
                 ) => {
                     ensure!(
-                        block_fraud_verified,
+                        fraud.block_verified(),
                         "block challenge requires a verified full-computation mismatch"
                     );
                     ensure!(
@@ -935,7 +984,7 @@ impl UtxoSet {
                     },
                 ) => {
                     ensure!(
-                        job_fraud_verified,
+                        fraud.job_verified(),
                         "job challenge requires a verified re-execution mismatch"
                     );
                     ensure!(
@@ -1171,7 +1220,7 @@ mod tests {
             &TEST_CHAIN,
         );
         let outcome = utxos
-            .apply_tx_with_fraud(&claim_tx, 3, 0, false, false)
+            .apply_tx_with_fraud(&claim_tx, 3, 0, FraudVerified::none())
             .unwrap();
         assert_eq!(outcome.burned, 5_000);
         assert_eq!(outcome.fee, 0);
@@ -1435,7 +1484,9 @@ mod tests {
         assert!(err.contains("verified"), "unexpected error: {err}");
 
         // With the chain layer confirming the fraud, the slash succeeds.
-        utxos.apply_tx_verified(&challenge, 3, 0, true).unwrap();
+        utxos
+            .apply_tx_verified(&challenge, 3, 0, FraudVerified::block())
+            .unwrap();
         assert_eq!(utxos.balance_of(&challenger_addr), 500);
         assert_eq!(utxos.balance_of(&miner_addr), 0);
 
@@ -1443,7 +1494,7 @@ mod tests {
         let mut utxos2 = UtxoSet::new();
         utxos2.apply_tx(&cb, 2, 500).unwrap();
         let err = utxos2
-            .apply_tx_verified(&challenge, 2 + CHALLENGE_WINDOW, 0, true)
+            .apply_tx_verified(&challenge, 2 + CHALLENGE_WINDOW, 0, FraudVerified::block())
             .unwrap_err()
             .to_string();
         assert!(err.contains("window"), "unexpected error: {err}");
@@ -1517,7 +1568,7 @@ mod tests {
 
         let mut two_claim_utxos = utxos.clone();
         utxos
-            .apply_tx_with_fraud(&challenge, 5, 0, false, true)
+            .apply_tx_with_fraud(&challenge, 5, 0, FraudVerified::job())
             .unwrap();
         assert_eq!(utxos.balance_of(&miner_addr), 0);
         assert_eq!(utxos.balance_of(&verifier_addr), 500 + MIN_CHALLENGE_BOND);
@@ -1532,7 +1583,7 @@ mod tests {
             &TEST_CHAIN,
         );
         let err = utxos
-            .apply_tx_with_fraud(&unbonded, 6, 0, false, true)
+            .apply_tx_with_fraud(&unbonded, 6, 0, FraudVerified::job())
             .unwrap_err()
             .to_string();
         assert!(err.contains("bond"), "unexpected error: {err}");
@@ -1549,7 +1600,7 @@ mod tests {
             &TEST_CHAIN,
         );
         let err = two_claim_utxos
-            .apply_tx_with_fraud(&two_claims, 5, 0, false, true)
+            .apply_tx_with_fraud(&two_claims, 5, 0, FraudVerified::job())
             .unwrap_err()
             .to_string();
         assert!(err.contains("spendable bond"), "unexpected error: {err}");
