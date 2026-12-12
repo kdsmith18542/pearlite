@@ -44,8 +44,9 @@ When a reset happens:
 ## 3. Running a testnet node
 
 Use a dedicated data directory. A node refuses a data directory created for a
-different network. The ports below avoid the mainnet defaults, so a testnet
-node can share a host with other services:
+different network. The ports below avoid the defaults, so a testnet node can
+share a host with other services (the live testnet seeds listen on the default
+ports, 9333 for P2P and 9340 for the pool):
 
 ```bash
 ./target/release/node pool \

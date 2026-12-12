@@ -206,7 +206,8 @@ RPC access rules:
 * The read-only listener (`--public-rpc`) refuses every write method, so a proxy
   cannot relay writes.
 * The write listener (`--rpc`) accepts writes only from loopback clients that send
-  no browser `Origin` header. Never bind it to a public address.
+  no browser `Origin` header, and the node refuses to start a write listener that
+  is bound to anything but a loopback address.
 * JSON-RPC has no authentication. Expose read methods only.
 
 ## 6. Firewall
@@ -337,9 +338,9 @@ Watch `height`, `peer_count` and `mempool_size` in `getchainstats`.
 ## 12. Known limits
 
 * JSON-RPC is unauthenticated. Write methods are loopback-only.
-* Peers have no network identifier in their handshake; a node on another
-  network fails at the first block instead of at connect time.
+* The P2P handshake carries the network name and genesis hash, so a peer on
+  another network is dropped at connect time rather than at the first block.
 * Gossip bandwidth scales with peer count.
-* Mining loads the UTXO set once per candidate block.
+* Building a block template copies the UTXO set once per candidate block.
 * Nodes older than the block-locator sync change cannot sync from newer nodes;
   upgrade all nodes of a network together.

@@ -9,7 +9,7 @@ criteria and the work that cannot be closed from the repository alone.
 - [x] Job claims are re-executed; challenges need a proved mismatch; miner and
       challenger bonds.
 - [x] Integer emission and integer LWMA (no `f32`/`f64` in consensus).
-- [x] Canonical binary encoding, 256-bit targets, median-time-past and +2 h
+- [x] Canonical binary encoding, 256-bit targets, median-time-past and +120 s
       timestamp rules, 720-block challenge window.
 - [x] ML-DSA-44 signatures (`PqcHash`, `sig_type`, Ed25519 sunset).
 - [x] Pool shares fully verified with replay protection; mempool byte and count

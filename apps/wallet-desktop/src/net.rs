@@ -750,7 +750,9 @@ fn broadcast_p2p(
 /// Our handshake line. `height` and `tip_hash` are deliberately empty: the
 /// wallet has no chain, so it announces nothing it cannot prove. The genesis
 /// hash and network are only sent when the read node reported them, because a
-/// peer drops the connection on a mismatch.
+/// peer drops the connection on a mismatch and also drops a handshake that
+/// omits either field. That costs nothing in practice: a transaction can only be
+/// built against a known chain id, so the send path always knows both.
 fn p2p_hello(genesis: Option<[u8; 32]>, network: Option<&str>) -> String {
     let tip_hash: [u8; 32] = [0u8; 32];
     let mut hello = json!({ "height": 0u64, "tip_hash": tip_hash });

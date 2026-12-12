@@ -35,7 +35,7 @@
 - [x] **Proved job challenges:** claims carry the payload and per-layer roots; a challenge needs a proved layer mismatch and a `MIN_CHALLENGE_BOND`.
 - [x] **No floating point in consensus:** integer emission and integer LWMA.
 - [x] **Canonical binary encoding** for headers, transactions and signing (`PRLT-HEADER-V2`, `PRLT-TX-V1`, `PRLT-SIGN-V3`, which commits to the spent outputs and the chain id).
-- [x] **Timestamp rules:** 11-block median-time-past lower bound and a +2 h future limit.
+- [x] **Timestamp rules:** 11-block median-time-past lower bound, a monotonic per-block timestamp, and a +120 s future limit.
 - [x] **Tokenomics:** 347 PRLT starting reward, 30,000-block launch ramp, 10 PRLT tail, 5% job fee burn, 720-block reward lock, 6 decimals, no premine or treasury.
 - [x] **Fee market and DoS limits:** 2 MB blocks, 10,000 txs and 100 job txs per block, 1 nacre/byte relay floor, fee-rate ordering, mempool caps with eviction, per-peer rate limits, checked coinbase arithmetic.
 - [x] **RPC hardening:** writes are loopback-only and refused when a browser `Origin` is present; `--public-rpc` is a read-only listener.

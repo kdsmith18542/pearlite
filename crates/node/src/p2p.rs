@@ -553,23 +553,30 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     network,
                                     ..
                                 } => {
-                                    // Drop peers on another network at handshake, not at first block.
-                                    if let Some(remote_genesis) = genesis_hash {
-                                        if let Ok(Some(local_genesis)) = state.store.get_block(0) {
-                                            if remote_genesis != local_genesis.header.block_hash() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if let Some(remote_net) = network {
-                                        let local_net = state
-                                            .network
-                                            .get()
-                                            .map(|n| n.name().to_string())
-                                            .unwrap_or_default();
-                                        if !local_net.is_empty() && remote_net != local_net {
+                                    // Drop peers on another network at the handshake, not at the
+                                    // first block. Both fields are required: a peer that leaves
+                                    // them out is an old build or hiding its network, and either
+                                    // way it would only fail later in a confusing way.
+                                    let Some(remote_genesis) = genesis_hash else {
+                                        eprintln!("peer sent no genesis hash; dropping it");
+                                        break;
+                                    };
+                                    let Some(remote_net) = network else {
+                                        eprintln!("peer sent no network name; dropping it");
+                                        break;
+                                    };
+                                    if let Ok(Some(local_genesis)) = state.store.get_block(0) {
+                                        if remote_genesis != local_genesis.header.block_hash() {
                                             break;
                                         }
+                                    }
+                                    let local_net = state
+                                        .network
+                                        .get()
+                                        .map(|n| n.name().to_string())
+                                        .unwrap_or_default();
+                                    if !local_net.is_empty() && remote_net != local_net {
+                                        break;
                                     }
                                     let local_h = state.store.tip().ok().flatten().map(|t| t.0).unwrap_or(0);
                                     peer_height = Some(height);
@@ -1004,11 +1011,12 @@ mod tests {
             read_msg(&mut r).await,
             Some(P2pMessage::Hello { .. })
         ));
+        let genesis = a.store.get_block(0).unwrap().unwrap().header.block_hash();
         let hello = serde_json::to_string(&P2pMessage::Hello {
             height: 0,
             tip_hash: [0; 32],
-            genesis_hash: None,
-            network: None,
+            genesis_hash: Some(genesis),
+            network: a.network.get().map(|n| n.name().to_string()),
         })
         .unwrap();
         w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
@@ -1167,6 +1175,43 @@ mod tests {
         assert!(read_msg(&mut r).await.is_none(), "connection must close");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(*a.peer_count.lock().unwrap_or_else(|e| e.into_inner()), 0);
+    }
+
+    /// A handshake that hides its network is dropped, not accepted and left to
+    /// fail at the first block: the genesis hash and network name are required.
+    #[tokio::test]
+    async fn test_hello_without_network_fields_is_dropped() {
+        for (label, with_genesis, with_network) in
+            [("hidden network", true, false), ("no genesis", false, true)]
+        {
+            let (_dir, a) = node("anonhello");
+            let (r, mut w) = connect(&a).await.into_split();
+            let mut r = BufReader::new(r);
+            assert!(matches!(
+                read_msg(&mut r).await,
+                Some(P2pMessage::Hello { .. })
+            ));
+            let genesis_hash =
+                with_genesis.then(|| a.store.get_block(0).unwrap().unwrap().header.block_hash());
+            let network = with_network.then(|| {
+                a.network
+                    .get()
+                    .map(|n| n.name().to_string())
+                    .unwrap_or_default()
+            });
+            let hello = serde_json::to_string(&P2pMessage::Hello {
+                height: 0,
+                tip_hash: [0; 32],
+                genesis_hash,
+                network,
+            })
+            .unwrap();
+            w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+            assert!(
+                read_msg(&mut r).await.is_none(),
+                "{label}: connection must close"
+            );
+        }
     }
 
     /// Inbound peers cannot take every slot, and one address cannot take many.

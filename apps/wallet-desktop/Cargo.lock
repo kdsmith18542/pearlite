@@ -4078,6 +4078,7 @@ dependencies = [
  "ed25519-dalek",
  "ml-dsa",
  "serde",
+ "zeroize",
 ]
 
 [[package]]

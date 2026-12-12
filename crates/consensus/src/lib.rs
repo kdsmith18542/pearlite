@@ -37,7 +37,6 @@ pub const MAX_JOB_TXS_PER_BLOCK: usize = 100;
 pub const MAX_TXS_PER_BLOCK: usize = 10_000;
 /// Node policy: minimum relay fee in nacre per canonical byte.
 pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
-/// Reject timestamps more than two hours ahead of local wall clock.
 /// How far ahead of the local clock a header timestamp may be. It must stay close
 /// to the block time: a large allowance lets a miner stamp blocks far ahead so
 /// the retarget sees maximum solve times and eases the target.

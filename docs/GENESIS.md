@@ -12,7 +12,7 @@ audit; changing any value below is a chain reset.
 | Minor unit | `nacre` (1 PRLT = 1,000,000 nacre) | `consensus::DECIMALS = 6` |
 | Target block time | 60 s | `TARGET_BLOCK_TIME_SECS` |
 | Difficulty | LWMA 60 on the window's average target, full 256-bit targets | `LWMA_WINDOW`, `retarget_difficulty_target` |
-| Timestamp rules | 11-header MTP lower bound, +2 h future drift | `MEDIAN_TIME_PAST_WINDOW`, `MAX_FUTURE_DRIFT_SECS` |
+| Timestamp rules | 11-header MTP lower bound, never older than the parent, +120 s future drift | `MEDIAN_TIME_PAST_WINDOW`, `MAX_FUTURE_DRIFT_SECS` |
 | Work dimension | 64×64 `INT8 × INT8 → INT32` | `POUW_MATRIX_DIM` |
 | Challenge window | 720 blocks (12 h) | `utxo::CHALLENGE_WINDOW` |
 | Max block size | 2,000,000 canonical bytes | `MAX_BLOCK_BYTES` |
@@ -101,6 +101,9 @@ Plan:
 
 - [ ] Set the genesis timestamp to the announced launch time.
 - [ ] Set `GENESIS_WORK_PER_BLOCK` from launch measurements (section 4).
+- [ ] Confirm the genesis pays no `PubKeyHash` output: after the Ed25519 sunset
+      such an output can never be spent, and block admission rejects any coinbase
+      that mints one.
 - [ ] Publish release binaries + SHA-256 checksums.
 - [ ] Run `node verify` on a fresh chain built from the frozen genesis.
 - [ ] Record the genesis hash in the README and the release notes.
