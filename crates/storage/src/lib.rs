@@ -1277,10 +1277,13 @@ impl ChainStore {
             return Ok(None);
         };
         let (stored_hash, spent): (Hash, SpentOutputs) = bincode::deserialize(val.value())?;
-        ensure!(
-            stored_hash == *block_hash,
-            "undo data at height {height} belongs to another block"
-        );
+        // A row for another block is stale, not corrupt: a build without undo
+        // data (e.g. after a rollback of the binary) can rewrite this height
+        // without touching `block_undo`. Ignore it and let the caller rebuild
+        // the spent outputs from the tx index, rather than refusing the reorg.
+        if stored_hash != *block_hash {
+            return Ok(None);
+        }
         Ok(Some(spent))
     }
 
@@ -3139,7 +3142,7 @@ mod tests {
     #[test]
     fn test_incremental_reorg_matches_block_by_block_sync() {
         let pid = std::process::id();
-        let paths: Vec<_> = ["reorged", "legacy", "synced"]
+        let paths: Vec<_> = ["reorged", "legacy", "synced", "stale"]
             .iter()
             .map(|n| std::env::temp_dir().join(format!("pearlite_reorg_eq_{n}_{pid}.redb")))
             .collect();
@@ -3152,13 +3155,18 @@ mod tests {
 
         let reorged = test_store(&paths[0]);
         let legacy = test_store(&paths[1]);
+        let stale = test_store(&paths[3]);
         for blk in &fx.local {
             reorged.commit_block(blk).unwrap();
             legacy.commit_block(blk).unwrap();
+            stale.commit_block(blk).unwrap();
         }
         // Blocks committed before undo data existed have none: the replaced
         // branch's spent outputs come back through the tx index instead.
         legacy.drop_undo_data(fork_height);
+        // A build without undo data can rewrite a height and leave the old row
+        // behind; a row naming another block falls back the same way.
+        stale.stale_undo_data(fork_height);
         let synced = test_store(&paths[2]);
         for blk in &fx.fork {
             synced.commit_block(blk).unwrap();
@@ -3167,11 +3175,13 @@ mod tests {
         let fork_blocks = &fx.fork[fork_height as usize..];
         assert!(reorged.try_reorg_from(fork_height, fork_blocks).unwrap());
         assert!(legacy.try_reorg_from(fork_height, fork_blocks).unwrap());
+        assert!(stale.try_reorg_from(fork_height, fork_blocks).unwrap());
 
         // Every table, including address history, tx location, coinbase index,
         // undo data and the supply / UTXO-count / work metadata, matches.
         assert_same_tables(&reorged, &synced);
         assert_same_tables(&legacy, &synced);
+        assert_same_tables(&stale, &synced);
         assert_eq!(
             reorged.utxo_totals().unwrap(),
             synced.utxo_totals().unwrap()
@@ -3298,6 +3308,21 @@ mod tests {
                 let tip = self.tip().unwrap().unwrap().0;
                 for h in height..=tip {
                     assert!(undo.remove(h).unwrap().is_some());
+                }
+            }
+            w.commit().unwrap();
+        }
+
+        /// Overwrite the undo rows from `height` up with rows for another
+        /// block, as left behind when a build without undo data rewrote them.
+        fn stale_undo_data(&self, height: u64) {
+            let w = self.db.begin_write().unwrap();
+            {
+                let mut undo = w.open_table(BLOCK_UNDO_TABLE).unwrap();
+                let tip = self.tip().unwrap().unwrap().0;
+                let row = bincode::serialize(&([0xeeu8; 32], SpentOutputs::new())).unwrap();
+                for h in height..=tip {
+                    undo.insert(h, row.as_slice()).unwrap();
                 }
             }
             w.commit().unwrap();
