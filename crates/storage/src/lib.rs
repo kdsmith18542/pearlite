@@ -39,6 +39,12 @@ const ADDRESS_HISTORY_TABLE: TableDefinition<&[u8], &[u8; 32]> =
 /// Unspent outputs by owner: `address(32) || txid(32) || vout_le(4)` -> amount_le(8).
 const UTXO_BY_ADDRESS_TABLE: TableDefinition<&[u8], &[u8; 8]> =
     TableDefinition::new("utxo_by_address");
+/// Undo data per canonical block: `height` -> bincode `(block_hash, spent)`,
+/// where `spent` lists the pre-existing outputs the block consumed, sorted by
+/// outpoint. A reorg restores them when it disconnects the block, so it never
+/// replays the chain below the fork. Blocks committed before this table
+/// existed have no row; the reorg rebuilds theirs from the tx index.
+const BLOCK_UNDO_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("block_undo");
 
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
@@ -59,12 +65,17 @@ pub struct ChainStore {
     ///
     /// Commit used to deserialize every UTXO from redb per block, so block cost
     /// grew with chain age. The set is now loaded once (at the first commit after
-    /// open) and mutated in place; invalidated whenever the on-disk set is
-    /// rewritten from outside the commit path (a reorg).
+    /// open) and mutated in place. An incremental reorg mutates it too and
+    /// writes exactly the changes it made; any failed commit or reorg drops it,
+    /// and a from-genesis rebuild invalidates it.
     utxos: std::sync::Mutex<Option<UtxoSet>>,
     /// Number of full UTXO-set loads; lets tests prove the cache works.
     #[cfg(test)]
     utxo_loads: std::sync::atomic::AtomicU64,
+    /// Heights of every block read from the blocks table; lets tests prove a
+    /// reorg does not walk the chain below its fork point.
+    #[cfg(test)]
+    block_reads: std::sync::Mutex<Vec<u64>>,
 }
 
 impl ChainStore {
@@ -100,6 +111,7 @@ impl ChainStore {
             let _ = write_txn.open_table(TX_LOCATION_TABLE)?;
             let _ = write_txn.open_table(ADDRESS_HISTORY_TABLE)?;
             let _ = write_txn.open_table(UTXO_BY_ADDRESS_TABLE)?;
+            let _ = write_txn.open_table(BLOCK_UNDO_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self {
@@ -108,7 +120,19 @@ impl ChainStore {
             utxos: std::sync::Mutex::new(None),
             #[cfg(test)]
             utxo_loads: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            block_reads: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Record a block read (tests only).
+    #[inline]
+    fn note_block_read(&self, _height: u64) {
+        #[cfg(test)]
+        self.block_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(_height);
     }
 
     /// Drop the cached UTXO set so the next commit reloads it from disk. Called
@@ -244,6 +268,7 @@ impl ChainStore {
     pub fn get_block(&self, height: u64) -> Result<Option<Block>> {
         let r = self.db.begin_read()?;
         let table = r.open_table(BLOCKS_TABLE)?;
+        self.note_block_read(height);
         let Some(val) = table.get(height)? else {
             return Ok(None);
         };
@@ -273,6 +298,7 @@ impl ChainStore {
         };
         let height = h.value();
         let blocks = r.open_table(BLOCKS_TABLE)?;
+        self.note_block_read(height);
         let Some(val) = blocks.get(height)? else {
             return Ok(None);
         };
@@ -322,6 +348,7 @@ impl ChainStore {
         let blocks = r.open_table(BLOCKS_TABLE)?;
         let mut out = Vec::new();
         for h in start..=tip_h {
+            self.note_block_read(h);
             if let Some(val) = blocks.get(h)? {
                 let blk: Block = bincode::deserialize(val.value())?;
                 out.push(blk.header);
@@ -998,33 +1025,9 @@ impl ChainStore {
         };
 
         // Prove every block challenge in this block against the stored chain.
-        let verified_challenges = {
-            let mut verified = std::collections::HashSet::new();
-            let mut forged_by_height: HashMap<u64, bool> = HashMap::new();
-            for tx in &block.txs {
-                if let TxKind::BlockChallenge { block_height } = tx.kind {
-                    let forged = match forged_by_height.get(&block_height) {
-                        Some(v) => *v,
-                        None => {
-                            let target = self.get_block(block_height)?.ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "block challenge references unknown height {block_height}"
-                                )
-                            })?;
-                            let v = consensus::commitment_is_forged(&target.header)?;
-                            forged_by_height.insert(block_height, v);
-                            v
-                        }
-                    };
-                    ensure!(
-                        forged,
-                        "block challenge at height {block_height} is invalid: commitment is correct"
-                    );
-                    verified.insert(tx.txid());
-                }
-            }
-            verified
-        };
+        let verified_challenges = prove_block_challenges(block, |height| {
+            Ok(self.get_block(height)?.map(|target| target.header))
+        })?;
 
         let reward = block_reward(block.header.height);
         // From here on the cached set is mutated. Any error drops it so a partial
@@ -1039,15 +1042,7 @@ impl ChainStore {
             // Snapshot only pre-existing outputs that the block spends. Outputs
             // created and spent later in the same block were never in this map, so
             // they are neither removed from nor double-counted in the persisted set.
-            let mut spent_map: HashMap<OutPoint, TxOutput> = HashMap::new();
-            for input in block.txs.iter().flat_map(|tx| tx.inputs.iter()) {
-                if let Some(out) = utxos.entries.get(&input.prev_out) {
-                    spent_map
-                        .entry(input.prev_out)
-                        .or_insert_with(|| out.clone());
-                }
-            }
-            let spent_outputs: Vec<(OutPoint, TxOutput)> = spent_map.into_iter().collect();
+            let spent_outputs = spent_before_apply(utxos, block);
             let spent_sum = sum_output_amounts(&spent_outputs)?;
 
             apply_block_txs(
@@ -1145,28 +1140,7 @@ impl ChainStore {
 
         let w = self.db.begin_write()?;
         {
-            let mut blocks = w.open_table(BLOCKS_TABLE)?;
-            blocks.insert(block.header.height, block_bytes.as_slice())?;
-
-            let mut idx = w.open_table(HASH_TO_HEIGHT_TABLE)?;
-            idx.insert(&block_hash, block.header.height)?;
-
-            let mut cbi = w.open_table(COINBASE_INDEX_TABLE)?;
-            cbi.insert(&block.txs[0].txid(), block.header.height)?;
-
-            let mut txi = w.open_table(TX_LOCATION_TABLE)?;
-            let mut hist = w.open_table(ADDRESS_HISTORY_TABLE)?;
-            for tx in &block.txs {
-                let txid = tx.txid();
-                txi.insert(&txid, block.header.height)?;
-                for addr in Self::output_addresses(tx) {
-                    let mut key = Vec::with_capacity(72);
-                    key.extend_from_slice(&addr);
-                    key.extend_from_slice(&block.header.height.to_be_bytes());
-                    key.extend_from_slice(&txid);
-                    hist.insert(key.as_slice(), &txid)?;
-                }
-            }
+            Self::write_block_rows(&w, block, &block_bytes, spent_outputs)?;
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
             let mut by_addr = w.open_table(UTXO_BY_ADDRESS_TABLE)?;
@@ -1228,7 +1202,7 @@ impl ChainStore {
                 );
             }
         }
-        self.reorg_locked(blocks, 0)
+        self.reorg_locked(blocks)
     }
 
     /// Replace the canonical chain with a fork that branches off after local
@@ -1237,8 +1211,12 @@ impl ChainStore {
     ///
     /// Unlike [`Self::try_reorg_full_chain`] the peer only has to send the
     /// fork, and the comparison is against the whole local chain's work, so a
-    /// fork of any length can win. The shared local prefix was validated when
-    /// it was committed and is replayed without re-verifying its work.
+    /// fork of any length can win.
+    ///
+    /// Above genesis the reorg costs O(fork depth), not O(chain length): the
+    /// local blocks above the fork point are disconnected with their undo data,
+    /// and only the fork blocks are validated and applied. The shared prefix is
+    /// never read, apart from the header context the fork's first block needs.
     pub fn try_reorg_from(&self, fork_height: u64, new_blocks: &[Block]) -> Result<bool> {
         let _write_guard = self.write_lock.lock().unwrap();
         if fork_height == 0 {
@@ -1252,7 +1230,7 @@ impl ChainStore {
                     "fork depth {fork_depth} exceeds max reorg depth {MAX_REORG_DEPTH}; use manual checkpoint"
                 );
             }
-            return self.reorg_locked(new_blocks, 0);
+            return self.reorg_locked(new_blocks);
         }
         ensure!(!new_blocks.is_empty(), "cannot reorg to empty fork");
         ensure!(
@@ -1260,7 +1238,7 @@ impl ChainStore {
             "fork starts at height {}, expected {fork_height}",
             new_blocks[0].header.height
         );
-        let (tip_height, _, _) = self
+        let (tip_height, _, current_work) = self
             .tip()?
             .ok_or_else(|| anyhow::anyhow!("no local chain to fork from"))?;
         ensure!(
@@ -1272,25 +1250,455 @@ impl ChainStore {
             fork_depth <= MAX_REORG_DEPTH,
             "fork depth {fork_depth} exceeds max reorg depth {MAX_REORG_DEPTH}; use manual checkpoint"
         );
-        let mut full = Vec::with_capacity(fork_height as usize + new_blocks.len());
-        for h in 0..fork_height {
-            full.push(
-                self.get_block(h)?
-                    .ok_or_else(|| anyhow::anyhow!("local block {h} is missing"))?,
-            );
+        self.reorg_from_locked(fork_height, tip_height, current_work, new_blocks)
+    }
+
+    /// Canonical blocks `start..=end`, oldest first, from one read snapshot.
+    fn read_blocks(&self, start: u64, end: u64) -> Result<Vec<Block>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(BLOCKS_TABLE)?;
+        let mut out = Vec::with_capacity(end.saturating_sub(start).saturating_add(1) as usize);
+        for h in start..=end {
+            self.note_block_read(h);
+            let val = table
+                .get(h)?
+                .ok_or_else(|| anyhow::anyhow!("local block {h} is missing"))?;
+            out.push(bincode::deserialize(val.value())?);
         }
+        Ok(out)
+    }
+
+    /// Undo data stored for the canonical block at `height`, if any. A row
+    /// that names a different block is corruption, not a fallback case.
+    fn stored_undo(&self, height: u64, block_hash: &Hash) -> Result<Option<SpentOutputs>> {
+        let r = self.db.begin_read()?;
+        let table = r.open_table(BLOCK_UNDO_TABLE)?;
+        let Some(val) = table.get(height)? else {
+            return Ok(None);
+        };
+        let (stored_hash, spent): (Hash, SpentOutputs) = bincode::deserialize(val.value())?;
         ensure!(
-            new_blocks[0].header.prev_hash == full[full.len() - 1].header.block_hash(),
+            stored_hash == *block_hash,
+            "undo data at height {height} belongs to another block"
+        );
+        Ok(Some(spent))
+    }
+
+    /// Rebuild the spent outputs of a block committed before undo data was
+    /// stored: each input that does not spend an output of the same block is
+    /// resolved through the tx index to the transaction that created it.
+    fn rebuild_undo(&self, block: &Block) -> Result<SpentOutputs> {
+        let height = block.header.height;
+        let mut sources: HashMap<u64, Block> = HashMap::new();
+        let mut spent = Vec::new();
+        for op in external_inputs(block) {
+            let source_height = self.tx_height(&op.txid)?.ok_or_else(|| {
+                anyhow::anyhow!("block #{height} spends an output of an unindexed transaction")
+            })?;
+            ensure!(
+                source_height < height,
+                "block #{height} spends an output indexed at height {source_height}"
+            );
+            if let std::collections::hash_map::Entry::Vacant(slot) = sources.entry(source_height) {
+                slot.insert(self.read_blocks(source_height, source_height)?.remove(0));
+            }
+            let out = sources[&source_height]
+                .txs
+                .iter()
+                .find(|tx| tx.txid() == op.txid)
+                .and_then(|tx| tx.outputs.get(op.vout as usize))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "block #{height} spends an output missing from block #{source_height}"
+                    )
+                })?;
+            spent.push((op, out));
+        }
+        sort_outputs(&mut spent);
+        Ok(spent)
+    }
+
+    /// Index and block rows for one canonical block. Shared by commit and
+    /// reorg so the two always write the same rows.
+    fn write_block_rows(
+        w: &redb::WriteTransaction,
+        block: &Block,
+        block_bytes: &[u8],
+        spent_outputs: &[(OutPoint, TxOutput)],
+    ) -> Result<()> {
+        let height = block.header.height;
+        let block_hash = block.header.block_hash();
+        w.open_table(BLOCKS_TABLE)?.insert(height, block_bytes)?;
+        w.open_table(HASH_TO_HEIGHT_TABLE)?
+            .insert(&block_hash, height)?;
+        w.open_table(COINBASE_INDEX_TABLE)?
+            .insert(&block.txs[0].txid(), height)?;
+        let mut txi = w.open_table(TX_LOCATION_TABLE)?;
+        let mut hist = w.open_table(ADDRESS_HISTORY_TABLE)?;
+        for tx in &block.txs {
+            let txid = tx.txid();
+            txi.insert(&txid, height)?;
+            for addr in Self::output_addresses(tx) {
+                hist.insert(history_key(&addr, height, &txid).as_slice(), &txid)?;
+            }
+        }
+        let mut spent = spent_outputs.to_vec();
+        sort_outputs(&mut spent);
+        let undo = bincode::serialize(&(block_hash, spent))?;
+        w.open_table(BLOCK_UNDO_TABLE)?
+            .insert(height, undo.as_slice())?;
+        Ok(())
+    }
+
+    /// Remove every row [`Self::write_block_rows`] wrote for `block`.
+    fn delete_block_rows(w: &redb::WriteTransaction, block: &Block) -> Result<()> {
+        let height = block.header.height;
+        w.open_table(BLOCKS_TABLE)?.remove(height)?;
+        w.open_table(HASH_TO_HEIGHT_TABLE)?
+            .remove(&block.header.block_hash())?;
+        w.open_table(COINBASE_INDEX_TABLE)?
+            .remove(&block.txs[0].txid())?;
+        let mut txi = w.open_table(TX_LOCATION_TABLE)?;
+        let mut hist = w.open_table(ADDRESS_HISTORY_TABLE)?;
+        for tx in &block.txs {
+            let txid = tx.txid();
+            txi.remove(&txid)?;
+            for addr in Self::output_addresses(tx) {
+                hist.remove(history_key(&addr, height, &txid).as_slice())?;
+            }
+        }
+        w.open_table(BLOCK_UNDO_TABLE)?.remove(height)?;
+        Ok(())
+    }
+
+    /// Incremental reorg body for a fork above genesis; the caller holds
+    /// `write_lock` and has checked the fork's height and depth bound.
+    fn reorg_from_locked(
+        &self,
+        fork_height: u64,
+        tip_height: u64,
+        current_work: u128,
+        new_blocks: &[Block],
+    ) -> Result<bool> {
+        ensure!(
+            fork_height > 0,
+            "incremental reorg needs a fork above genesis"
+        );
+        // Header context for the fork's first block, then the local branch the
+        // fork would replace. Nothing older is read.
+        let context_start = fork_height.saturating_sub(HEADER_CONTEXT_WINDOW as u64);
+        let mut prior: Vec<BlockHeader> = self
+            .read_blocks(context_start, fork_height - 1)?
+            .into_iter()
+            .map(|b| b.header)
+            .collect();
+        let mut prev = prior
+            .last()
+            .map(BlockHeader::block_hash)
+            .ok_or_else(|| anyhow::anyhow!("local block {} is missing", fork_height - 1))?;
+        ensure!(
+            new_blocks[0].header.prev_hash == prev,
             "fork does not connect to the local block at height {}",
             fork_height - 1
         );
-        full.extend_from_slice(new_blocks);
-        self.reorg_locked(&full, fork_height as usize)
+        for (j, blk) in new_blocks.iter().enumerate() {
+            ensure!(
+                blk.header.height == fork_height + j as u64,
+                "non-contiguous reorg height"
+            );
+            ensure!(blk.header.prev_hash == prev, "broken prev_hash in reorg");
+            prev = blk.header.block_hash();
+        }
+        let disconnected = if fork_height <= tip_height {
+            self.read_blocks(fork_height, tip_height)?
+        } else {
+            Vec::new()
+        };
+
+        // Work: the tip's total minus the branch being replaced, plus the fork.
+        // Checked throughout; a total below its own branch means the stored
+        // work has diverged, and the reorg refuses rather than guesses.
+        let branch_work = |blocks: &[Block]| {
+            blocks
+                .iter()
+                .try_fold(0u128, |acc, b| acc.checked_add(block_work(&b.header)))
+        };
+        let old_branch = branch_work(&disconnected)
+            .ok_or_else(|| anyhow::anyhow!("local branch work overflows u128"))?;
+        let new_work = current_work
+            .checked_sub(old_branch)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "total work accounting diverged: tip work {current_work} is below the {} blocks above the fork",
+                    disconnected.len()
+                )
+            })?
+            .checked_add(
+                branch_work(new_blocks)
+                    .ok_or_else(|| anyhow::anyhow!("fork work overflows u128"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("fork work overflows u128"))?;
+        if new_work <= current_work {
+            return Ok(false);
+        }
+
+        // The cached set is mutated in place: rolled back to the fork parent,
+        // then advanced through the fork. Any error drops it, as in
+        // `commit_block`, so the next commit reloads it from the untouched disk.
+        let mut cache = self.utxos();
+        let Some(set) = cache.as_mut() else {
+            anyhow::bail!("UTXO set is unavailable");
+        };
+        let result = self
+            .stage_reorg(set, fork_height, &disconnected, new_blocks, &mut prior)
+            .and_then(|delta| self.persist_reorg(&disconnected, new_blocks, set, &delta, new_work));
+        if result.is_err() {
+            *cache = None;
+        }
+        result.map(|()| true)
     }
 
-    /// Reorg body; the caller holds `write_lock`. The first `trusted_prefix`
-    /// blocks are the local chain's own (already validated) blocks.
-    fn reorg_locked(&self, blocks: &[Block], trusted_prefix: usize) -> Result<bool> {
+    /// Roll `set` back over `disconnected` (newest first), then validate and
+    /// apply `new_blocks` with the same rules as `commit_block`. Returns what
+    /// changed, for [`Self::persist_reorg`].
+    fn stage_reorg(
+        &self,
+        set: &mut UtxoSet,
+        fork_height: u64,
+        disconnected: &[Block],
+        new_blocks: &[Block],
+        prior: &mut Vec<BlockHeader>,
+    ) -> Result<ReorgDelta> {
+        let mut delta = ReorgDelta::default();
+
+        for blk in disconnected.iter().rev() {
+            let height = blk.header.height;
+            let spent = match self.stored_undo(height, &blk.header.block_hash())? {
+                Some(spent) => spent,
+                None => self.rebuild_undo(blk)?,
+            };
+            // The undo data must name exactly the outputs the block spent from
+            // before it; anything else would restore the wrong coins.
+            let mut expected = external_inputs(blk);
+            expected.sort_by_key(|op| (op.txid, op.vout));
+            let mut named: Vec<OutPoint> = spent.iter().map(|(op, _)| *op).collect();
+            named.sort_by_key(|op| (op.txid, op.vout));
+            ensure!(
+                named == expected,
+                "undo data for block #{height} does not match its inputs"
+            );
+            let spent_in_block: HashSet<OutPoint> = blk
+                .txs
+                .iter()
+                .flat_map(|tx| tx.inputs.iter().map(|i| i.prev_out))
+                .collect();
+            for tx in blk.txs.iter().rev() {
+                let txid = tx.txid();
+                for vout in 0..tx.outputs.len() {
+                    let op = OutPoint {
+                        txid,
+                        vout: vout as u32,
+                    };
+                    delta.touch(set, op);
+                    if set.entries.remove(&op).is_none() {
+                        ensure!(
+                            spent_in_block.contains(&op),
+                            "rollback of block #{height}: output {vout} of a block tx is missing from the UTXO set"
+                        );
+                    }
+                }
+            }
+            for (op, out) in spent {
+                delta.touch(set, op);
+                ensure!(
+                    set.entries.insert(op, out).is_none(),
+                    "rollback of block #{height}: a restored output is already unspent"
+                );
+            }
+        }
+
+        let verify_claims = self.full_verification_enabled()?;
+        for (j, blk) in new_blocks.iter().enumerate() {
+            let height = blk.header.height;
+            let at = |e: anyhow::Error| anyhow::anyhow!("reorg block at height {height}: {e}");
+            check_block_body(blk).map_err(at)?;
+            self.ensure_coinbase_bond(blk).map_err(at)?;
+            let context = &prior[prior.len().saturating_sub(HEADER_CONTEXT_WINDOW)..];
+            self.check_header(&blk.header, context).map_err(at)?;
+            let on_fork = &new_blocks[..=j];
+            let verified_job_challenges = self
+                .validate_job_txs(
+                    blk,
+                    set,
+                    |txid| self.lookup_tx_on_fork(on_fork, fork_height, txid),
+                    verify_claims,
+                )
+                .map_err(at)?;
+            // A challenged block is either below the fork (shared, so read
+            // from the store) or an earlier fork block, never this one or later:
+            // the same heights `commit_block` could see.
+            let verified_challenges = prove_block_challenges(blk, |target| {
+                if target < fork_height {
+                    Ok(self.get_block(target)?.map(|b| b.header))
+                } else if target < height {
+                    Ok(new_blocks
+                        .get((target - fork_height) as usize)
+                        .map(|b| b.header.clone()))
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(at)?;
+            let spent = spent_before_apply(set, blk);
+            for tx in &blk.txs {
+                for input in &tx.inputs {
+                    delta.touch(set, input.prev_out);
+                }
+                let txid = tx.txid();
+                for vout in 0..tx.outputs.len() {
+                    delta.touch(
+                        set,
+                        OutPoint {
+                            txid,
+                            vout: vout as u32,
+                        },
+                    );
+                }
+            }
+            apply_block_txs(
+                set,
+                blk,
+                block_reward(height),
+                &verified_challenges,
+                &verified_job_challenges,
+            )
+            .map_err(at)?;
+            prior.push(blk.header.clone());
+            delta.fork_spent.push(spent);
+        }
+        Ok(delta)
+    }
+
+    /// Job-tx lookup for a fork block: the fork blocks up to and including it,
+    /// then the shared chain below the fork. A transaction that only exists in
+    /// the local branch being replaced is not on this chain.
+    fn lookup_tx_on_fork(
+        &self,
+        on_fork: &[Block],
+        fork_height: u64,
+        txid: &Hash,
+    ) -> Option<Transaction> {
+        on_fork
+            .iter()
+            .flat_map(|b| b.txs.iter())
+            .find(|tx| tx.txid() == *txid)
+            .cloned()
+            .or_else(|| match self.get_transaction(txid) {
+                Ok(Some((height, tx))) if height < fork_height => Some(tx),
+                _ => None,
+            })
+    }
+
+    /// Write a staged reorg in one transaction: drop the replaced branch's
+    /// rows, add the fork's, apply the net UTXO change and move the tip. If
+    /// anything fails nothing is committed and the old chain stays intact.
+    fn persist_reorg(
+        &self,
+        disconnected: &[Block],
+        new_blocks: &[Block],
+        set: &UtxoSet,
+        delta: &ReorgDelta,
+        new_work: u128,
+    ) -> Result<()> {
+        // Net UTXO change: each touched outpoint's state before the reorg
+        // against its state now.
+        let mut removed: Vec<(OutPoint, &TxOutput)> = Vec::new();
+        let mut added: Vec<(OutPoint, &TxOutput)> = Vec::new();
+        for (op, before) in &delta.touched {
+            match (before, set.entries.get(op)) {
+                (Some(old), Some(new)) if old == new => {}
+                (old, new) => {
+                    if let Some(old) = old {
+                        removed.push((*op, old));
+                    }
+                    if let Some(new) = new {
+                        added.push((*op, new));
+                    }
+                }
+            }
+        }
+        let sum = |outs: &[(OutPoint, &TxOutput)]| {
+            outs.iter()
+                .try_fold(0u64, |acc, (_, o)| acc.checked_add(o.amount))
+                .ok_or_else(|| anyhow::anyhow!("reorg output amounts overflow u64"))
+        };
+        let (removed_sum, added_sum) = (sum(&removed)?, sum(&added)?);
+        let (old_supply, old_count) = self.utxo_totals()?;
+        let new_supply = old_supply
+            .checked_add(added_sum)
+            .and_then(|s| s.checked_sub(removed_sum))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "supply accounting diverged in reorg: {old_supply} + {added_sum} - {removed_sum}"
+                )
+            })?;
+        let new_count = old_count
+            .checked_add(added.len() as u64)
+            .and_then(|c| c.checked_sub(removed.len() as u64))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "utxo count accounting diverged in reorg: {old_count} + {} - {}",
+                    added.len(),
+                    removed.len()
+                )
+            })?;
+
+        let tip = new_blocks
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("cannot reorg to empty fork"))?;
+        let w = self.db.begin_write()?;
+        {
+            for blk in disconnected {
+                Self::delete_block_rows(&w, blk)?;
+            }
+            for (blk, spent) in new_blocks.iter().zip(&delta.fork_spent) {
+                Self::write_block_rows(&w, blk, &bincode::serialize(blk)?, spent)?;
+            }
+
+            let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
+            let mut by_addr = w.open_table(UTXO_BY_ADDRESS_TABLE)?;
+            for (op, out) in &removed {
+                utxo_tbl.remove(bincode::serialize(op)?.as_slice())?;
+                if let Some(addr) = Self::lock_address(&out.lock) {
+                    by_addr.remove(Self::utxo_addr_key(&addr, op).as_slice())?;
+                }
+            }
+            for (op, out) in &added {
+                let v = bincode::serialize(out)?;
+                utxo_tbl.insert(bincode::serialize(op)?.as_slice(), v.as_slice())?;
+                if let Some(addr) = Self::lock_address(&out.lock) {
+                    by_addr.insert(
+                        Self::utxo_addr_key(&addr, op).as_slice(),
+                        &out.amount.to_le_bytes(),
+                    )?;
+                }
+            }
+
+            let mut meta = w.open_table(META_TABLE)?;
+            meta.insert(META_TIP_HEIGHT, tip.header.height.to_le_bytes().as_slice())?;
+            meta.insert(META_TIP_HASH, tip.header.block_hash().as_slice())?;
+            meta.insert(META_TOTAL_WORK, new_work.to_le_bytes().as_slice())?;
+            meta.insert(META_SUPPLY, new_supply.to_le_bytes().as_slice())?;
+            meta.insert(META_UTXO_COUNT, new_count.to_le_bytes().as_slice())?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// From-genesis reorg body; the caller holds `write_lock`. Validates every
+    /// block of `blocks` (which starts at height 0) and rebuilds all tables.
+    fn reorg_locked(&self, blocks: &[Block]) -> Result<bool> {
         // The reorg rewrites the UTXO table wholesale, so the cached set is stale
         // from this point regardless of whether the reorg succeeds.
         self.invalidate_utxos();
@@ -1320,32 +1728,11 @@ impl ChainStore {
         );
         let mut prev = [0u8; 32];
         let mut headers: Vec<BlockHeader> = Vec::new();
+        // Undo data for every block, written with the rebuilt chain.
+        let mut undo: Vec<SpentOutputs> = Vec::with_capacity(blocks.len());
         for (i, blk) in blocks.iter().enumerate() {
             ensure!(blk.header.height == i as u64, "non-contiguous reorg height");
             ensure!(blk.header.prev_hash == prev, "broken prev_hash in reorg");
-            if i < trusted_prefix {
-                // Local block: its PoW, limits and fraud proofs were checked at
-                // commit, so only replay its transactions.
-                let proven = |pred: fn(&TxKind) -> bool| -> HashSet<Hash> {
-                    blk.txs
-                        .iter()
-                        .filter(|tx| pred(&tx.kind))
-                        .map(|tx| tx.txid())
-                        .collect()
-                };
-                let block_proofs = proven(|k| matches!(k, TxKind::BlockChallenge { .. }));
-                let job_proofs = proven(|k| matches!(k, TxKind::Challenge { .. }));
-                headers.push(blk.header.clone());
-                apply_block_txs(
-                    &mut utxos,
-                    blk,
-                    block_reward(blk.header.height),
-                    &block_proofs,
-                    &job_proofs,
-                )?;
-                prev = blk.header.block_hash();
-                continue;
-            }
             check_block_body(blk).map_err(|e| anyhow::anyhow!("reorg block at height {i}: {e}"))?;
             self.ensure_coinbase_bond(blk)?;
             if i > 0 {
@@ -1366,35 +1753,15 @@ impl ChainStore {
                 },
                 self.full_verification_enabled()?,
             )?;
-            let verified_challenges = {
-                let mut verified = std::collections::HashSet::new();
-                let mut forged_by_height: HashMap<u64, bool> = HashMap::new();
-                for tx in &blk.txs {
-                    if let TxKind::BlockChallenge { block_height } = tx.kind {
-                        let forged = match forged_by_height.get(&block_height) {
-                            Some(v) => *v,
-                            None => {
-                                let target =
-                                    blocks.get(block_height as usize).ok_or_else(|| {
-                                        anyhow::anyhow!(
-                                        "block challenge references unknown height {block_height}"
-                                    )
-                                    })?;
-                                let v = consensus::commitment_is_forged(&target.header)?;
-                                forged_by_height.insert(block_height, v);
-                                v
-                            }
-                        };
-                        ensure!(
-                            forged,
-                            "block challenge at height {block_height} is invalid: commitment is correct"
-                        );
-                        verified.insert(tx.txid());
-                    }
-                }
-                verified
-            };
+            // Only earlier blocks can be challenged, as in `commit_block`.
+            let verified_challenges = prove_block_challenges(blk, |target| {
+                Ok(blocks
+                    .get(target as usize)
+                    .filter(|_| target < i as u64)
+                    .map(|b| b.header.clone()))
+            })?;
             headers.push(blk.header.clone());
+            undo.push(spent_before_apply(&utxos, blk));
             apply_block_txs(
                 &mut utxos,
                 blk,
@@ -1410,33 +1777,15 @@ impl ChainStore {
 
         let w = self.db.begin_write()?;
         {
-            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
-            clear_u64_table(&mut blk_tbl)?;
-            let mut idx_tbl = w.open_table(HASH_TO_HEIGHT_TABLE)?;
-            clear_hash_table(&mut idx_tbl)?;
-            let mut cb_tbl = w.open_table(COINBASE_INDEX_TABLE)?;
-            clear_hash_table(&mut cb_tbl)?;
-            let mut txi_tbl = w.open_table(TX_LOCATION_TABLE)?;
-            clear_hash_table(&mut txi_tbl)?;
-            let mut hist_tbl = w.open_table(ADDRESS_HISTORY_TABLE)?;
-            clear_history_table(&mut hist_tbl)?;
+            clear_u64_table(&mut w.open_table(BLOCKS_TABLE)?)?;
+            clear_hash_table(&mut w.open_table(HASH_TO_HEIGHT_TABLE)?)?;
+            clear_hash_table(&mut w.open_table(COINBASE_INDEX_TABLE)?)?;
+            clear_hash_table(&mut w.open_table(TX_LOCATION_TABLE)?)?;
+            clear_history_table(&mut w.open_table(ADDRESS_HISTORY_TABLE)?)?;
+            clear_u64_table(&mut w.open_table(BLOCK_UNDO_TABLE)?)?;
 
-            for blk in blocks {
-                let bytes = bincode::serialize(blk)?;
-                blk_tbl.insert(blk.header.height, bytes.as_slice())?;
-                idx_tbl.insert(&blk.header.block_hash(), blk.header.height)?;
-                cb_tbl.insert(&blk.txs[0].txid(), blk.header.height)?;
-                for tx in &blk.txs {
-                    let txid = tx.txid();
-                    txi_tbl.insert(&txid, blk.header.height)?;
-                    for addr in Self::output_addresses(tx) {
-                        let mut key = Vec::with_capacity(72);
-                        key.extend_from_slice(&addr);
-                        key.extend_from_slice(&blk.header.height.to_be_bytes());
-                        key.extend_from_slice(&txid);
-                        hist_tbl.insert(key.as_slice(), &txid)?;
-                    }
-                }
+            for (blk, spent) in blocks.iter().zip(&undo) {
+                Self::write_block_rows(&w, blk, &bincode::serialize(blk)?, spent)?;
             }
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
@@ -1483,6 +1832,98 @@ const HEADER_CONTEXT_WINDOW: usize = if consensus::LWMA_WINDOW + 1 > MEDIAN_TIME
 } else {
     MEDIAN_TIME_PAST_WINDOW
 };
+
+/// Outputs a block spent that existed before it, as `(outpoint, output)`.
+type SpentOutputs = Vec<(OutPoint, TxOutput)>;
+
+/// What a staged reorg changed: every touched outpoint's state before the
+/// reorg (`None` = absent), and each fork block's spent outputs (undo data).
+#[derive(Default)]
+struct ReorgDelta {
+    touched: HashMap<OutPoint, Option<TxOutput>>,
+    fork_spent: Vec<SpentOutputs>,
+}
+
+impl ReorgDelta {
+    /// Remember `op`'s state before its first change.
+    fn touch(&mut self, set: &UtxoSet, op: OutPoint) {
+        self.touched
+            .entry(op)
+            .or_insert_with(|| set.entries.get(&op).cloned());
+    }
+}
+
+/// Pre-existing outputs `block` spends, read from `utxos` before the block is
+/// applied. Outputs created and spent inside the block are not included.
+fn spent_before_apply(utxos: &UtxoSet, block: &Block) -> SpentOutputs {
+    let mut spent: HashMap<OutPoint, TxOutput> = HashMap::new();
+    for input in block.txs.iter().flat_map(|tx| tx.inputs.iter()) {
+        if let Some(out) = utxos.entries.get(&input.prev_out) {
+            spent.entry(input.prev_out).or_insert_with(|| out.clone());
+        }
+    }
+    let mut spent: SpentOutputs = spent.into_iter().collect();
+    sort_outputs(&mut spent);
+    spent
+}
+
+/// Distinct outpoints `block` spends that no transaction of the block created.
+fn external_inputs(block: &Block) -> Vec<OutPoint> {
+    let own: HashSet<Hash> = block.txs.iter().map(Transaction::txid).collect();
+    let mut seen = HashSet::new();
+    block
+        .txs
+        .iter()
+        .flat_map(|tx| tx.inputs.iter().map(|i| i.prev_out))
+        .filter(|op| !own.contains(&op.txid) && seen.insert(*op))
+        .collect()
+}
+
+/// Deterministic order for stored undo data.
+fn sort_outputs(outputs: &mut [(OutPoint, TxOutput)]) {
+    outputs.sort_by_key(|(op, _)| (op.txid, op.vout));
+}
+
+/// `address || height_be || txid`, the address-history key.
+fn history_key(addr: &Hash, height: u64, txid: &Hash) -> Vec<u8> {
+    let mut key = Vec::with_capacity(72);
+    key.extend_from_slice(addr);
+    key.extend_from_slice(&height.to_be_bytes());
+    key.extend_from_slice(txid);
+    key
+}
+
+/// Prove every `BlockChallenge` in `block`: the challenged header (from
+/// `header_at`, which returns `None` for a height the block cannot see) must
+/// carry a forged commitment. Returns the proved challenge txids.
+fn prove_block_challenges<F>(block: &Block, header_at: F) -> Result<HashSet<Hash>>
+where
+    F: Fn(u64) -> Result<Option<BlockHeader>>,
+{
+    let mut verified = HashSet::new();
+    let mut forged_by_height: HashMap<u64, bool> = HashMap::new();
+    for tx in &block.txs {
+        if let TxKind::BlockChallenge { block_height } = tx.kind {
+            let forged = match forged_by_height.get(&block_height) {
+                Some(v) => *v,
+                None => {
+                    let target = header_at(block_height)?.ok_or_else(|| {
+                        anyhow::anyhow!("block challenge references unknown height {block_height}")
+                    })?;
+                    let v = consensus::commitment_is_forged(&target)?;
+                    forged_by_height.insert(block_height, v);
+                    v
+                }
+            };
+            ensure!(
+                forged,
+                "block challenge at height {block_height} is invalid: commitment is correct"
+            );
+            verified.insert(tx.txid());
+        }
+    }
+    Ok(verified)
+}
 
 /// Context-free block rules: merkle root, size and count limits, no duplicate
 /// transactions, exactly one leading coinbase that mints no covenant outputs,
@@ -2646,6 +3087,432 @@ mod tests {
         assert!(err.contains("covenant"), "unexpected error: {err}");
         assert_eq!(store.tip().unwrap().unwrap().1, local1.header.block_hash());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reorg_reads_no_blocks_below_the_header_context() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_reorg_reads_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = test_store(&path);
+        let fork_height = HEADER_CONTEXT_WINDOW as u64 + 11;
+        let fx = fork_fixture(fork_height + 8, fork_height, fork_height + 10);
+        for blk in &fx.local {
+            store.commit_block(blk).unwrap();
+        }
+
+        store.block_reads.lock().unwrap().clear();
+        assert!(store
+            .try_reorg_from(fork_height, &fx.fork[fork_height as usize..])
+            .unwrap());
+        assert_eq!(
+            store.tip().unwrap().unwrap().1,
+            fx.fork.last().unwrap().header.block_hash()
+        );
+
+        // Only genesis (the chain id), the header context of the fork's first
+        // block and the replaced branch are read; the old path read every block.
+        let floor = fork_height - HEADER_CONTEXT_WINDOW as u64;
+        assert!(
+            floor > 1,
+            "the chain must be longer than the context window"
+        );
+        let reads = store.block_reads.lock().unwrap().clone();
+        let below: Vec<u64> = reads
+            .iter()
+            .copied()
+            .filter(|&h| h != 0 && h < floor)
+            .collect();
+        assert!(
+            below.is_empty(),
+            "reorg read blocks below the fork context: {below:?}"
+        );
+        let depth = fx.local.len() as u64 - fork_height;
+        assert!(
+            reads.len() as u64 <= 1 + HEADER_CONTEXT_WINDOW as u64 + depth,
+            "reorg read {} blocks",
+            reads.len()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_incremental_reorg_matches_block_by_block_sync() {
+        let pid = std::process::id();
+        let paths: Vec<_> = ["reorged", "legacy", "synced"]
+            .iter()
+            .map(|n| std::env::temp_dir().join(format!("pearlite_reorg_eq_{n}_{pid}.redb")))
+            .collect();
+        for p in &paths {
+            let _ = std::fs::remove_file(p);
+        }
+        // Ten local blocks above the fork point are replaced by thirteen.
+        let fork_height = 5;
+        let fx = fork_fixture(fork_height + 9, fork_height, fork_height + 12);
+
+        let reorged = test_store(&paths[0]);
+        let legacy = test_store(&paths[1]);
+        for blk in &fx.local {
+            reorged.commit_block(blk).unwrap();
+            legacy.commit_block(blk).unwrap();
+        }
+        // Blocks committed before undo data existed have none: the replaced
+        // branch's spent outputs come back through the tx index instead.
+        legacy.drop_undo_data(fork_height);
+        let synced = test_store(&paths[2]);
+        for blk in &fx.fork {
+            synced.commit_block(blk).unwrap();
+        }
+
+        let fork_blocks = &fx.fork[fork_height as usize..];
+        assert!(reorged.try_reorg_from(fork_height, fork_blocks).unwrap());
+        assert!(legacy.try_reorg_from(fork_height, fork_blocks).unwrap());
+
+        // Every table, including address history, tx location, coinbase index,
+        // undo data and the supply / UTXO-count / work metadata, matches.
+        assert_same_tables(&reorged, &synced);
+        assert_same_tables(&legacy, &synced);
+        assert_eq!(
+            reorged.utxo_totals().unwrap(),
+            synced.utxo_totals().unwrap()
+        );
+        assert_eq!(reorged.tip().unwrap(), synced.tip().unwrap());
+
+        // Spot checks on the explorer indexes the reorg had to move.
+        assert_eq!(
+            reorged.tx_height(&fx.tx1.txid()).unwrap(),
+            Some(fork_height)
+        );
+        assert_eq!(reorged.tx_height(&fx.tx2.txid()).unwrap(), None);
+        assert_eq!(
+            reorged.tx_height(&fx.tx3.txid()).unwrap(),
+            Some(fork_height + 2)
+        );
+        for blk in &fx.local[fork_height as usize..] {
+            assert_eq!(reorged.coinbase_height(&blk.txs[0].txid()).unwrap(), None);
+        }
+        assert_eq!(
+            reorged.address_history(&fx.addr_c, None, 100).unwrap(),
+            synced.address_history(&fx.addr_c, None, 100).unwrap()
+        );
+
+        // The cached set the reorg updated in place equals the one on disk.
+        {
+            let cached = reorged.utxos().as_ref().unwrap().entries.clone();
+            assert_eq!(cached, reorged.load_utxo_set().unwrap().entries);
+        }
+        // And both nodes go on to accept the same next block.
+        let headers = synced.recent_headers(HEADER_CONTEXT_WINDOW).unwrap();
+        let next = build_block_to(
+            fx.fork.len() as u64,
+            fx.fork.last().unwrap().header.block_hash(),
+            retarget_difficulty_target(&headers, 60),
+            headers.last().unwrap().timestamp + 60,
+            fx.addr_a,
+        );
+        for store in [&reorged, &legacy, &synced] {
+            store.commit_block(&next).unwrap();
+        }
+        assert_same_tables(&reorged, &synced);
+        assert_same_tables(&legacy, &synced);
+
+        for p in &paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn test_failed_reorg_leaves_the_old_chain_intact() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_reorg_fail_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = test_store(&path);
+        let fork_height = 5;
+        let fx = fork_fixture(fork_height + 5, fork_height, fork_height + 8);
+        for blk in &fx.local {
+            store.commit_block(blk).unwrap();
+        }
+        // The fork's last block spends block 2's coinbase again, which an
+        // earlier fork block already spent: it fails only after the local
+        // branch has been rolled back and every other fork block applied.
+        let mut fork = fx.fork[fork_height as usize..].to_vec();
+        let last = fork.pop().unwrap();
+        fork.push(build_block_with_txs(
+            last.header.height,
+            last.header.prev_hash,
+            last.header.difficulty_target,
+            last.header.timestamp,
+            vec![fx.tx3.clone()],
+        ));
+
+        let before = dump_tables(&store);
+        let tip = store.tip().unwrap();
+        let err = store
+            .try_reorg_from(fork_height, &fork)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reorg block at height"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(store.tip().unwrap(), tip);
+        assert_eq!(dump_tables(&store), before);
+
+        // The half-applied cached set was dropped: the next local block is
+        // accepted against a set reloaded from the untouched disk.
+        let loads = store.utxo_loads.load(std::sync::atomic::Ordering::Relaxed);
+        let headers = store.recent_headers(HEADER_CONTEXT_WINDOW).unwrap();
+        let next = build_block_to(
+            fx.local.len() as u64,
+            fx.local.last().unwrap().header.block_hash(),
+            retarget_difficulty_target(&headers, 60),
+            headers.last().unwrap().timestamp + 60,
+            fx.addr_a,
+        );
+        store.commit_block(&next).unwrap();
+        assert_eq!(
+            store.utxo_loads.load(std::sync::atomic::Ordering::Relaxed),
+            loads + 1
+        );
+        let full = store.load_utxo_set().unwrap();
+        let (supply, count) = store.utxo_totals().unwrap();
+        assert_eq!(supply, full.entries.values().map(|o| o.amount).sum::<u64>());
+        assert_eq!(count, full.entries.len() as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn test_store(path: &Path) -> ChainStore {
+        let store = ChainStore::open(path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+        store.set_target_block_time(60).unwrap();
+        store
+    }
+
+    impl ChainStore {
+        /// Remove the undo rows from `height` up, as on a store whose blocks
+        /// were committed before undo data existed.
+        fn drop_undo_data(&self, height: u64) {
+            let w = self.db.begin_write().unwrap();
+            {
+                let mut undo = w.open_table(BLOCK_UNDO_TABLE).unwrap();
+                let tip = self.tip().unwrap().unwrap().0;
+                for h in height..=tip {
+                    assert!(undo.remove(h).unwrap().is_some());
+                }
+            }
+            w.commit().unwrap();
+        }
+    }
+
+    /// Assert two stores hold identical rows, naming the first table and key
+    /// that differ instead of printing every row.
+    fn assert_same_tables(actual: &ChainStore, expected: &ChainStore) {
+        for ((name, a), (_, e)) in dump_tables(actual).into_iter().zip(dump_tables(expected)) {
+            let a: std::collections::BTreeMap<_, _> = a.into_iter().collect();
+            let e: std::collections::BTreeMap<_, _> = e.into_iter().collect();
+            for key in a.keys().chain(e.keys()) {
+                assert!(
+                    a.get(key) == e.get(key),
+                    "table {name} differs at key {key:02x?}: {} vs {}",
+                    a.get(key).map_or("absent".into(), |v| format!("{v:02x?}")),
+                    e.get(key).map_or("absent".into(), |v| format!("{v:02x?}")),
+                );
+            }
+        }
+    }
+
+    /// One table's rows as `(key, value)` bytes.
+    type TableRows = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// Every row of every table, as bytes, in key order.
+    fn dump_tables(store: &ChainStore) -> Vec<(&'static str, TableRows)> {
+        macro_rules! rows {
+            ($r:expr, $table:expr, |$k:ident, $v:ident| $key:expr, $val:expr) => {{
+                let tbl = $r.open_table($table).unwrap();
+                let mut out = Vec::new();
+                for entry in tbl.iter().unwrap() {
+                    let (k, v) = entry.unwrap();
+                    let ($k, $v) = (k.value(), v.value());
+                    out.push(($key, $val));
+                }
+                out
+            }};
+        }
+        let r = store.db.begin_read().unwrap();
+        vec![
+            (
+                "blocks",
+                rows!(r, BLOCKS_TABLE, |k, v| k.to_be_bytes().to_vec(), v.to_vec()),
+            ),
+            (
+                "hash_to_height",
+                rows!(
+                    r,
+                    HASH_TO_HEIGHT_TABLE,
+                    |k, v| k.to_vec(),
+                    v.to_be_bytes().to_vec()
+                ),
+            ),
+            (
+                "utxos",
+                rows!(r, UTXOS_TABLE, |k, v| k.to_vec(), v.to_vec()),
+            ),
+            (
+                "meta",
+                rows!(r, META_TABLE, |k, v| k.as_bytes().to_vec(), v.to_vec()),
+            ),
+            (
+                "coinbase_index",
+                rows!(
+                    r,
+                    COINBASE_INDEX_TABLE,
+                    |k, v| k.to_vec(),
+                    v.to_be_bytes().to_vec()
+                ),
+            ),
+            (
+                "tx_location",
+                rows!(
+                    r,
+                    TX_LOCATION_TABLE,
+                    |k, v| k.to_vec(),
+                    v.to_be_bytes().to_vec()
+                ),
+            ),
+            (
+                "address_history",
+                rows!(r, ADDRESS_HISTORY_TABLE, |k, v| k.to_vec(), v.to_vec()),
+            ),
+            (
+                "utxo_by_address",
+                rows!(r, UTXO_BY_ADDRESS_TABLE, |k, v| k.to_vec(), v.to_vec()),
+            ),
+            (
+                "block_undo",
+                rows!(
+                    r,
+                    BLOCK_UNDO_TABLE,
+                    |k, v| k.to_be_bytes().to_vec(),
+                    v.to_vec()
+                ),
+            ),
+        ]
+    }
+
+    /// A local chain (mined to A) and a heavier fork (mined to B) sharing
+    /// blocks `0..fork_height`.
+    /// Transfers make the rollback restore spent outputs: `tx1` (block 1's
+    /// coinbase to B) and `tx2` (B to C, a same-block spend of `tx1`) sit in
+    /// the local branch at `fork_height + 1`; the fork includes `tx1` at
+    /// `fork_height` and `tx3` (block 2's coinbase to C) at `fork_height + 2`.
+    struct ForkFixture {
+        local: Vec<Block>,
+        fork: Vec<Block>,
+        tx1: Transaction,
+        tx2: Transaction,
+        tx3: Transaction,
+        addr_a: Hash,
+        addr_c: Hash,
+    }
+
+    fn fork_fixture(local_tip: u64, fork_height: u64, fork_tip: u64) -> ForkFixture {
+        assert!(fork_height >= 3 && fork_tip > local_tip && fork_tip >= fork_height + 2);
+        let key_a = SigningKey::generate();
+        let key_b = SigningKey::generate();
+        let (addr_a, addr_b, addr_c) = (key_a.address(), key_b.address(), [0xc3u8; 32]);
+        let extend = |chain: &mut Vec<Block>,
+                      upto: u64,
+                      skew: u64,
+                      miner: Hash,
+                      txs_at: &dyn Fn(u64) -> Vec<Transaction>| {
+            let mut headers: Vec<BlockHeader> = chain.iter().map(|b| b.header.clone()).collect();
+            for h in chain.len() as u64..=upto {
+                let target = retarget_difficulty_target(&headers, 60);
+                let prev = chain.last().unwrap().header.block_hash();
+                let ts = 1_700_000_000 + h * 60 + skew;
+                let txs = txs_at(h);
+                let blk = if txs.is_empty() {
+                    build_block_to(h, prev, target, ts, miner)
+                } else {
+                    build_block_with_txs(h, prev, target, ts, txs)
+                };
+                headers.push(blk.header.clone());
+                chain.push(blk);
+            }
+        };
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let mut shared = vec![build_block_to(0, [0u8; 32], easy, 1_700_000_000, addr_a)];
+        extend(&mut shared, fork_height - 1, 0, addr_a, &|_| vec![]);
+        let chain_id = shared[0].header.block_hash();
+        let transfer = |key: &SigningKey, prev: OutPoint, spent: &TxOutput, amount, to| {
+            let mut tx = Transaction {
+                kind: TxKind::Transfer,
+                inputs: vec![TxInput {
+                    prev_out: prev,
+                    sig_type: utxo::SigType::MlDsa44,
+                    pubkey: Vec::new(),
+                    signature: Vec::new(),
+                }],
+                outputs: vec![TxOutput {
+                    amount,
+                    lock: OutputLock::PqcHash(to),
+                }],
+            };
+            tx.sign_all(key, std::slice::from_ref(spent), &chain_id);
+            tx
+        };
+        let coinbase_out = |blk: &Block| {
+            (
+                OutPoint {
+                    txid: blk.txs[0].txid(),
+                    vout: 0,
+                },
+                blk.txs[0].outputs[0].clone(),
+            )
+        };
+        let (op1, out1) = coinbase_out(&shared[1]);
+        let tx1 = transfer(&key_a, op1, &out1, 1_000, addr_b);
+        let tx2 = transfer(
+            &key_b,
+            OutPoint {
+                txid: tx1.txid(),
+                vout: 0,
+            },
+            &tx1.outputs[0],
+            900,
+            addr_c,
+        );
+        let (op2, out2) = coinbase_out(&shared[2]);
+        let tx3 = transfer(&key_a, op2, &out2, 2_000, addr_c);
+
+        let mut local = shared.clone();
+        extend(&mut local, local_tip, 0, addr_a, &|h| {
+            if h == fork_height + 1 {
+                vec![tx1.clone(), tx2.clone()]
+            } else {
+                vec![]
+            }
+        });
+        let mut fork = shared;
+        extend(&mut fork, fork_tip, 7, addr_b, &|h| {
+            if h == fork_height {
+                vec![tx1.clone()]
+            } else if h == fork_height + 2 {
+                vec![tx3.clone()]
+            } else {
+                vec![]
+            }
+        });
+        ForkFixture {
+            local,
+            fork,
+            tx1,
+            tx2,
+            tx3,
+            addr_a,
+            addr_c,
+        }
     }
 
     #[test]
