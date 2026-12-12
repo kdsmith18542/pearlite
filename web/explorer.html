@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pearlite Explorer</title>
+<meta name="description" content="Blocks, transactions and addresses on the Pearlite (PRLT) chain, with the pool's shares and payout state.">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'%3E%3Crect width='8' height='8' fill='%23E4E6E1'/%3E%3Cpath d='M0 1h8M0 3h8M0 5h8M0 7h8' stroke='%231F6F78'/%3E%3Cpath d='M0 2h8M0 6h8' stroke='%239A4A6E'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap">
+    <a class="mark" href="/">Pearlite</a>
+    <span class="badge" id="badge" hidden></span>
+    <nav class="top-nav" aria-label="Site">
+      <a href="/">Home</a>
+      <a href="#/" id="nav-chain" aria-current="page">Explorer</a>
+      <a href="#/pool" id="nav-pool">Pool</a>
+      <a href="/#wallet">Wallet</a>
+      <a href="https://github.com/kdsmith18542/pearlite">Source</a>
+    </nav>
+    <form class="search" id="search-form" role="search">
+      <label class="sr-only" for="q">Search the chain</label>
+      <input id="q" name="q" type="search" placeholder="height, block hash, txid or address" autocomplete="off" spellcheck="false">
+      <button class="btn sm plain" type="submit">Search</button>
+    </form>
+  </div>
+</header>
+
+<main class="wrap" id="main">
+  <div class="stats" id="stats" aria-label="Chain figures"></div>
+  <p class="status" id="status" role="status" aria-live="polite">Reading the chain…</p>
+  <div id="view"></div>
+</main>
+
+<footer class="site wrap">
+  <span>Pearlite (PRLT)</span>
+  <a href="/">Home</a>
+  <a href="https://github.com/kdsmith18542/pearlite">Source code</a>
+  <a href="https://github.com/kdsmith18542/pearlite/tree/main/docs">Documentation</a>
+  <a href="https://github.com/kdsmith18542/pearlite/blob/main/docs/TESTNET.md">Testnet guide</a>
+  <span>MIT or Apache-2.0</span>
+</footer>
+
+<script src="explorer.js"></script>
+</body>
+</html>

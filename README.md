@@ -53,7 +53,21 @@ UTXO covenants, canonical binary hashing and integer-only consensus.
 | `crates/pouw-miner` | Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel, optional CUDA `dp4a` backend, CPU fallback, and benchmark runner |
 | `crates/storage` | Persistent `redb` chain & UTXO store, on-chain job payloads, and a content-addressed BLAKE3 blob store |
 | `crates/node` | Full node (`run`), P2P gossip, JSON-RPC, Stratum-PRLT pool (`pool` / `pool-mine`), challenge watcher, devnet runner, and GPU benchmark |
-| `crates/wallet` | CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`) over node JSON-RPC |
+| `crates/wallet` | CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`) over node JSON-RPC, and the signing library the desktop wallet uses |
+
+The native desktop wallet lives in `apps/wallet-desktop`. It is kept outside the
+Cargo workspace on purpose, so building the protocol crates does not compile a
+GUI: it owns its keys, signs locally, and reaches the chain through a read-only
+RPC endpoint and peer gossip. It has no browser engine.
+
+## Front end
+
+The node serves the front end too: the explorer at `GET /`, a homepage at
+`GET /home`, and the stylesheet and scripts the pages use. The same files in
+`web/` can be served by a reverse proxy instead, with the explorer proxied; see
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) section 5. Every response carries a
+strict `Content-Security-Policy` and `nosniff`/`DENY` framing headers, RPC
+replies are `no-store`, and static files are revalidated with an `ETag`.
 
 ---
 
@@ -83,8 +97,13 @@ cargo run -j 8 --release -p node -- verify --data-dir ./data/chain.redb
 
 # Serve the block explorer and JSON-RPC at http://127.0.0.1:9332/
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb
+# The homepage preview is at http://127.0.0.1:9332/home
 # Add a read-only listener for a public explorer behind a reverse proxy
 cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --public-rpc 127.0.0.1:9334
+
+# Native desktop wallet (offline keys, no browser engine)
+cd apps/wallet-desktop && cargo build -j 8 --release
+./target/release/pearlite-wallet
 
 # Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
 cargo run -j 8 --release -p node -- devnet --blocks 4

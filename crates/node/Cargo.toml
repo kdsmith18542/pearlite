@@ -11,10 +11,20 @@ cuda = ["pouw-miner/cuda"]
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+bincode.workspace = true
 clap.workspace = true
 consensus = { path = "../consensus" }
 ed25519-dalek.workspace = true
 hex.workspace = true
+# UPnP (IGD) port mapping for `--upnp`. `default-features = false` leaves out
+# the blocking (attohttpc) client; `aio_tokio` is the async API upnp.rs uses.
+igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"] }
+# igd-next's async provider sends its SOAP requests through
+# `hyper_util::rt::TokioExecutor`, which hyper-util only exports behind its
+# `tokio` feature. igd-next does not enable that feature in its own manifest, so
+# declare it here; Cargo unifies the features of the one shared hyper-util 0.1
+# instance and the provider resolves.
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 pouw-miner = { path = "../pouw-miner" }
 rand.workspace = true
 serde.workspace = true
@@ -22,3 +32,4 @@ serde_json.workspace = true
 storage = { path = "../storage" }
 tokio.workspace = true
 utxo = { path = "../utxo" }
+zeroize = "1"

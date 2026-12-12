@@ -13,7 +13,7 @@
 When no paid `JobEscrow` tasks are available, miners compute a deterministic $N \times N$ integer GEMM:
 
 1. **Seed Derivation:**
-   $$\text{seed} = \text{BLAKE3}(\texttt{"PRLT-WORK-SEED-V1"} \parallel \text{height} \parallel \text{prev\_hash} \parallel \text{merkle\_root} \parallel \text{timestamp} \parallel \text{difficulty\_target} \parallel \text{nonce} \parallel \text{mode} \parallel \text{matrix\_dim})$$
+   $$\text{seed} = \text{BLAKE3}(\texttt{"PRLT-WORK-SEED-V2"} \parallel \text{height} \parallel \text{prev\_hash} \parallel \text{merkle\_root} \parallel \text{timestamp} \parallel \text{difficulty\_target} \parallel \text{nonce} \parallel \text{mode} \parallel \text{matrix\_dim})$$
    Fields use the canonical binary encoding, so the work mode and dimension cannot be changed after mining.
 2. **Matrix Generation:**
    `A` and `B` ($N \times N$ `i8` matrices) are expanded deterministically from `seed` via `BLAKE3` XOF (`"POUW_INT8_GEMM_V1" || seed`).

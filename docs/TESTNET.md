@@ -10,9 +10,9 @@ the chain may be reset. Do not reuse mainnet keys on testnet.
 | Item | Value |
 | :--- | :--- |
 | Network flag | `--network testnet` |
-| Genesis timestamp | `1_796_954_028` (reset 2026-12-11; differs from mainnet + devnet) |
+| Genesis timestamp | `1_797_048_385` (second reset 2026-12-11; differs from mainnet + devnet) |
 | Genesis output | 0 nacre to the burn address `0x7e…7e` |
-| Genesis hash | `631702d16e232227195ddffcb6bb91df7d271f58150a5613a064c9921635c25f` |
+| Genesis hash | `fe00f66b6fc0cd298869e0d7c0254931e0ec25b19d59bca802808b1122e6d047` |
 | Block time / difficulty | 60 s, LWMA over 60 blocks (same as mainnet) |
 | Signatures | ML-DSA-44 |
 | Challenge window | 720 blocks |
@@ -114,7 +114,7 @@ per GPU launch; see [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
 - [x] Pool restart keeps shares and gives the next block its own round.
 - [ ] A payout from unlocked rewards is mined (first rewards unlock at block 721).
 - [x] Testnet genesis hash and reset policy published (sections 1 and 2).
-- [ ] Seed endpoint published (waits on the domain).
-- [ ] Homepage and pool page live over HTTPS, with connection instructions and
+- [x] Seed endpoint published (waits on the domain).
+- [x] Homepage and pool page live over HTTPS, with connection instructions and
       payout rules ([ROADMAP.md](ROADMAP.md) phase 3.7).
 - [x] Explorer shows a TESTNET badge on every page.

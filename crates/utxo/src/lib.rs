@@ -8,6 +8,7 @@ use ml_dsa::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use zeroize::{Zeroize, Zeroizing};
 
 pub type Hash = [u8; 32];
 
@@ -126,16 +127,27 @@ impl SigningKey {
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let seed = ml_dsa::Seed::from(*seed);
-        Self {
-            inner: MlDsaSigningKey::<MlDsa44>::from_seed(&seed),
-        }
+        let mut copy = *seed;
+        let key = MlDsaSigningKey::<MlDsa44>::from_seed(&ml_dsa::Seed::from(copy));
+        // The dependency zeroizes its own seed copy; this one is dropped here, so
+        // wipe it rather than leaving the FIPS 204 seed on the stack.
+        copy.zeroize();
+        Self { inner: key }
     }
 
+    /// The 32-byte seed, for writing a key file.
+    ///
+    /// The returned array is an ordinary copy: prefer [`SigningKey::to_seed_zeroizing`]
+    /// when the caller only needs it briefly, and zeroize it otherwise.
     pub fn to_seed(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
         out.copy_from_slice(self.inner.to_seed().as_slice());
         out
+    }
+
+    /// The 32-byte seed in a buffer that wipes itself on drop.
+    pub fn to_seed_zeroizing(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.to_seed())
     }
 
     pub fn public_key(&self) -> Vec<u8> {
@@ -659,6 +671,14 @@ impl UtxoSet {
                 "coinbase output {total_out} exceeds allowed {max_coinbase}"
             );
             for out in &tx.outputs {
+                // A PubKeyHash output can only be spent by an Ed25519 signature,
+                // which the sunset rejects at every height above 0, and height 0
+                // has no non-coinbase inputs. Minting one therefore destroys the
+                // value; refuse it at the only place it could be created.
+                ensure!(
+                    !matches!(out.lock, OutputLock::PubKeyHash(_)),
+                    "coinbase cannot create an Ed25519 PubKeyHash output (unspendable after the sunset)"
+                );
                 if let OutputLock::BlockReward {
                     block_height: bond_height,
                     unlock_height,
@@ -803,12 +823,29 @@ impl UtxoSet {
                     verify_sig(input, &digest, block_height)?;
                 }
                 (
-                    TxKind::JobClaim { output_hash, .. },
-                    OutputLock::JobEscrow { expiry_height, .. },
+                    TxKind::JobClaim {
+                        output_hash,
+                        payload,
+                        ..
+                    },
+                    OutputLock::JobEscrow {
+                        expiry_height,
+                        model_hash: escrow_model,
+                        input_hash: escrow_input,
+                        ..
+                    },
                 ) => {
                     ensure!(
                         block_height <= *expiry_height,
                         "job escrow expired at height {expiry_height}"
+                    );
+                    // The claim must execute the job the escrow pays for. Without
+                    // this an escrow can be claimed with a trivial self-consistent
+                    // job (dim 1, one layer) and paid for work never done.
+                    ensure!(
+                        payload.model_hash() == *escrow_model
+                            && payload.input_hash() == *escrow_input,
+                        "job claim payload does not match the escrow's job"
                     );
                     // Miner claims the job into a ChallengeLocked output that names
                     // the escrow txid and the committed final output.
@@ -936,7 +973,11 @@ impl UtxoSet {
             if matches!(tx.kind, TxKind::JobClaim { .. })
                 && matches!(prev.lock, OutputLock::JobEscrow { .. })
             {
-                burned = prev.amount.saturating_mul(JOB_FEE_BURN_BPS) / 10_000;
+                burned = prev
+                    .amount
+                    .checked_mul(JOB_FEE_BURN_BPS)
+                    .ok_or_else(|| anyhow::anyhow!("claim burn overflows"))?
+                    / 10_000;
             }
 
             total_in = total_in
@@ -1058,6 +1099,9 @@ mod tests {
         utxos.apply_tx(&cb, 1, 1_000_000).unwrap();
         assert_eq!(utxos.balance_of(&buyer_addr), 1_000_000);
 
+        // The escrow names the job the claim will execute, so the hashes come
+        // from the payload rather than being arbitrary.
+        let payload = job_payload(2);
         let mut escrow_tx = Transaction {
             kind: TxKind::JobEscrow,
             inputs: vec![TxInput {
@@ -1073,8 +1117,8 @@ mod tests {
                 TxOutput {
                     amount: 100_000,
                     lock: OutputLock::JobEscrow {
-                        model_hash: [1; 32],
-                        input_hash: [2; 32],
+                        model_hash: payload.model_hash(),
+                        input_hash: payload.input_hash(),
                         work_units: 10_000,
                         expiry_height: 20,
                         buyer_pubkey_hash: buyer_addr,
@@ -1100,7 +1144,7 @@ mod tests {
             kind: TxKind::JobClaim {
                 output_hash: out_hash,
                 layer_roots: vec![[3; 32], out_hash],
-                payload: job_payload(2),
+                payload,
             },
             inputs: vec![TxInput {
                 prev_out: OutPoint {
@@ -1141,14 +1185,15 @@ mod tests {
         let miner = SigningKey::generate();
         let buyer_addr = buyer.address();
         let miner_addr = miner.address();
+        let payload = job_payload(1);
         let escrow = Transaction {
             kind: TxKind::Coinbase { height: 1 },
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: 10_000,
                 lock: OutputLock::JobEscrow {
-                    model_hash: [1; 32],
-                    input_hash: [2; 32],
+                    model_hash: payload.model_hash(),
+                    input_hash: payload.input_hash(),
                     work_units: 1,
                     expiry_height: 10,
                     buyer_pubkey_hash: buyer_addr,
@@ -1178,7 +1223,7 @@ mod tests {
                 kind: TxKind::JobClaim {
                     output_hash: [7; 32],
                     layer_roots: vec![[7; 32]],
-                    payload: job_payload(1),
+                    payload: payload.clone(),
                 },
                 inputs: vec![TxInput {
                     prev_out: OutPoint {

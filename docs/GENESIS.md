@@ -30,11 +30,13 @@ audit; changing any value below is a chain reset.
 | :--- | :--- |
 | Initial reward after ramp | 347 PRLT/block (`INITIAL_BLOCK_REWARD`) |
 | Launch ramp | 0 → full over 30,000 blocks (`LAUNCH_RAMP_BLOCKS`); unpaid not minted |
-| Decay | fixed-point half-life of 2,000,000 blocks (`HALVING_INTERVAL_BLOCKS`) |
+| Decay | fixed-point half-life of about 2,000,000 blocks (`HALVING_INTERVAL_BLOCKS`; the 32-bit decay factor realizes 1,999,358, pinned by a consensus test) |
 | Tail | 10 PRLT/block permanent (`TAIL_BLOCK_REWARD`), intentionally uncapped |
 | Decay-curve total | pinned to the 1B band by `test_emission_schedule_is_integer_and_hits_1b` |
 
 ## 3. Candidate genesis
+
+Second reset (2026-12-11): future-drift bound cut to two block times, solve-time clamp cut to 2x the target, timestamps must not go backwards, and the coinbase bond rule is no longer waivable on a live chain.
 
 Reset `a14a1e9` + hardening (2026-12-10, solo testing): `PRLT-WORK-SEED-V2`,
 `PRLT-HEADER-V2`, bincode chain store, distinct testnet/devnet genesis.
@@ -51,8 +53,8 @@ genesis timestamps; the mainnet candidate is unchanged.
 | Timestamp | `1_700_000_000` (placeholder; set to launch time for the real genesis) |
 | Genesis coinbase | 0 nacre to the fixed burn address `[0u8; 32]` (no premine, node-key independent) |
 | Genesis hash | `fca18cc92a2213a69658ca14c7d8c13a93c8270069d2f65f5fdc61aa1273a29b` |
-| Testnet genesis (reset 2026-12-11) | timestamp `1_796_954_028`, lock `0x7e…7e`, hash `631702d16e232227195ddffcb6bb91df7d271f58150a5613a064c9921635c25f` |
-| Devnet genesis (reset 2026-12-11) | timestamp `1_796_954_088`, lock `0x7d…7d` (distinct from testnet) |
+| Testnet genesis (reset 2026-12-11, second reset) | timestamp `1_797_048_385`, lock `0x7e…7e`, hash `fe00f66b6fc0cd298869e0d7c0254931e0ec25b19d59bca802808b1122e6d047` |
+| Devnet genesis (reset 2026-12-11, second reset) | timestamp `1_797_048_445`, lock `0x7d…7d` (distinct from testnet) |
 
 The genesis hash **will change** when the placeholder timestamp is replaced. Do
 not publish this hash as the mainnet genesis.

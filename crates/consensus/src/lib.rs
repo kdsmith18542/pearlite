@@ -38,7 +38,10 @@ pub const MAX_TXS_PER_BLOCK: usize = 10_000;
 /// Node policy: minimum relay fee in nacre per canonical byte.
 pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
 /// Reject timestamps more than two hours ahead of local wall clock.
-pub const MAX_FUTURE_DRIFT_SECS: u64 = 2 * 60 * 60;
+/// How far ahead of the local clock a header timestamp may be. It must stay close
+/// to the block time: a large allowance lets a miner stamp blocks far ahead so
+/// the retarget sees maximum solve times and eases the target.
+pub const MAX_FUTURE_DRIFT_SECS: u64 = 2 * 60;
 /// Median-time-past window (11 headers, Bitcoin-style).
 pub const MEDIAN_TIME_PAST_WINDOW: usize = 11;
 /// Consensus-fixed mining working-set ceiling (two INT8 matrices + INT32 output).
@@ -50,6 +53,11 @@ pub const MAX_JOB_MACS_PER_BLOCK: u64 = 8_388_608;
 /// Maximum reorg depth (blocks). Deeper forks need manual checkpoint, not auto-reorg.
 /// Set to the challenge window (720 blocks / ~12h) so bonded outputs stay safe.
 pub const MAX_REORG_DEPTH: u64 = 720;
+
+/// Most MACs one claim can cost: a maximum-shape payload (`MAX_JOB_DIM` cubed,
+/// `MAX_JOB_LAYERS` layers). A challenge re-executes the challenged claim's
+/// payload, so it is charged this much against the per-block budget.
+pub const MAX_JOB_MACS_PER_CLAIM: u64 = 4_194_304;
 
 /// Deterministic MACs for one `ComputeJobPayload`: `dim^3` per layer.
 pub fn job_macs(payload: &ComputeJobPayload) -> u64 {
@@ -261,8 +269,19 @@ pub fn generate_matrices(seed: &Hash, dim: u32) -> (Vec<i8>, Vec<i8>) {
 pub fn generate_matrices_into(seed: &Hash, dim: u32, a: &mut [i8], b: &mut [i8]) {
     let n = dim as usize;
     let total = n * n;
-    debug_assert_eq!(a.len(), total);
-    debug_assert_eq!(b.len(), total);
+    // The copy below is raw: a short slice would write out of bounds in release
+    // builds. This is a safe, public function, so the length must be a hard
+    // requirement, not a debug assertion.
+    assert_eq!(
+        a.len(),
+        total,
+        "matrix A buffer must be dim*dim = {total} bytes"
+    );
+    assert_eq!(
+        b.len(),
+        total,
+        "matrix B buffer must be dim*dim = {total} bytes"
+    );
     let mut buf = vec![0u8; total * 2];
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"POUW_INT8_GEMM_V1");
@@ -521,6 +540,10 @@ pub fn retarget_difficulty_target(
     let window_start = recent_headers.len().saturating_sub(LWMA_WINDOW + 1);
     let slice = &recent_headers[window_start..];
     let n = slice.len() - 1;
+    // Solve times are heavy-tailed, so a cap several times the target keeps a rare
+    // very long block from biasing the average. The lever that mattered for the
+    // difficulty-collapse attack is `MAX_FUTURE_DRIFT_SECS`: with a two-block-time
+    // allowance a miner can bank only about one maximum-solve step, not twenty.
     let max_solve = target_block_time_secs.saturating_mul(6).max(1);
 
     let mut weighted_solve: u128 = 0;
@@ -657,6 +680,90 @@ mod tests {
         assert_ne!(padded.block_hash(), header.block_hash());
         let err = verify_pouw_full(&padded).unwrap_err().to_string();
         assert!(err.contains("exactly"), "unexpected error: {err}");
+    }
+
+    /// A miner cannot collapse the target by stamping blocks ahead of the clock.
+    ///
+    /// The greedy strategy stamps every block as late as the rules allow
+    /// (`now + MAX_FUTURE_DRIFT_SECS`) while blocks are found at the target rate.
+    /// Because the allowance shifts every timestamp by the same amount, the
+    /// measured solve time stays at the target and the difficulty holds. With the
+    /// old two-hour allowance a miner could bank that budget into a long run of
+    /// maximum solve times and ease the target repeatedly; the two-block-time
+    /// bound leaves room for roughly one such step, not twenty.
+    #[test]
+    fn test_greedy_timestamps_cannot_collapse_difficulty() {
+        let mut target = [0u8; 32];
+        target[0] = 0x01;
+        let base = BlockHeader {
+            height: 0,
+            prev_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            timestamp: 1_700_000_000,
+            difficulty_target: target,
+            nonce: 0,
+            pouw_cert: PouwCertificate {
+                mode: PouwMode::FallbackGemm,
+                matrix_dim: POUW_MATRIX_DIM,
+                output_commitment: [0u8; 32],
+                spot_checks: vec![],
+                work_hash: [0u8; 32],
+            },
+        };
+        let mut headers = vec![base.clone()];
+        let mut prev_target = target;
+        let mut worst_step = 1u8;
+        for height in 1..=60u64 {
+            // Blocks arrive every target block time; the miner stamps at the
+            // furthest instant the drift bound allows.
+            let wall_clock = base.timestamp + height * TARGET_BLOCK_TIME_SECS;
+            let stamp = wall_clock + MAX_FUTURE_DRIFT_SECS;
+            let next = retarget_difficulty_target(&headers, TARGET_BLOCK_TIME_SECS);
+            let eased = (U256::from_big_endian(&next) / U256::from_big_endian(&prev_target))
+                .min(U256::from(u8::MAX))
+                .as_u64() as u8;
+            worst_step = worst_step.max(eased);
+            let mut header = base.clone();
+            header.height = height;
+            header.timestamp = stamp;
+            header.difficulty_target = next;
+            headers.push(header);
+            prev_target = next;
+        }
+        assert!(
+            worst_step <= 2,
+            "one retarget step eased the target {worst_step}x"
+        );
+        let total = U256::from_big_endian(&prev_target) / U256::from_big_endian(&target);
+        assert!(
+            total <= U256::from(4u8),
+            "60 blocks of greedy timestamps eased the target {total}x"
+        );
+    }
+
+    /// `DECAY_PER_BLOCK` is a 32-bit fixed-point rounding of 2^(-1/2,000,000),
+    /// so the realized half-life is 1,999,358 blocks rather than exactly the
+    /// published 2,000,000. This pins the two together: a typo in the decay
+    /// factor would move the half-life and fail here.
+    #[test]
+    fn test_decay_factor_matches_the_published_half_life() {
+        let product = fixed_pow(DECAY_PER_BLOCK, HALVING_INTERVAL_BLOCKS);
+        let half = DECAY_SCALE / 2;
+        // Within a tenth of a percent: the constant's own rounding is 0.02 %.
+        let tolerance = half / 1_000;
+        assert!(
+            product.abs_diff(half) <= tolerance,
+            "DECAY_PER_BLOCK realizes {product}, not about {half} at block {HALVING_INTERVAL_BLOCKS}"
+        );
+        // Realized half-life: N blocks bring the factor to `product`, so the
+        // block count that reaches 0.5 is N * ln(0.5) / ln(product).
+        let realized = (HALVING_INTERVAL_BLOCKS as f64 * (0.5f64).ln()
+            / (product as f64 / DECAY_SCALE as f64).ln())
+        .round() as u64;
+        assert!(
+            realized.abs_diff(HALVING_INTERVAL_BLOCKS) < HALVING_INTERVAL_BLOCKS / 100,
+            "realized half-life {realized} is too far from {HALVING_INTERVAL_BLOCKS}"
+        );
     }
 
     #[test]
@@ -948,6 +1055,7 @@ mod tests {
             }),
             max_single
         );
+        assert_eq!(max_single, MAX_JOB_MACS_PER_CLAIM);
         // Two max claims exactly fill the cap; three exceed it.
         assert!(max_single * 2 <= MAX_JOB_MACS_PER_BLOCK);
         assert!(max_single * 3 > MAX_JOB_MACS_PER_BLOCK);

@@ -28,11 +28,12 @@ impl Network {
         match self {
             // Mainnet candidate: pre-launch placeholder, frozen at launch.
             Network::Mainnet => 1_700_000_000,
-            // Reset 2026-12-11 (LWMA averages the window's targets): fresh
-            // timestamp so old DBs are refused. Devnet +60s to stay distinct
-            // even if generated in the same second.
-            Network::Testnet => 1_796_954_028,
-            Network::Devnet => 1_796_954_088,
+            // Reset 2026-12-11 (second reset, after the difficulty and coinbase
+            // rules changed): a fresh timestamp makes every pre-change data
+            // directory refuse to load. Devnet +60s stays distinct even when both
+            // are generated in the same second.
+            Network::Testnet => 1_797_048_385,
+            Network::Devnet => 1_797_048_445,
         }
     }
 
@@ -161,9 +162,140 @@ impl MempoolMeta {
     }
 }
 
+/// Global budget for the expensive parts of admitting peer work: a full PoUW
+/// GEMM for a block and an ML-DSA verification for a transaction. The per-peer
+/// message limit alone lets 48 peers multiply that work by 48, so this bounds it
+/// in absolute terms. Exhausting the budget drops the message; a legitimate peer
+/// is unaffected because it never sustains this rate.
+pub struct WorkBudget {
+    window: Mutex<std::time::Instant>,
+    used: std::sync::atomic::AtomicU32,
+}
+
+impl WorkBudget {
+    /// Expensive verifications allowed per second across all peers.
+    const PER_SECOND: u32 = 256;
+
+    fn new() -> Self {
+        Self {
+            window: Mutex::new(std::time::Instant::now()),
+            used: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// Reserve one unit. `false` means the node is already verifying as much as
+    /// it will accept this second.
+    pub fn try_take(&self) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        if window.elapsed() >= std::time::Duration::from_secs(1) {
+            *window = std::time::Instant::now();
+            self.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let used = self.used.load(std::sync::atomic::Ordering::Relaxed);
+        if used >= Self::PER_SECOND {
+            return false;
+        }
+        self.used
+            .store(used + 1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+/// Node-wide cap on bytes held in P2P fork buffers. The per-peer limit alone
+/// allowed 48 inbound peers to account for many gigabytes.
+pub struct SyncBudget {
+    used: std::sync::atomic::AtomicU64,
+}
+
+impl SyncBudget {
+    pub fn new() -> Self {
+        Self {
+            used: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Reserve `bytes`; `false` means the node already holds its fill.
+    pub fn try_reserve(&self, bytes: u64) -> bool {
+        let limit = crate::p2p::MAX_TOTAL_PENDING_SYNC_BYTES;
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            if current.saturating_add(bytes) > limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                current + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Bytes currently reserved. Used by the budget tests.
+    #[cfg(test)]
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn release(&self, bytes: u64) {
+        self.used.fetch_sub(
+            bytes.min(self.used.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Node-wide cap on sync bytes served to peers per second.
+///
+/// A `GetBlocks` reply can reach 8 MiB and one peer may ask every 500 ms, so 48
+/// peers could pull hundreds of MiB/s of block data and CPU-expensive
+/// serialization. This bounds the whole node rather than each peer.
+pub struct EgressBudget {
+    window: Mutex<std::time::Instant>,
+    used: std::sync::atomic::AtomicU64,
+}
+
+impl EgressBudget {
+    /// Bytes per second the node will serve to peers.
+    const PER_SECOND: u64 = 64 * 1024 * 1024;
+
+    pub fn new() -> Self {
+        Self {
+            window: Mutex::new(std::time::Instant::now()),
+            used: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Reserve `bytes` of reply budget. `false` means "serve nothing this round".
+    pub fn try_take(&self, bytes: u64) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        if window.elapsed() >= std::time::Duration::from_secs(1) {
+            *window = std::time::Instant::now();
+            self.used.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        let used = self.used.load(std::sync::atomic::Ordering::Relaxed);
+        if used.saturating_add(bytes) > Self::PER_SECOND {
+            return false;
+        }
+        self.used
+            .store(used + bytes, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
 pub struct NodeState {
     pub store: ChainStore,
     pub blobs: BlobStore,
+    /// Shared cap on expensive peer-driven verification.
+    pub work_budget: WorkBudget,
+    /// Shared cap on bytes buffered for incoming forks. `Arc` so each peer's
+    /// buffer can charge and release against the same budget.
+    pub sync_budget: std::sync::Arc<SyncBudget>,
+    /// Shared cap on sync bytes served to peers per second.
+    pub egress_budget: EgressBudget,
     /// Pooled transactions with their txids. Keeping the id avoids re-encoding
     /// and re-hashing every pooled tx (up to 32 MiB) on each eviction or block.
     pub mempool: Mutex<Vec<(Hash, Transaction)>>,
@@ -198,6 +330,9 @@ impl NodeState {
         Arc::new(Self {
             store,
             blobs,
+            work_budget: WorkBudget::new(),
+            sync_budget: std::sync::Arc::new(SyncBudget::new()),
+            egress_budget: EgressBudget::new(),
             mempool: Mutex::new(Vec::new()),
             mempool_meta: Mutex::new(HashMap::new()),
             mempool_bytes: AtomicU64::new(0),
@@ -281,7 +416,27 @@ impl NodeState {
             !matches!(tx.kind, TxKind::JobClaim { .. }),
             "job claims are not relayed"
         );
-        self.add_to_mempool(tx)
+        // Fraud proofs are relayed like any other transaction, but their validity
+        // cannot be inferred from the tx kind: prove them here, at admission, and
+        // pass the real flags. Without this a verify-only watcher's proof was
+        // rejected by every peer, so only the mining node could ever publish one.
+        match tx.kind {
+            TxKind::BlockChallenge { .. } => {
+                anyhow::ensure!(
+                    self.fraud_proof_is_valid(&tx),
+                    "block challenge does not prove fraud"
+                );
+                self.insert_mempool_tx(tx, true, false)
+            }
+            TxKind::Challenge { .. } => {
+                anyhow::ensure!(
+                    self.fraud_proof_is_valid(&tx),
+                    "job challenge does not prove fraud"
+                );
+                self.insert_mempool_tx(tx, false, true)
+            }
+            _ => self.add_to_mempool(tx),
+        }
     }
 
     /// Insert a job-fraud challenge that the watcher has already proved by
@@ -323,8 +478,13 @@ impl NodeState {
         };
         let height = tip_height + 1;
 
-        let mut pool = self.mempool.lock().unwrap();
-        if self.mempool_meta.lock().unwrap().contains_key(&txid) {
+        let mut pool = self.mempool.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .mempool_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&txid)
+        {
             return Ok(txid);
         }
 
@@ -340,7 +500,7 @@ impl NodeState {
 
         // Validate against the chain plus every mempool tx (the cached view), so
         // conflicting spends of the same outpoint cannot both enter the pool.
-        let mut view_guard = self.mempool_view.lock().unwrap();
+        let mut view_guard = self.mempool_view.lock().unwrap_or_else(|e| e.into_inner());
         let view_is_current = matches!(&*view_guard, Some((hash, _)) if *hash == tip_hash);
         if !view_is_current {
             let mut view = self.store.load_utxo_set()?;
@@ -378,7 +538,7 @@ impl NodeState {
             }
         }
 
-        let mut meta = self.mempool_meta.lock().unwrap();
+        let mut meta = self.mempool_meta.lock().unwrap_or_else(|e| e.into_inner());
         let mut bytes = self.mempool_bytes.load(Ordering::Relaxed);
         let new_meta = MempoolMeta { size, fee: paid };
         if pool.len() >= MAX_MEMPOOL_TXS || bytes.saturating_add(size) > MAX_MEMPOOL_BYTES {
@@ -424,8 +584,8 @@ impl NodeState {
             .iter()
             .flat_map(|tx| tx.inputs.iter().map(|input| input.prev_out))
             .collect();
-        let mut pool = self.mempool.lock().unwrap();
-        let mut meta = self.mempool_meta.lock().unwrap();
+        let mut pool = self.mempool.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = self.mempool_meta.lock().unwrap_or_else(|e| e.into_inner());
         let before = pool.len();
         let mut removed_bytes = 0u64;
         pool.retain(|(id, tx)| {
@@ -460,7 +620,7 @@ impl NodeState {
     pub fn revalidate_mempool(&self) {
         // Hold the pool lock while reading the tip and UTXO set so the rebuilt
         // view cannot be paired with a different tip than the one it reflects.
-        let mut pool = self.mempool.lock().unwrap();
+        let mut pool = self.mempool.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(Some((tip_height, tip_hash, _))) = self.store.tip() else {
             return;
         };
@@ -468,11 +628,22 @@ impl NodeState {
             return;
         };
         let height = tip_height + 1;
-        let mut meta = self.mempool_meta.lock().unwrap();
+        let mut meta = self.mempool_meta.lock().unwrap_or_else(|e| e.into_inner());
         let before = pool.len();
         let mut kept = Vec::with_capacity(pool.len());
         let mut bytes = 0u64;
         for (txid, tx) in pool.drain(..) {
+            // Re-prove fraud proofs before trusting them: a wrong or stale proof
+            // must never enter a template, because commit would then reject every
+            // block the node builds. Dropping it here (keep = false) evicts it.
+            let is_fraud_proof = matches!(
+                tx.kind,
+                TxKind::BlockChallenge { .. } | TxKind::Challenge { .. }
+            );
+            if is_fraud_proof && !self.fraud_proof_is_valid(&tx) {
+                meta.remove(&txid);
+                continue;
+            }
             let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
             let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
             if utxos
@@ -495,7 +666,7 @@ impl NodeState {
         self.mempool_bytes.store(bytes, Ordering::Relaxed);
         drop(meta);
         // `utxos` is now exactly chain + kept mempool txs: reuse it as the view.
-        *self.mempool_view.lock().unwrap() = Some((tip_hash, utxos));
+        *self.mempool_view.lock().unwrap_or_else(|e| e.into_inner()) = Some((tip_hash, utxos));
         drop(pool);
         if changed {
             self.bump_mempool_revision();
@@ -559,6 +730,13 @@ impl NodeState {
             {
                 continue;
             }
+            let is_fraud_proof = matches!(
+                tx.kind,
+                TxKind::BlockChallenge { .. } | TxKind::Challenge { .. }
+            );
+            if is_fraud_proof && !self.fraud_proof_is_valid(&tx) {
+                continue;
+            }
             let block_verified = matches!(tx.kind, TxKind::BlockChallenge { .. });
             let job_verified = matches!(tx.kind, TxKind::Challenge { .. });
             if let Ok(outcome) =
@@ -578,6 +756,66 @@ impl NodeState {
         (included, fees)
     }
 
+    /// Whether a fraud proof in the mempool still proves what it claims.
+    ///
+    /// Template selection used to trust the transaction *kind*, so a proof that was
+    /// wrong (or whose subject left the chain after a reorg) would be included in
+    /// every block; commit then rejected the block and the node mined nothing until
+    /// a restart. Re-proving here costs one BLAKE3 commitment check for a block
+    /// challenge and one CPU job execution for a job challenge.
+    pub fn fraud_proof_is_valid(&self, tx: &Transaction) -> bool {
+        match &tx.kind {
+            TxKind::BlockChallenge { block_height } => {
+                let Ok(Some(block)) = self.store.get_block(*block_height) else {
+                    return false;
+                };
+                // Only the canonical block at that height can be challenged.
+                matches!(
+                    self.store.canonical_height_of(&block.header.block_hash()),
+                    Ok(Some(h)) if h == *block_height
+                ) && consensus::commitment_is_forged(&block.header).unwrap_or(false)
+            }
+            TxKind::Challenge {
+                layer,
+                actual_output_hash,
+            } => {
+                let Some(claim_out) = tx.inputs.first() else {
+                    return false;
+                };
+                let Ok(Some((_, claim))) = self.store.get_transaction(&claim_out.prev_out.txid)
+                else {
+                    return false;
+                };
+                let TxKind::JobClaim {
+                    output_hash,
+                    layer_roots,
+                    payload,
+                } = &claim.kind
+                else {
+                    return false;
+                };
+                let Ok(execution) = consensus::execute_compute_job_cpu(payload) else {
+                    return false;
+                };
+                let idx = *layer as usize;
+                let Some(computed) = execution.layer_roots.get(idx).copied() else {
+                    return false;
+                };
+                let claimed = if idx == execution.layer_roots.len() - 1 {
+                    *output_hash
+                } else {
+                    match layer_roots.get(idx) {
+                        Some(root) => *root,
+                        None => return false,
+                    }
+                };
+                // The proof must disagree with the claim and match re-execution.
+                claimed != computed && *actual_output_hash == computed
+            }
+            _ => true,
+        }
+    }
+
     #[allow(dead_code)]
     pub fn mempool_snapshot(&self) -> Vec<Transaction> {
         self.mempool
@@ -590,8 +828,8 @@ impl NodeState {
 
     /// Mempool snapshot ordered by fee rate (highest first) for block templates.
     pub fn mempool_snapshot_by_fee_rate(&self) -> Vec<Transaction> {
-        let pool = self.mempool.lock().unwrap();
-        let meta = self.mempool_meta.lock().unwrap();
+        let pool = self.mempool.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = self.mempool_meta.lock().unwrap_or_else(|e| e.into_inner());
         let mut txs: Vec<(u128, Transaction)> = pool
             .iter()
             .map(|(id, tx)| {
@@ -745,7 +983,7 @@ impl NodeState {
         let Some((_, tip_hash, _)) = self.store.tip()? else {
             return Ok(Arc::new(Vec::new()));
         };
-        let mut cache = self.open_escrows.lock().unwrap();
+        let mut cache = self.open_escrows.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((hash, list)) = &*cache {
             if *hash == tip_hash {
                 return Ok(Arc::clone(list));
@@ -810,7 +1048,10 @@ impl NodeState {
                 "job payload registry is full ({MAX_JOB_PAYLOADS} entries with open escrows)"
             );
         }
-        let bytes = serde_json::to_vec(&payload)?;
+        // The blob must use the same encoding `put_job_payload` hashes (bincode),
+        // otherwise pruning looks up a hash that was never stored and every
+        // payload leaks in the blob directory forever.
+        let bytes = bincode::serialize(&payload)?;
         // Keep the content-addressed blob for large model distribution, and the
         // redb copy so consensus can prove claims without the blob directory.
         let _ = self.blobs.put(&bytes)?;
@@ -1005,6 +1246,29 @@ mod tests {
         };
         tx.sign_all(key, std::slice::from_ref(spent), chain);
         tx
+    }
+
+    /// The genesis hash is the chain id that every signature commits to, and it
+    /// is published in the docs. Pin it: an accidental change to the genesis
+    /// construction would silently change every signature's domain.
+    #[test]
+    fn test_genesis_hashes_are_pinned() {
+        // Second reset 2026-12-11 (difficulty and coinbase rules); documented in
+        // GENESIS.md and TESTNET.md.
+        assert_eq!(
+            hex::encode(genesis_block(Network::Testnet).header.block_hash()),
+            "fe00f66b6fc0cd298869e0d7c0254931e0ec25b19d59bca802808b1122e6d047"
+        );
+        // Mainnet still carries the pre-launch placeholder timestamp.
+        assert_eq!(
+            hex::encode(genesis_block(Network::Mainnet).header.block_hash()),
+            "fca18cc92a2213a69658ca14c7d8c13a93c8270069d2f65f5fdc61aa1273a29b"
+        );
+        // Devnet must never collide with testnet.
+        assert_ne!(
+            genesis_block(Network::Devnet).header.block_hash(),
+            genesis_block(Network::Testnet).header.block_hash()
+        );
     }
 
     #[test]

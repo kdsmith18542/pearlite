@@ -164,6 +164,9 @@ pub struct PoolView {
     rate: Mutex<VecDeque<(u64, u64, u128)>>,
     /// Payout ledger written by `pool-payout`, read for owed and paid amounts.
     ledger_path: Option<PathBuf>,
+    /// Parsed ledger, keyed on the file's (modified time, length). `pool-payout`
+    /// rewrites the whole file, so this identifies a new ledger cheaply.
+    ledger_cache: Mutex<Option<(std::time::SystemTime, u64, Arc<PayoutLedger>)>>,
 }
 
 impl PoolView {
@@ -182,6 +185,7 @@ impl PoolView {
             recent: Mutex::new(VecDeque::new()),
             rate: Mutex::new(VecDeque::new()),
             ledger_path: None,
+            ledger_cache: Mutex::new(None),
         };
         let start = rounds.len().saturating_sub(POOL_BLOCK_HISTORY);
         for record in &rounds[start..] {
@@ -200,7 +204,7 @@ impl PoolView {
     /// number of attempts to find it (the work of the share target).
     pub fn note_share(&self, now: u64, attempts: u128) {
         let bucket = now - now % SHARE_RATE_BUCKET_SECS;
-        let mut rate = self.rate.lock().unwrap();
+        let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         match rate.back_mut() {
             Some(b) if b.0 == bucket => {
                 b.1 += 1;
@@ -217,7 +221,7 @@ impl PoolView {
     /// ten minutes. The window starts at the first bucket seen, so a pool that
     /// just started is not under-reported.
     fn share_rate(&self, now: u64) -> (f64, u128) {
-        let rate = self.rate.lock().unwrap();
+        let rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         let oldest = now.saturating_sub(SHARE_RATE_BUCKET_SECS * SHARE_RATE_BUCKETS as u64);
         let live: Vec<_> = rate.iter().filter(|b| b.0 >= oldest).collect();
         let Some(first) = live.first() else {
@@ -239,7 +243,7 @@ impl PoolView {
             return;
         };
         {
-            let mut blocks = self.blocks.lock().unwrap();
+            let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
             blocks.push_back(PoolBlockSummary {
                 height: record.height,
                 hash,
@@ -250,7 +254,7 @@ impl PoolView {
                 blocks.pop_front();
             }
         }
-        let mut recent = self.recent.lock().unwrap();
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         recent.push_back(record);
         while recent.len() > POOL_RECENT_ROUNDS {
             recent.pop_front();
@@ -265,7 +269,7 @@ impl PoolView {
     fn stats_json_at(&self, tip: u64, now: u64) -> Value {
         let (shares_per_min, hashps) = self.share_rate(now);
         let (total_shares, blocks_found, workers_all_time, round_workers, round_shares) = {
-            let acc = self.accounting.lock().unwrap();
+            let acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
             let empty = HashMap::new();
             let start = acc.round_start.as_ref().unwrap_or(&empty);
             let (mut rw, mut rs) = (0usize, 0u64);
@@ -278,7 +282,7 @@ impl PoolView {
             }
             (acc.total_shares, acc.blocks_found, acc.shares.len(), rw, rs)
         };
-        let blocks = self.blocks.lock().unwrap();
+        let blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let locked: Vec<u64> = blocks
             .iter()
             .map(|b| b.height.saturating_add(CHALLENGE_WINDOW))
@@ -322,6 +326,31 @@ impl PoolView {
     }
 
     /// Shares and recent rounds for one payout address (64 hex characters).
+    /// The payout ledger, re-parsed only when the file changed.
+    ///
+    /// `getpoolworker` is public and unauthenticated, and the ledger carries every
+    /// pending payout transaction, so parsing it per request was both an
+    /// amplification vector and disk I/O on the request path.
+    fn cached_ledger(&self, path: &Path) -> std::io::Result<Option<Arc<PayoutLedger>>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let modified = meta.modified()?;
+        let len = meta.len();
+        let mut cache = self.ledger_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_modified, cached_len, ledger)) = cache.as_ref() {
+            if *cached_modified == modified && *cached_len == len {
+                return Ok(Some(Arc::clone(ledger)));
+            }
+        }
+        let bytes = std::fs::read(path)?;
+        let ledger = Arc::new(serde_json::from_slice::<PayoutLedger>(&bytes)?);
+        *cache = Some((modified, len, Arc::clone(&ledger)));
+        Ok(Some(ledger))
+    }
+
     pub fn worker_json(&self, addr: &str, tip: u64) -> Result<Value> {
         ensure!(
             addr.len() == 64 && addr.bytes().all(|c| c.is_ascii_hexdigit()),
@@ -329,7 +358,7 @@ impl PoolView {
         );
         let addr = addr.to_ascii_lowercase();
         let (total, round) = {
-            let acc = self.accounting.lock().unwrap();
+            let acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
             let total = acc.shares.get(&addr).copied().unwrap_or(0);
             let start = acc
                 .round_start
@@ -340,7 +369,7 @@ impl PoolView {
             (total, total.saturating_sub(start))
         };
         let fee_bps = self.pool_fee_bps.unwrap_or(0).min(10_000);
-        let recent = self.recent.lock().unwrap();
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let rounds: Vec<Value> = recent
             .iter()
             .rev()
@@ -367,8 +396,8 @@ impl PoolView {
             .collect();
         drop(recent);
         let payouts = self.ledger_path.as_ref().map(|path| {
-            match std::fs::read(path).map(|b| serde_json::from_slice::<PayoutLedger>(&b)) {
-                Ok(Ok(ledger)) => {
+            match self.cached_ledger(path) {
+                Ok(Some(ledger)) => {
                     let sending: u64 = ledger
                         .pending
                         .iter()
@@ -386,10 +415,8 @@ impl PoolView {
                     })
                 }
                 // No payout has run yet.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    json!({ "owed": 0, "paid": 0, "sending": 0 })
-                }
-                _ => Value::Null,
+                Ok(None) => json!({ "owed": 0, "paid": 0, "sending": 0 }),
+                Err(_) => Value::Null,
             }
         });
         Ok(json!({
@@ -436,6 +463,14 @@ const MAX_POOL_CONNECTIONS: usize = 128;
 /// A worker that sends nothing for this long gives its connection slot back.
 /// Workers submit shares far more often than this at the pool's share target.
 const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+/// Timeout for the pre-authorize window. A worker that has not authorized yet
+/// must not be able to hold a slot for the full idle timeout.
+const POOL_PRE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Pool messages one connection may send per second. A share costs a full PoUW
+/// verification, so without this a single socket can saturate every core.
+const POOL_MAX_MSGS_PER_SEC: u32 = 8;
+/// Timeout for the payout CLI's RPC client (connect/read/write).
+const PAYOUT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns true the first time a work hash is seen; false for replays.
 pub fn is_new_share(seen: &mut HashSet<Hash>, work_hash: Hash) -> bool {
@@ -451,7 +486,7 @@ pub type SeenShares = Arc<Mutex<(u64, HashSet<Hash>)>>;
 /// must not credit the same header twice. Shares below the newest height seen
 /// are stale and rejected.
 pub fn is_new_global_share(seen: &SeenShares, height: u64, work_hash: Hash) -> bool {
-    let mut seen = seen.lock().unwrap();
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
     if height < seen.0 {
         return false;
     }
@@ -754,6 +789,14 @@ async fn handle_worker(
     let mut current_net_target = [0x1fu8; 32];
     let mut current_template: Option<(u64, Hash, Hash, u64, Hash)> = None;
     let mut authorized_worker: Option<String> = None;
+    // Per-connection message budget: a share costs a full 64^3 GEMM verification,
+    // and the idle timeout alone let one socket submit them at line rate.
+    // Nonces this worker already submitted on the current template, so a replay
+    // costs a hash-set lookup instead of a GEMM. Cleared when the template moves.
+    let mut worker_nonces: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut rate_window = Instant::now();
+    let mut rate_count = 0u32;
+    let mut rate_throttled = 0u32;
     let mut last_flush = Instant::now();
     // Cache the last built template; rebuilding it per share re-reads the whole
     // UTXO set, which is the pool's hottest path at high share rates.
@@ -772,10 +815,28 @@ async fn handle_worker(
             line = line_rx.recv() => {
                 let Some(line) = line else { break };
                 last_rx = Instant::now();
+                // Throttle rather than disconnect: a busy worker catches up next
+                // second, and a flood is dropped before it costs verification work.
+                if rate_window.elapsed() >= Duration::from_secs(1) {
+                    rate_window = Instant::now();
+                    rate_count = 0;
+                }
+                rate_count = rate_count.saturating_add(1);
+                if rate_count > POOL_MAX_MSGS_PER_SEC {
+                    rate_throttled = rate_throttled.saturating_add(1);
+                    continue;
+                }
                 line
             }
             _ = tick.tick() => {
-                if last_rx.elapsed() >= POOL_IDLE_TIMEOUT {
+                // Before Authorize the slot is unauthenticated, so a short window
+                // applies: otherwise 128 silent sockets starve real workers.
+                let idle_limit = if authorized_worker.is_some() {
+                    POOL_IDLE_TIMEOUT
+                } else {
+                    POOL_PRE_AUTH_TIMEOUT
+                };
+                if last_rx.elapsed() >= idle_limit {
                     break;
                 }
                 let Some((_, tmpl_prev, ..)) = current_template else {
@@ -812,14 +873,22 @@ async fn handle_worker(
                 if !valid {
                     continue;
                 }
-                authorized_worker = Some(worker_addr_hex.clone());
-                println!("Pool: worker authorized {worker_addr_hex}");
+                let normalized = worker_addr_hex.to_ascii_lowercase();
+                // Log once per connection: Authorize is re-sendable at line rate and
+                // an unthrottled line per message can flood journald.
+                if authorized_worker.as_deref() != Some(normalized.as_str()) {
+                    println!("Pool: worker authorized {normalized}");
+                }
+                authorized_worker = Some(normalized);
                 if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
                     send_template(&mut cached, &mut cached_txs, &mut cached_target)
                 {
                     current_txs = txs;
                     current_net_target = net_t;
                     current_template = Some((h, prev, merkle, ts, net_t));
+                    // A new template makes old nonces irrelevant; drop them so the
+                    // set stays bounded by one template's worth of shares.
+                    worker_nonces.clear();
                     write_line(&mut writer, &tmpl).await?;
                     last_tx = Instant::now();
                 }
@@ -842,7 +911,7 @@ async fn handle_worker(
                     || header.pouw_cert.mode != template_mode(&current_txs)
                 {
                     let res = {
-                        let acc = accounting.lock().unwrap();
+                        let acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
                         PoolMessage::ShareResult {
                             accepted: false,
                             reason: "stale or mismatched work template".to_string(),
@@ -856,11 +925,30 @@ async fn handle_worker(
                     continue;
                 }
                 let share_target = make_share_target(&current_net_target);
+                // Reject replays before the full PoUW verification: `verify_share`
+                // is a 64^3 GEMM and a duplicate header is free to spot. The same
+                // (height, nonce) pair is never a fresh share.
+                if !worker_nonces.insert(header.nonce) {
+                    // Scope the guard so it is dropped before the await below.
+                    let res = {
+                        let acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
+                        PoolMessage::ShareResult {
+                            accepted: false,
+                            reason: "duplicate share nonce".to_string(),
+                            worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
+                            total_shares: acc.total_shares,
+                        }
+                    };
+                    let s = serde_json::to_string(&res)?;
+                    write_line(&mut writer, &s).await?;
+                    last_tx = Instant::now();
+                    continue;
+                }
                 let res = match verify_share(&header, &share_target) {
                     Ok(work_hash) => {
                         if !is_new_global_share(&seen_shares, header.height, work_hash) {
                             // Replaying an identical (or stale) header must not earn credit.
-                            let acc = accounting.lock().unwrap();
+                            let acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
                             PoolMessage::ShareResult {
                                 accepted: false,
                                 reason: "duplicate or stale share".to_string(),
@@ -869,7 +957,7 @@ async fn handle_worker(
                             }
                         } else {
                             let (ws, ts) = {
-                                let mut acc = accounting.lock().unwrap();
+                                let mut acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
                                 let entry = acc.shares.entry(worker_addr_hex.clone()).or_insert(0);
                                 *entry += 1;
                                 let ws = *entry;
@@ -899,7 +987,8 @@ async fn handle_worker(
                                 match state.store.commit_block(&block) {
                                     Ok(()) => {
                                         state.on_block_committed(&block);
-                                        let mut acc = accounting.lock().unwrap();
+                                        let mut acc =
+                                            accounting.lock().unwrap_or_else(|e| e.into_inner());
                                         acc.blocks_found += 1;
                                         let start = acc.round_start.clone().unwrap_or_default();
                                         let record = RoundRecord {
@@ -945,7 +1034,7 @@ async fn handle_worker(
                         }
                     }
                     Err(e) => {
-                        let acc = accounting.lock().unwrap();
+                        let acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
                         PoolMessage::ShareResult {
                             accepted: false,
                             reason: e.to_string(),
@@ -971,6 +1060,16 @@ async fn handle_worker(
         }
     }
     reader_task.abort();
+    if rate_throttled > 0 {
+        // Surfaced once per connection: a worker that floods shares is either
+        // misconfigured or hostile, and the operator should see it.
+        eprintln!(
+            "Pool: throttled {rate_throttled} messages from {} (limit {POOL_MAX_MSGS_PER_SEC}/s)",
+            authorized_worker
+                .as_deref()
+                .unwrap_or("an unauthorized connection")
+        );
+    }
     Ok(())
 }
 
@@ -1444,6 +1543,10 @@ fn rpc_call(addr: &str, method: &str, params: Value) -> Result<Value> {
         body.len()
     );
     let mut stream = TcpStream::connect(addr)?;
+    // Without timeouts a stalled node wedges this run, and the flock then blocks
+    // every later payout run behind it.
+    stream.set_read_timeout(Some(PAYOUT_RPC_TIMEOUT))?;
+    stream.set_write_timeout(Some(PAYOUT_RPC_TIMEOUT))?;
     stream.write_all(req.as_bytes())?;
     let mut resp_str = String::new();
     stream.read_to_string(&mut resp_str)?;
@@ -1591,10 +1694,14 @@ pub fn run_pool_payout(
     let mut after = ledger.state.clone();
     let mut matured = Vec::new();
     for record in records.iter().skip(after.settled_rounds) {
-        if record.height.saturating_add(CHALLENGE_WINDOW) > next_height
-            || matured.len() >= MAX_ROUNDS_PER_RUN
-        {
+        if matured.len() >= MAX_ROUNDS_PER_RUN {
             break;
+        }
+        // Skip rather than stop: after a reorg a record can be appended out of
+        // height order, and stopping here would delay every later round until
+        // this one matures (up to a full challenge window).
+        if record.height.saturating_add(CHALLENGE_WINDOW) > next_height {
+            continue;
         }
         let mut found = Vec::new();
         match &record.hash {
@@ -1605,9 +1712,15 @@ pub fn run_pool_payout(
                 }
             }
             Some(hash) => {
-                let (canonical, txs) = fetch_block(rpc, record.height)?;
-                if canonical == *hash {
-                    found = pool_rewards(&txs, pool_addr);
+                // A record at or above the tip cannot be fetched yet; treat it as
+                // gone instead of failing the whole run.
+                match fetch_block(rpc, record.height) {
+                    Ok((canonical, txs)) if canonical == *hash => {
+                        found = pool_rewards(&txs, pool_addr);
+                    }
+                    Ok(_) => {}
+                    // Missing block: the round is no longer on the canonical chain.
+                    Err(_) => {}
                 }
             }
         }
@@ -1811,7 +1924,7 @@ mod tests {
         assert!(is_new_global_share(&seen, 10, [0x5bu8; 32]));
         // A new height clears the set, so it stays bounded...
         assert!(is_new_global_share(&seen, 11, [0x5cu8; 32]));
-        assert_eq!(seen.lock().unwrap().1.len(), 1);
+        assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).1.len(), 1);
         // ...and shares for an older height are stale, so replays stay rejected.
         assert!(!is_new_global_share(&seen, 10, [0x5du8; 32]));
     }
@@ -2206,9 +2319,23 @@ mod tests {
         for h in 1..=total {
             view.record_round(round(h, Some("x"), &[("w", 1)]));
         }
-        assert_eq!(view.blocks.lock().unwrap().len(), POOL_BLOCK_HISTORY);
-        assert_eq!(view.recent.lock().unwrap().len(), POOL_RECENT_ROUNDS);
-        assert_eq!(view.recent.lock().unwrap().back().unwrap().height, total);
+        assert_eq!(
+            view.blocks.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            POOL_BLOCK_HISTORY
+        );
+        assert_eq!(
+            view.recent.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            POOL_RECENT_ROUNDS
+        );
+        assert_eq!(
+            view.recent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .back()
+                .unwrap()
+                .height,
+            total
+        );
         assert!(view.stats_json(total)["pool_fee_bps"].is_null());
         // Every round within the lock is still counted.
         let s = view.stats_json(total);
@@ -2244,7 +2371,10 @@ mod tests {
         for m in 0..20u64 {
             view.note_share(7_000 + m * 60, 1);
         }
-        assert_eq!(view.rate.lock().unwrap().len(), SHARE_RATE_BUCKETS);
+        assert_eq!(
+            view.rate.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            SHARE_RATE_BUCKETS
+        );
     }
 
     #[test]
@@ -2275,6 +2405,18 @@ mod tests {
         assert_eq!(w["payouts"]["owed"], 700);
         assert_eq!(w["payouts"]["paid"], 9_000);
         assert_eq!(w["payouts"]["sending"], 0);
+
+        // The ledger is cached, but a rewrite must invalidate it: `pool-payout`
+        // replaces the whole file, which changes both size and mtime.
+        ledger.state.owed.insert(a.clone(), 1_234);
+        ledger.state.paid.insert(a.clone(), 5_678);
+        ledger.save(&shares_path).unwrap();
+        let w = view.worker_json(&a, 40_001).unwrap();
+        assert_eq!(
+            w["payouts"]["owed"], 1_234,
+            "a rewritten ledger must be re-read"
+        );
+        assert_eq!(w["payouts"]["paid"], 5_678);
         // A view without a ledger reports no payout data.
         let bare = PoolView::new(
             9340,

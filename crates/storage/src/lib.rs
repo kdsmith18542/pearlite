@@ -55,6 +55,16 @@ pub struct ChainStore {
     /// serializes write transactions, but two concurrent commits that both read
     /// the same tip would otherwise both apply different blocks at one height.
     write_lock: std::sync::Mutex<()>,
+    /// Authoritative in-memory copy of the UTXO set for this tip.
+    ///
+    /// Commit used to deserialize every UTXO from redb per block, so block cost
+    /// grew with chain age. The set is now loaded once (at the first commit after
+    /// open) and mutated in place; invalidated whenever the on-disk set is
+    /// rewritten from outside the commit path (a reorg).
+    utxos: std::sync::Mutex<Option<UtxoSet>>,
+    /// Number of full UTXO-set loads; lets tests prove the cache works.
+    #[cfg(test)]
+    utxo_loads: std::sync::atomic::AtomicU64,
 }
 
 impl ChainStore {
@@ -82,7 +92,36 @@ impl ChainStore {
         Ok(Self {
             db,
             write_lock: std::sync::Mutex::new(()),
+            utxos: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            utxo_loads: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Drop the cached UTXO set so the next commit reloads it from disk. Called
+    /// whenever something other than `commit_block` rewrites the UTXO table.
+    fn invalidate_utxos(&self) {
+        *self.utxos.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The cached UTXO set for the current tip, loaded on first use.
+    ///
+    /// The chain id is re-checked on every access: the cache is first filled while
+    /// committing genesis, when the store has no block 0 yet and reports an
+    /// all-zero chain id. Signatures commit to the chain id, so a stale zero id
+    /// would make every subsequent block invalid.
+    fn utxos(&self) -> std::sync::MutexGuard<'_, Option<UtxoSet>> {
+        let mut guard = self.utxos.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.chain_id().ok();
+        let stale = match (guard.as_ref(), current) {
+            (Some(set), Some(chain)) => set.chain_id != chain,
+            (Some(_), None) => true,
+            (None, _) => true,
+        };
+        if stale {
+            *guard = self.load_utxo_set().ok();
+        }
+        guard
     }
 
     /// Persist the consensus target block time (written once at genesis).
@@ -124,11 +163,19 @@ impl ChainStore {
         Ok(())
     }
 
-    /// Test/devnet-only switch for the coinbase bond rule. Production nodes
-    /// leave this enabled (the default); the hosted chain and both miners always
-    /// use exact-window `BlockReward` outputs. Production refuses to start when
-    /// disabled.
+    /// Bootstrap-only switch for the coinbase bond rule, used by tests and the
+    /// devnet before any block exists.
+    ///
+    /// On a chain with a committed tip the rule is immutable: refusing to change
+    /// it here means a copied data directory cannot be made to follow a chain
+    /// whose miners are un-slashable. Production nodes leave it enabled and
+    /// `ensure_production_flags` refuses to start otherwise.
     pub fn set_coinbase_bond_required(&self, enabled: bool) -> Result<()> {
+        if self.tip()?.is_some() && !enabled {
+            anyhow::bail!(
+                "the coinbase bond rule cannot be disabled on a chain that already has blocks"
+            );
+        }
         let w = self.db.begin_write()?;
         {
             let mut meta = w.open_table(META_TABLE)?;
@@ -281,6 +328,9 @@ impl ChainStore {
 
     /// The current UTXO set, tagged with this chain's id.
     pub fn load_utxo_set(&self) -> Result<UtxoSet> {
+        #[cfg(test)]
+        self.utxo_loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let chain_id = self.chain_id()?;
         let r = self.db.begin_read()?;
         let table = r.open_table(UTXOS_TABLE)?;
@@ -735,6 +785,13 @@ impl ChainStore {
                 *actual_output_hash != claimed,
                 "job challenge must submit a different actual output"
             );
+            // The challenge must carry the true re-execution value, not arbitrary
+            // bytes: otherwise the field means nothing and no light client or
+            // second implementation can check the proof on its own.
+            ensure!(
+                *actual_output_hash == computed,
+                "job challenge actual_output_hash does not match re-execution"
+            );
             verified.insert(tx.txid());
         }
 
@@ -844,6 +901,19 @@ impl ChainStore {
             "block contains {} txs, max {MAX_TXS_PER_BLOCK}",
             block.txs.len()
         );
+        // The merkle tree pairs an odd last leaf with itself, so [A,B,C] and
+        // [A,B,C,C] share a root and therefore a block hash (CVE-2012-2459
+        // class). Reject duplicates outright instead of relying on the fact that
+        // a repeated tx cannot be applied twice.
+        {
+            let mut seen = std::collections::HashSet::with_capacity(block.txs.len());
+            for tx in &block.txs {
+                ensure!(
+                    seen.insert(tx.txid()),
+                    "block contains a duplicate transaction"
+                );
+            }
+        }
         ensure!(
             matches!(
                 block.txs.first().map(|tx| &tx.kind),
@@ -851,6 +921,18 @@ impl ChainStore {
             ),
             "block must start with a coinbase"
         );
+        // A coinbase has no inputs, so it cannot prove a claim or fund an escrow.
+        // Minting covenant outputs here would break the invariant that a
+        // ChallengeLocked output implies a proved claim.
+        if let Some(coinbase) = block.txs.first() {
+            ensure!(
+                !coinbase.outputs.iter().any(|out| matches!(
+                    out.lock,
+                    OutputLock::ChallengeLocked { .. } | OutputLock::JobEscrow { .. }
+                )),
+                "coinbase cannot create covenant outputs without a funding transaction"
+            );
+        }
         ensure!(
             !block
                 .txs
@@ -880,11 +962,15 @@ impl ChainStore {
         // DoS ceiling: total paid-job MACs re-executed per block (claims carry
         // payloads; challenges re-execute the challenged claim which was capped
         // at claim time and additionally costs MIN_CHALLENGE_BOND).
+        // Claims execute their payload and challenges re-execute the challenged
+        // claim's payload, so both consume verifier work. Counting only claims let
+        // a block carry 100 challenges against one claim for the price of one.
         let job_macs_total: u64 = block
             .txs
             .iter()
             .filter_map(|tx| match &tx.kind {
                 TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
+                TxKind::Challenge { .. } => Some(consensus::MAX_JOB_MACS_PER_CLAIM),
                 _ => None,
             })
             .fold(0u64, |acc, m| acc.saturating_add(m));
@@ -912,6 +998,17 @@ impl ChainStore {
                 "timestamp {} is more than {MAX_FUTURE_DRIFT_SECS}s in the future",
                 block.header.timestamp
             );
+            // Timestamps must not go backwards: otherwise a miner can rewind the
+            // clock to make its solve times look short and drive the target up.
+            if let Some(parent) = self.get_block(expected_height - 1)? {
+                ensure!(
+                    block.header.timestamp >= parent.header.timestamp,
+                    "timestamp {} is older than parent #{} ({})",
+                    block.header.timestamp,
+                    parent.header.height,
+                    parent.header.timestamp
+                );
+            }
             // The claimed target must equal the LWMA-retargeted value for this height.
             let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
             let expected = retarget_difficulty_target(&recent, TARGET_BLOCK_TIME_SECS);
@@ -921,19 +1018,28 @@ impl ChainStore {
             );
         }
 
-        let mut utxos = self.load_utxo_set()?;
+        // The cached set is this tip's authoritative UTXO state, so a block costs
+        // its own transactions instead of the whole chain. It is mutated in place;
+        // every error path below drops it, so it can never disagree with redb.
+        let mut cache = self.utxos();
+        if cache.is_none() {
+            anyhow::bail!("UTXO set is unavailable");
+        }
 
         // Re-execute every job claim and prove every job challenge before any tx
         // is applied. Claims are data-available by construction; a missing
         // payload is a consensus error, not a soft failure.
         // Production nodes prove job claims on entry. The test-only light path
         // relies on the bonded challenge game, like the block GEMM path.
-        let verified_job_challenges = self.validate_job_txs(
-            block,
-            &utxos,
-            |txid| self.lookup_tx_in_or_chain(block, txid),
-            self.full_verification_enabled()?,
-        )?;
+        let verified_job_challenges = {
+            let snapshot = cache.as_ref().expect("checked above");
+            self.validate_job_txs(
+                block,
+                snapshot,
+                |txid| self.lookup_tx_in_or_chain(block, txid),
+                self.full_verification_enabled()?,
+            )?
+        };
 
         // Prove every block challenge in this block against the stored chain.
         let verified_challenges = {
@@ -965,45 +1071,64 @@ impl ChainStore {
         };
 
         let reward = block_reward(block.header.height);
-        // Snapshot only pre-existing outputs that the block spends. Outputs
-        // created and spent later in the same block were never in this map, so
-        // they are neither removed from nor double-counted in the persisted set.
-        let mut spent_map: HashMap<OutPoint, TxOutput> = HashMap::new();
-        for input in block.txs.iter().flat_map(|tx| tx.inputs.iter()) {
-            if let Some(out) = utxos.entries.get(&input.prev_out) {
-                spent_map
-                    .entry(input.prev_out)
-                    .or_insert_with(|| out.clone());
-            }
-        }
-        let spent_outputs: Vec<(OutPoint, TxOutput)> = spent_map.into_iter().collect();
-        let spent_sum: u64 = spent_outputs
-            .iter()
-            .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
-
-        apply_block_txs(
-            &mut utxos,
-            block,
-            reward,
-            &verified_challenges,
-            &verified_job_challenges,
-        )?;
-
-        // Persist only outputs that survived the block. A same-block spend is
-        // absent from `utxos`, so it is not inserted as a phantom UTXO.
-        let mut created_outputs: Vec<(OutPoint, TxOutput)> = Vec::new();
-        for tx in &block.txs {
-            let txid = tx.txid();
-            for (vout, out) in tx.outputs.iter().enumerate() {
-                let op = OutPoint {
-                    txid,
-                    vout: vout as u32,
-                };
-                if utxos.entries.contains_key(&op) {
-                    created_outputs.push((op, out.clone()));
+        // From here on the cached set is mutated. Any error drops it so a partial
+        // application can never outlive the failed commit.
+        let utxos = match cache.as_mut() {
+            Some(set) => set,
+            None => anyhow::bail!("UTXO set is unavailable"),
+        };
+        // (spent outputs, created outputs, total spent amount)
+        type AppliedBlock = (Vec<(OutPoint, TxOutput)>, Vec<(OutPoint, TxOutput)>, u64);
+        let applied = (|| -> Result<AppliedBlock> {
+            // Snapshot only pre-existing outputs that the block spends. Outputs
+            // created and spent later in the same block were never in this map, so
+            // they are neither removed from nor double-counted in the persisted set.
+            let mut spent_map: HashMap<OutPoint, TxOutput> = HashMap::new();
+            for input in block.txs.iter().flat_map(|tx| tx.inputs.iter()) {
+                if let Some(out) = utxos.entries.get(&input.prev_out) {
+                    spent_map
+                        .entry(input.prev_out)
+                        .or_insert_with(|| out.clone());
                 }
             }
-        }
+            let spent_outputs: Vec<(OutPoint, TxOutput)> = spent_map.into_iter().collect();
+            let spent_sum: u64 = spent_outputs
+                .iter()
+                .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
+
+            apply_block_txs(
+                utxos,
+                block,
+                reward,
+                &verified_challenges,
+                &verified_job_challenges,
+            )?;
+
+            // Persist only outputs that survived the block. A same-block spend is
+            // absent from `utxos`, so it is not inserted as a phantom UTXO.
+            let mut created_outputs: Vec<(OutPoint, TxOutput)> = Vec::new();
+            for tx in &block.txs {
+                let txid = tx.txid();
+                for (vout, out) in tx.outputs.iter().enumerate() {
+                    let op = OutPoint {
+                        txid,
+                        vout: vout as u32,
+                    };
+                    if utxos.entries.contains_key(&op) {
+                        created_outputs.push((op, out.clone()));
+                    }
+                }
+            }
+            Ok((spent_outputs, created_outputs, spent_sum))
+        })();
+        let (spent_outputs, created_outputs, spent_sum) = match applied {
+            Ok(applied) => applied,
+            Err(e) => {
+                // Drop the cache: the partially applied block must not be reused.
+                *cache = None;
+                return Err(e);
+            }
+        };
         let created_sum: u64 = created_outputs
             .iter()
             .fold(0u64, |acc, (_, o)| acc.saturating_add(o.amount));
@@ -1119,6 +1244,16 @@ impl ChainStore {
     pub fn try_reorg_from(&self, fork_height: u64, new_blocks: &[Block]) -> Result<bool> {
         let _write_guard = self.write_lock.lock().unwrap();
         if fork_height == 0 {
+            // A from-genesis replacement must still respect the depth bound: the
+            // whole-chain path applies it, and skipping it here let a peer force an
+            // unbounded rebuild that replays every block from height 0.
+            if let Some((tip_height, _, _)) = self.tip()? {
+                let fork_depth = tip_height.saturating_add(1);
+                ensure!(
+                    fork_depth <= MAX_REORG_DEPTH,
+                    "fork depth {fork_depth} exceeds max reorg depth {MAX_REORG_DEPTH}; use manual checkpoint"
+                );
+            }
             return self.reorg_locked(new_blocks, 0);
         }
         ensure!(!new_blocks.is_empty(), "cannot reorg to empty fork");
@@ -1158,6 +1293,9 @@ impl ChainStore {
     /// Reorg body; the caller holds `write_lock`. The first `trusted_prefix`
     /// blocks are the local chain's own (already validated) blocks.
     fn reorg_locked(&self, blocks: &[Block], trusted_prefix: usize) -> Result<bool> {
+        // The reorg rewrites the UTXO table wholesale, so the cached set is stale
+        // from this point regardless of whether the reorg succeeds.
+        self.invalidate_utxos();
         ensure!(!blocks.is_empty(), "cannot reorg to empty chain");
         if let Some(stored_genesis) = self.get_block(0)? {
             ensure!(
@@ -1260,6 +1398,7 @@ impl ChainStore {
                 .iter()
                 .filter_map(|tx| match &tx.kind {
                     TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
+                    TxKind::Challenge { .. } => Some(consensus::MAX_JOB_MACS_PER_CLAIM),
                     _ => None,
                 })
                 .fold(0u64, |acc, m| acc.saturating_add(m));
@@ -1283,6 +1422,11 @@ impl ChainStore {
                 ensure!(
                     blk.header.timestamp <= now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS),
                     "timestamp {} is too far in the future in reorg",
+                    blk.header.timestamp
+                );
+                ensure!(
+                    blk.header.timestamp >= headers[i - 1].timestamp,
+                    "timestamp {} is older than its parent in reorg at height {i}",
                     blk.header.timestamp
                 );
                 let expected = retarget_difficulty_target(&headers, target_time);
@@ -1750,6 +1894,107 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A from-genesis replacement must respect the reorg depth bound. It used to
+    /// return before the check, letting a peer force a full rebuild from height 0.
+    #[test]
+    fn test_from_genesis_reorg_respects_the_depth_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "pearlite_reorg_cap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ChainStore::open(dir.join("chain.redb")).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        // A chain longer than the reorg bound, built on the real rules.
+        let genesis = build_block(0, [0u8; 32], [0xffu8; 32], 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+        let mut prev_hash = genesis.header.block_hash();
+        let mut prev_header = genesis.header.clone();
+        for height in 1..=(consensus::MAX_REORG_DEPTH + 2) {
+            let target = retarget_difficulty_target(std::slice::from_ref(&prev_header), 60);
+            let block = build_block_to(
+                height,
+                prev_hash,
+                target,
+                1_700_000_000 + height * 60,
+                [0x71u8; 32],
+            );
+            store.commit_block(&block).unwrap();
+            prev_hash = block.header.block_hash();
+            prev_header = block.header;
+        }
+
+        // A from-genesis replacement is refused for the depth it would replay.
+        let mut fake = genesis.clone();
+        fake.header.timestamp += 1;
+        let err = store.try_reorg_from(0, &[fake]).unwrap_err().to_string();
+        assert!(
+            err.contains("max reorg depth"),
+            "expected a depth rejection, got: {err}"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Block commit must not reload the whole UTXO set: the set is cached and
+    /// mutated in place, so committing N blocks costs a bounded number of loads
+    /// no matter how long the chain is.
+    #[test]
+    fn test_block_commit_reuses_the_cached_utxo_set() {
+        // Unique name: a previous failed run can leave the file locked.
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_utxo_cache_{}_{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let addr = [0x61u8; 32];
+        let genesis = build_block(0, [0u8; 32], [0xffu8; 32], 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+        let loads_after_genesis = store.utxo_loads.load(std::sync::atomic::Ordering::Relaxed);
+
+        // Commit a run of blocks.
+        let mut prev_hash = genesis.header.block_hash();
+        let mut prev_header = genesis.header.clone();
+        for height in 1..=12u64 {
+            let target = retarget_difficulty_target(std::slice::from_ref(&prev_header), 60);
+            let block =
+                build_block_to(height, prev_hash, target, 1_700_000_000 + height * 60, addr);
+            store.commit_block(&block).unwrap();
+            prev_hash = block.header.block_hash();
+            prev_header = block.header;
+        }
+
+        let loads = store.utxo_loads.load(std::sync::atomic::Ordering::Relaxed);
+        // At most one extra load: the cache is first filled while committing
+        // genesis, when the chain id is still zero, so the first post-genesis
+        // commit reloads once to pick up the real chain id. After that, commits
+        // reuse the cache no matter how many blocks or UTXOs there are.
+        assert!(
+            loads <= loads_after_genesis + 1,
+            "committing 12 blocks reloaded the UTXO set {} times",
+            loads - loads_after_genesis
+        );
+        // The cache must agree with the persisted table.
+        let cached = store.load_utxo_set().unwrap();
+        assert!(cached.balance_of(&addr) > 0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn test_persistent_chain_store_roundtrip() {
         let path = std::env::temp_dir().join(format!("pearlite_test_{}.redb", std::process::id()));
@@ -1789,15 +2034,68 @@ mod tests {
             assert_eq!(store.tip().unwrap().unwrap().0, 0);
         }
 
-        // Reopen from disk and verify persistence
+        // Reopen from disk and verify persistence. The bond setting is already
+        // persisted, and it may not be changed once the chain has blocks.
         let store = ChainStore::open(&path).unwrap();
-        store.set_coinbase_bond_required(false).unwrap();
+        assert!(!store.coinbase_bond_required().unwrap());
         let loaded = store.get_block(0).unwrap().unwrap();
         assert_eq!(loaded, genesis);
         assert_eq!(
             store.load_utxo_set().unwrap().balance_of(&[1u8; 32]),
             block_reward(0)
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The coinbase bond is a consensus rule: a production store (bond required,
+    /// the default) must refuse a block whose subsidy is not bonded, and the
+    /// switch must not be usable to opt out once the chain has blocks.
+    #[test]
+    fn test_coinbase_bond_cannot_be_waived_on_a_live_chain() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_bond_test_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let addr = [0x51u8; 32];
+        let genesis = build_block(0, [0u8; 32], [0xffu8; 32], 1_700_000_000);
+        store.commit_block(&genesis).unwrap();
+
+        // Bootstrap-only: a chain with a tip refuses to drop the rule.
+        assert!(
+            store.set_coinbase_bond_required(false).is_err(),
+            "the bond rule must be immutable once a block exists"
+        );
+
+        // An unbonded coinbase (subsidy paid straight to a PqcHash output) is
+        // rejected, which is what makes the challenge game enforceable.
+        let target = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let block = build_block_to(1, genesis.header.block_hash(), target, 1_700_000_060, addr);
+        assert!(block_reward(1) > 0, "the test needs a non-zero subsidy");
+        assert!(
+            store.commit_block(&block).is_err(),
+            "an unbonded coinbase must not be accepted"
+        );
+
+        // Bonding the subsidy in an exact-window BlockReward output is accepted.
+        // The header commits to the merkle root, so the block is rebuilt and mined
+        // again rather than patched in place.
+        let bonded = build_block_locked(
+            1,
+            genesis.header.block_hash(),
+            target,
+            1_700_000_060,
+            OutputLock::BlockReward {
+                miner_pubkey_hash: addr,
+                unlock_height: 1 + CHALLENGE_WINDOW,
+                block_height: 1,
+            },
+        );
+        store
+            .commit_block(&bonded)
+            .expect("a bonded coinbase is accepted");
 
         let _ = std::fs::remove_file(&path);
     }
@@ -1813,12 +2111,30 @@ mod tests {
         timestamp: u64,
         miner_addr: Hash,
     ) -> Block {
+        build_block_locked(
+            height,
+            prev_hash,
+            difficulty_target,
+            timestamp,
+            OutputLock::PqcHash(miner_addr),
+        )
+    }
+
+    /// Same as [`build_block_to`], but with an explicit subsidy lock (used to
+    /// build a properly bonded coinbase).
+    fn build_block_locked(
+        height: u64,
+        prev_hash: Hash,
+        difficulty_target: Hash,
+        timestamp: u64,
+        lock: OutputLock,
+    ) -> Block {
         let coinbase = Transaction {
             kind: TxKind::Coinbase { height },
             inputs: vec![],
             outputs: vec![TxOutput {
                 amount: block_reward(height),
-                lock: OutputLock::PqcHash(miner_addr),
+                lock,
             }],
         };
         let merkle_root = compute_merkle_root(std::slice::from_ref(&coinbase));

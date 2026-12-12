@@ -322,12 +322,9 @@ impl ComputeBackend {
 
     /// Compute C = A * B (N x N, INT8 -> INT32) using GPU (if available) or CPU fallback.
     pub fn gemm_int8(&self, a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
-        match self {
-            Self::Wgpu(_) => self.gemm_int8_batch(a, b, dim, 1),
-            #[cfg(feature = "cuda")]
-            Self::Cuda => cuda::gemm(a, b, dim),
-            Self::CpuFallback => gemm_cpu(a, b, dim),
-        }
+        // Through the batch entry point: it carries the buffer-length check that
+        // the raw GPU wrappers do not repeat.
+        self.gemm_int8_batch(a, b, dim, 1)
     }
 
     /// Compute `count` independent N x N GEMMs in one backend call.
@@ -337,7 +334,23 @@ impl ComputeBackend {
     /// synchronisation serve the whole batch, amortising the per-call overhead
     /// that otherwise dominates at the 64x64 mining dimension. Non-GPU backends
     /// loop.
+    ///
+    /// The buffer lengths are checked here, at the boundary every backend shares.
+    /// The GPU kernels copy `dim*dim*count` bytes per operand without re-checking,
+    /// so a short slice would be an out-of-bounds host read rather than a panic.
+    ///
+    /// # Panics
+    /// Panics when `a` or `b` is shorter than `dim*dim*count` bytes.
     pub fn gemm_int8_batch(&self, a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
+        let need = (dim as usize)
+            .saturating_mul(dim as usize)
+            .saturating_mul(count);
+        assert!(
+            a.len() >= need && b.len() >= need,
+            "GEMM buffers too short: need {need} bytes each for dim {dim} x {count}, got {} and {}",
+            a.len(),
+            b.len()
+        );
         match self {
             Self::Wgpu(gpu) => Self::wgpu_gemm(gpu, a, b, dim, count),
             #[cfg(feature = "cuda")]
@@ -353,6 +366,21 @@ impl ComputeBackend {
                 out
             }
         }
+    }
+
+    /// One GPU attempt's `(commitment, work_hash)`, sampled only occasionally, so
+    /// the mining loop can confirm the card still agrees with the CPU reference.
+    /// Returns `None` for backends without a GPU mining pipeline (nothing to check).
+    fn gpu_health_probe(&self, seed: &Hash, dim: u32) -> Option<(Hash, Hash)> {
+        // About one probe per 256 batches: negligible cost, but a broken card is
+        // caught within seconds instead of never.
+        static PROBE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = PROBE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !n.is_multiple_of(256) {
+            return None;
+        }
+        let batch = self.mine_batch_hashes(std::slice::from_ref(seed), dim)?;
+        Some((batch.0[0], batch.1[0]))
     }
 
     fn wgpu_gemm(gpu: &WgpuBackend, a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
@@ -775,6 +803,31 @@ pub fn gpu_mining_disabled() -> bool {
     GPU_MINING_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Turn the GPU mining path off once, explaining why, and leave the CPU path to
+/// finish the search. Bit-exactness is a consensus requirement (AGENTS rule 1),
+/// so a mismatch must degrade loudly rather than silently.
+fn disable_gpu_mining() {
+    if !GPU_MINING_DISABLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "mining: the GPU result differs from the CPU reference; mining continues on \
+             the CPU path. Please report your GPU and driver."
+        );
+    }
+}
+
+/// CPU reference `(commitment, work_hash)` for one attempt, used by the health
+/// probe and by the winner check.
+fn cpu_reference_hash(seed: &Hash, dim: u32) -> (Hash, Hash) {
+    let n = dim as usize;
+    let mat = n * n;
+    let mut a = vec![0i8; mat];
+    let mut b = vec![0i8; mat];
+    generate_matrices_into(seed, dim, &mut a, &mut b);
+    let c = gemm_cpu(&a, &b, dim);
+    let commitment = hash_i32_output(&c);
+    (commitment, compute_work_hash(seed, &commitment))
+}
+
 pub fn mining_attempts() -> u64 {
     MINE_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -899,6 +952,15 @@ pub fn mine_header_until(
 
         // GPU fast path: matrix XOF, GEMMs, output commitments and work hashes
         // all run on the card. The CPU only derives the seeds.
+        // A GPU that is subtly not bit-exact never yields a candidate under the
+        // target, so "verify the winner" alone would never run and mining would
+        // loop forever with no signal. Cross-check one attempt periodically.
+        if let Some(gpu) = backend.gpu_health_probe(&seeds[0], matrix_dim) {
+            if gpu != cpu_reference_hash(&seeds[0], matrix_dim) {
+                disable_gpu_mining();
+            }
+        }
+
         let gpu_batch = if GPU_MINING_DISABLED.load(Ordering::Relaxed) {
             None
         } else {
@@ -915,16 +977,9 @@ pub fn mine_header_until(
                     let mut b = vec![0i8; mat];
                     generate_matrices_into(&seeds[i], matrix_dim, &mut a, &mut b);
                     let c = gemm_cpu(&a, &b, matrix_dim);
-                    let commitment = hash_i32_output(&c);
-                    let work_hash = compute_work_hash(&seeds[i], &commitment);
+                    let (commitment, work_hash) = cpu_reference_hash(&seeds[i], matrix_dim);
                     if commitment != commitments[i] || work_hash != work_hashes[i] {
-                        if !GPU_MINING_DISABLED.swap(true, Ordering::Relaxed) {
-                            eprintln!(
-                                "mining: the GPU result differs from the CPU reference; \
-                                 mining continues on the CPU path. Please report your \
-                                 GPU and driver."
-                            );
-                        }
+                        disable_gpu_mining();
                         mismatch = true;
                         break;
                     }
@@ -1065,10 +1120,17 @@ pub fn verify_pouw_full(_backend: &ComputeBackend, header: &consensus::BlockHead
 
 /// Execute a multi-layer deterministic INT8 compute job on the active GPU/CPU backend.
 /// Returns `(output_hash, final_output_i32, per_layer_roots)`.
+/// Re-execute a paid job on `backend`.
+///
+/// The payload is validated first: the GPU paths copy `dim*dim` bytes per matrix
+/// without re-checking the buffer length, so an unvalidated short payload would be
+/// an out-of-bounds host read (AGENTS rule 1 territory). Callers on the consensus
+/// path still use `consensus::execute_compute_job_cpu`, which validates too.
 pub fn execute_compute_job(
     backend: &ComputeBackend,
     payload: &ComputeJobPayload,
-) -> (Hash, Vec<i32>, Vec<Hash>) {
+) -> Result<(Hash, Vec<i32>, Vec<Hash>)> {
+    payload.validate()?;
     let mut current_b = payload.input_b.clone();
     let mut layer_roots = Vec::with_capacity(payload.layers as usize);
     let mut last_c = Vec::new();
@@ -1080,8 +1142,10 @@ pub fn execute_compute_job(
         current_b = last_c.iter().map(|&v| (v >> 8) as i8).collect();
     }
 
-    let output_hash = *layer_roots.last().expect("layers > 0");
-    (output_hash, last_c, layer_roots)
+    let output_hash = *layer_roots
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("job has no layers"))?;
+    Ok((output_hash, last_c, layer_roots))
 }
 
 #[cfg(test)]
@@ -1433,9 +1497,10 @@ mod tests {
             weights_a: a,
             input_b: b,
         };
-        let (gpu_hash, gpu_out, gpu_roots) = execute_compute_job(&backend, &payload);
+        let (gpu_hash, gpu_out, gpu_roots) =
+            execute_compute_job(&backend, &payload).expect("payload is valid");
         let (cpu_hash, cpu_out, cpu_roots) =
-            execute_compute_job(&ComputeBackend::CpuFallback, &payload);
+            execute_compute_job(&ComputeBackend::CpuFallback, &payload).expect("payload is valid");
         assert_eq!(gpu_hash, cpu_hash);
         assert_eq!(gpu_out, cpu_out);
         assert_eq!(gpu_roots, cpu_roots);

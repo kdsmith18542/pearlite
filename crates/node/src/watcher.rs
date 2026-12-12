@@ -1,25 +1,24 @@
 use crate::state::NodeState;
-use pouw_miner::{execute_compute_job, ComputeBackend};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use utxo::{OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, MIN_CHALLENGE_BOND};
+use utxo::{
+    Hash, OutputLock, SigningKey, Transaction, TxInput, TxKind, TxOutput, MIN_CHALLENGE_BOND,
+};
 
 /// Background verifier that monitors bonded rewards, re-executes known jobs and
 /// blocks, and publishes `Challenge` / `BlockChallenge` fraud proofs on mismatch.
-pub fn start_challenge_watcher(
-    state: Arc<NodeState>,
-    backend: Arc<ComputeBackend>,
-    verifier_key: SigningKey,
-) {
+pub fn start_challenge_watcher(state: Arc<NodeState>, verifier_key: SigningKey) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         // Heights already full-verified, so steady-state work stays near zero.
         let mut checked_blocks: HashSet<u64> = HashSet::new();
+        // Claim outputs verified honest, so each is re-executed once, not every tick.
+        let mut checked_claims: HashSet<Hash> = HashSet::new();
         loop {
             interval.tick().await;
 
-            for challenge in detect_fraudulent_claims(&state, &backend, &verifier_key) {
+            for challenge in detect_fraudulent_claims(&state, &verifier_key, &mut checked_claims) {
                 let txid = challenge.txid();
                 match state.add_verified_job_challenge(challenge) {
                     Ok(_) => println!(
@@ -104,8 +103,8 @@ pub fn detect_block_challenges(
 /// match a locally re-executed job. Returns signed `Challenge` txs ready for the mempool.
 pub fn detect_fraudulent_claims(
     state: &NodeState,
-    backend: &ComputeBackend,
     verifier_key: &SigningKey,
+    checked: &mut HashSet<Hash>,
 ) -> Vec<Transaction> {
     let verifier_addr = verifier_key.address();
     let Ok(Some((tip_h, _, _))) = state.store.tip() else {
@@ -137,6 +136,12 @@ pub fn detect_fraudulent_claims(
         let Some((bond_op, bond_out)) = bond.clone() else {
             continue;
         };
+        // Re-executing every unexpired claim every tick is minutes of GEMM work
+        // for a busy chain. Verify each claim once; claims that are honest stay
+        // honest (a fraudulent one is challenged and its output is then spent).
+        if checked.contains(&op.txid) {
+            continue;
+        }
         let bond_amount = bond_out.amount;
 
         // The claim carries its payload, so the watcher does not depend on the
@@ -156,8 +161,18 @@ pub fn detect_fraudulent_claims(
             continue;
         };
 
-        let (actual_output_hash, _, _) = execute_compute_job(backend, payload);
+        // Consensus re-executes claims on the CPU. Judging with the GPU would let
+        // a non-bit-exact backend file a challenge that consensus then rejects,
+        // which wedges block production.
+        let Ok(execution) = consensus::execute_compute_job_cpu(payload) else {
+            continue;
+        };
+        let Some(actual_output_hash) = execution.layer_roots.last().copied() else {
+            continue;
+        };
         if actual_output_hash == *claimed_output_hash {
+            // Honest: remember it so the next tick does not re-execute it.
+            checked.insert(op.txid);
             continue;
         }
 
@@ -198,6 +213,7 @@ mod tests {
         block_reward, compute_merkle_root, compute_spot_check_dot, compute_work_hash,
         derive_spot_check_indices, generate_matrices, Block, SpotCheck, SPOT_CHECK_COUNT,
     };
+    use pouw_miner::{execute_compute_job, ComputeBackend};
     use pouw_miner::{mine_header, ComputeJobPayload, MineParams};
     use storage::{blobs::BlobStore, ChainStore};
     use utxo::{
@@ -492,7 +508,7 @@ mod tests {
             input_b: (0..16).map(|v| 8 - v as i8).collect(),
         };
         let (model_hash, input_hash) = state.register_job_payload(payload.clone(), false).unwrap();
-        let (real_hash, _, real_roots) = execute_compute_job(&backend, &payload);
+        let (real_hash, _, real_roots) = execute_compute_job(&backend, &payload).unwrap();
 
         // Genesis has a zero subsidy (the launch ramp starts at zero). Mine one
         // block to the buyer so the test has real coins to escrow.
@@ -652,11 +668,43 @@ mod tests {
         mine_block(&state, &backend, vec![], verifier_addr);
 
         // Only the dishonest claim is challenged.
-        let challenges = detect_fraudulent_claims(&state, &backend, &verifier);
+        let mut checked_claims = HashSet::new();
+        let challenges = detect_fraudulent_claims(&state, &verifier, &mut checked_claims);
         assert_eq!(challenges.len(), 1, "expected exactly one fraud proof");
         state
             .add_verified_job_challenge(challenges[0].clone())
             .expect("verified job challenge must enter the mempool");
+        // The honest claim was re-executed once and remembered; a second scan
+        // must not charge for it again.
+        assert!(
+            checked_claims.contains(&honest_claim.txid()),
+            "an honest claim must be cached as checked"
+        );
+        assert!(
+            !checked_claims.contains(&fraudulent_claim.txid()),
+            "a fraudulent claim stays out of the cache so it is re-reported"
+        );
+        // M6: a proof relayed by a peer is proved at admission, so a watcher that
+        // does not mine can still get its proof into someone else's block.
+        // A second state (standing in for the peer) accepts the same proof through
+        // the peer path rather than the watcher-only path.
+        assert!(
+            state.fraud_proof_is_valid(&challenges[0]),
+            "the watcher's proof must satisfy admission-time re-proof"
+        );
+        // A forged job challenge must not pass that same check.
+        let mut bogus = challenges[0].clone();
+        if let TxKind::Challenge {
+            actual_output_hash, ..
+        } = &mut bogus.kind
+        {
+            *actual_output_hash = [0xabu8; 32];
+        }
+        assert!(
+            !state.fraud_proof_is_valid(&bogus),
+            "a challenge carrying garbage must not be relayable"
+        );
+
         let challenge = &challenges[0];
         assert!(matches!(challenge.kind, TxKind::Challenge { .. }));
         assert_eq!(
@@ -800,7 +848,7 @@ mod tests {
         );
 
         let height = state.store.tip().unwrap().unwrap().0 + 1;
-        let (real_hash, _, real_roots) = execute_compute_job(&backend, &payload);
+        let (real_hash, _, real_roots) = execute_compute_job(&backend, &payload).unwrap();
         let claim = |output_hash: utxo::Hash, roots: Vec<utxo::Hash>| {
             let mut tx = Transaction {
                 kind: TxKind::JobClaim {

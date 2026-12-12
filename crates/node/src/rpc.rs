@@ -45,8 +45,10 @@ async fn start_rpc_with_mode(
     allow_writes: bool,
 ) -> Result<()> {
     let listener = TcpListener::bind(&listen_addr).await?;
+    let local = listener.local_addr()?;
+    check_write_bind(local, allow_writes)?;
     println!(
-        "JSON-RPC listening on http://{listen_addr} ({})",
+        "JSON-RPC listening on http://{local} ({})",
         if allow_writes {
             "writes allowed from loopback"
         } else {
@@ -56,7 +58,17 @@ async fn start_rpc_with_mode(
 
     let connections = Arc::new(Semaphore::new(MAX_RPC_CONNECTIONS));
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                // One transient accept error (EMFILE, ECONNABORTED) must not end
+                // the listener for the life of the process: back off and retry.
+                Err(err) => {
+                    eprintln!("JSON-RPC accept error: {err}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
             let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
                 break;
             };
@@ -71,6 +83,35 @@ async fn start_rpc_with_mode(
     Ok(())
 }
 
+/// Refuse a write-enabled listener that is not bound to a loopback address.
+///
+/// Write methods (`sendrawtx`, `submitjobpayload`, `putblob`) are additionally
+/// gated on a loopback peer with no browser `Origin`, but a listener reachable
+/// from other hosts still invites a same-host proxy to launder writes, and the
+/// old build claimed "writes allowed from loopback" whatever it was bound to.
+/// Remote nodes expose the read-only listener instead.
+fn check_write_bind(addr: std::net::SocketAddr, allow_writes: bool) -> Result<()> {
+    anyhow::ensure!(
+        !allow_writes || is_loopback_ip(addr.ip()),
+        "refusing to start a write-enabled JSON-RPC listener on {addr}: write access is \
+         loopback-only. Bind `--rpc` to 127.0.0.1 and expose a read-only listener with \
+         `--public-rpc` behind a proxy."
+    );
+    Ok(())
+}
+
+/// Loopback check that also accepts an IPv4-mapped IPv6 address such as
+/// `::ffff:127.0.0.1`, which `IpAddr::is_loopback` rejects even though it reaches
+/// the same address (a write RPC bound to `[::]` saw local writes as remote).
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
 /// Largest accepted HTTP body. Job payloads are ≤ ~16 KiB; larger blobs should
 /// be chunked rather than sent as one request.
 const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
@@ -80,16 +121,129 @@ const MAX_RPC_CONNECTIONS: usize = 128;
 /// Time allowed to receive a complete request. Without it, 128 idle sockets
 /// (slowloris) hold every connection permit and take the RPC and explorer down.
 const RPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Time allowed to write one response. Without it a client that never reads
+/// pins its connection permit and its slot forever.
+const RPC_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Pause after a transient accept error before listening again.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 /// Most history entries or mempool txs one call may return.
 const MAX_RPC_LIST_ITEMS: usize = 1_000;
+/// Most bytes one list reply may serialize to, so a small request cannot ask the
+/// node to build hundreds of megabytes of JSON.
+const MAX_RPC_LIST_BYTES: usize = 8 * 1024 * 1024;
+/// Concurrent blocking handlers. redb reads and JSON work run on the blocking
+/// pool; this bounds how many can run at once so a burst cannot exhaust it.
+const RPC_BLOCKING_SLOTS: usize = 16;
+/// How long a request may wait for a blocking slot before reporting "busy".
+const RPC_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Largest blob served by `getblob`. Blobs are hex-encoded, so the reply is twice
+/// this size; bigger payloads belong behind a ranged fetch, not a JSON string.
+const MAX_RPC_BLOB_BYTES: usize = 2 * 1024 * 1024;
 
 /// Network the node serves (`null` before its genesis is checked).
 fn network_name(state: &NodeState) -> Option<&'static str> {
     state.network.get().map(|n| n.name())
 }
 
-/// Self-contained explorer UI served at `GET /`.
-const EXPLORER_HTML: &str = include_str!("explorer.html");
+/// The public site, served by the node so one process can host the explorer, the
+/// pool view and a homepage preview with no static copy. The same files live in
+/// the repository's `web/` directory and can also be served by a reverse proxy
+/// directly: the pages use relative asset paths, so both layouts work.
+const SITE_CSS: &str = include_str!("../../../web/site.css");
+const HOME_HTML: &str = include_str!("../../../web/index.html");
+const HOME_JS: &str = include_str!("../../../web/home.js");
+const EXPLORER_HTML: &str = include_str!("../../../web/explorer.html");
+const EXPLORER_JS: &str = include_str!("../../../web/explorer.js");
+const NOT_FOUND_HTML: &str = include_str!("../../../web/not-found.html");
+
+/// A static file the site serves, with the content type to send it as.
+struct SiteFile {
+    name: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+}
+
+const SITE_FILES: &[SiteFile] = &[
+    SiteFile {
+        name: "site.css",
+        content_type: "text/css; charset=utf-8",
+        body: SITE_CSS,
+    },
+    SiteFile {
+        name: "home.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: HOME_JS,
+    },
+    SiteFile {
+        name: "explorer.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: EXPLORER_JS,
+    },
+];
+
+const CONTENT_HTML: &str = "text/html; charset=utf-8";
+const CONTENT_JSON: &str = "application/json";
+const CONTENT_TEXT: &str = "text/plain; charset=utf-8";
+
+/// Headers every response carries. The CSP allows only files this origin serves,
+/// which is why the pages contain no inline script or style attribute.
+const SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Frame-Options", "DENY"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    (
+        "Permissions-Policy",
+        "accelerometer=(), camera=(), geolocation=(), microphone=(), payment=(), usb=()",
+    ),
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    ),
+];
+
+/// Cache policy: pages revalidate, assets are briefly cacheable, RPC replies are
+/// never stored (a shared proxy must not replay one caller's reply to another).
+const CACHE_PAGE: &str = "no-cache";
+const CACHE_ASSET: &str = "public, max-age=600";
+const CACHE_WRITE: &str = "no-store";
+
+/// Normalise a request target into the site's own path space: drop the query and
+/// fragment, and accept requests a reverse proxy has already stripped the
+/// `/explorer/` prefix from, so `/explorer/site.css` and `/site.css` both resolve.
+fn site_path(raw: &str) -> String {
+    let bare = raw.split(['?', '#']).next().unwrap_or("/");
+    let rest = bare.strip_prefix("/explorer/").unwrap_or(bare);
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    format!("/{rest}")
+}
+
+fn site_file(path: &str) -> Option<&'static SiteFile> {
+    let name = path.strip_prefix('/').unwrap_or(path);
+    SITE_FILES.iter().find(|file| file.name == name)
+}
+
+/// Paths that accept a JSON-RPC POST. The explorer posts relative to its own
+/// directory, so `/` and `/explorer/` both have to work.
+fn is_rpc_path(path: &str) -> bool {
+    matches!(path, "/" | "/rpc" | "/explorer" | "/home")
+}
+
+/// Content type and body for a static request, or `None` if the path is unknown.
+fn site_response(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match path {
+        // The explorer answers at the root, which is where a reverse proxy sends
+        // /explorer/, and at /index.html as it always has.
+        "/" | "/explorer" | "/index.html" => Some((CONTENT_HTML, CACHE_PAGE, EXPLORER_HTML)),
+        "/home" => Some((CONTENT_HTML, CACHE_PAGE, HOME_HTML)),
+        "/health" => Some((CONTENT_JSON, CACHE_WRITE, "{\"ok\":true}")),
+        "/robots.txt" => Some((CONTENT_TEXT, CACHE_PAGE, "User-agent: *\nAllow: /\n")),
+        _ => site_file(path).map(|file| (file.content_type, CACHE_ASSET, file.body)),
+    }
+}
 
 struct HttpRequest {
     method: String,
@@ -98,6 +252,8 @@ struct HttpRequest {
     /// Browsers attach `Origin` to cross-site (and same-site) POSTs; the wallet
     /// and scripts do not.
     has_origin: bool,
+    /// `If-None-Match`, so a browser can revalidate the static files.
+    if_none_match: Option<String>,
 }
 
 /// Read a complete HTTP request, honouring `Content-Length` and rejecting
@@ -143,12 +299,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
     }
 
     let has_origin = headers.lines().any(|line| line.starts_with("origin:"));
+    let if_none_match = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("if-none-match:"))
+        .map(|value| value.trim().to_string());
     let end = (header_end + content_length).min(buf.len());
     Ok(HttpRequest {
         method,
         path,
         body: buf[header_end..end].to_vec(),
         has_origin,
+        if_none_match,
     })
 }
 
@@ -169,7 +330,7 @@ async fn handle_http(
     let is_local = allow_writes
         && stream
             .peer_addr()
-            .map(|addr| addr.ip().is_loopback())
+            .map(|addr| is_loopback_ip(addr.ip()))
             .unwrap_or(false);
     let read = tokio::time::timeout(RPC_READ_TIMEOUT, read_http_request(&mut stream))
         .await
@@ -179,6 +340,7 @@ async fn handle_http(
         path,
         body,
         has_origin,
+        if_none_match,
     } = match read {
         Ok(req) => req,
         Err(e) => {
@@ -188,38 +350,76 @@ async fn handle_http(
                 result: None,
                 error: Some(json!({ "code": -32600, "message": e.to_string() })),
             })?;
-            let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                json_body.len(),
-                json_body
-            );
-            stream.write_all(http_resp.as_bytes()).await?;
+            write_http(
+                &mut stream,
+                200,
+                "OK",
+                CONTENT_JSON,
+                CACHE_WRITE,
+                json_body.as_bytes(),
+                &[],
+                false,
+            )
+            .await?;
             return Ok(());
         }
     };
 
-    // The explorer UI is served from the same origin as the RPC, so browsers need no CORS.
-    if method == "GET" {
-        let (content_type, payload) = if path == "/" || path == "/index.html" {
-            (
-                "text/html; charset=utf-8",
-                EXPLORER_HTML.as_bytes().to_vec(),
+    // The site is served from the same origin as the RPC, so browsers need no CORS.
+    match method.as_str() {
+        "GET" | "HEAD" => {
+            return serve_site(
+                &mut stream,
+                &path,
+                if_none_match.as_deref(),
+                method == "HEAD",
             )
-        } else if path == "/health" {
-            ("application/json", b"{\"ok\":true}".to_vec())
-        } else {
-            (
-                "text/plain; charset=utf-8",
-                b"Not found. Explorer UI is at /".to_vec(),
+            .await;
+        }
+        "OPTIONS" => {
+            let extra = [("Allow", "GET, HEAD, POST, OPTIONS".to_string())];
+            return write_http(
+                &mut stream,
+                204,
+                "No Content",
+                CONTENT_TEXT,
+                CACHE_WRITE,
+                b"",
+                &extra,
+                true,
             )
-        };
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(&payload).await?;
-        return Ok(());
+            .await;
+        }
+        "POST" => {
+            // JSON-RPC only accepts the paths the pages post to.
+            if !is_rpc_path(&site_path(&path)) {
+                return write_http(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    CONTENT_HTML,
+                    CACHE_PAGE,
+                    NOT_FOUND_HTML.as_bytes(),
+                    &[],
+                    false,
+                )
+                .await;
+            }
+        }
+        _ => {
+            let extra = [("Allow", "GET, HEAD, POST, OPTIONS".to_string())];
+            return write_http(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                CONTENT_TEXT,
+                CACHE_WRITE,
+                b"Method not allowed\n",
+                &extra,
+                false,
+            )
+            .await;
+        }
     }
 
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
@@ -229,7 +429,7 @@ async fn handle_http(
             // rebinding). Browsers always send `Origin` on such requests, so
             // refuse write methods whenever it is present.
             let can_write = is_local && !has_origin;
-            match dispatch(&state, &req.method, req.params, can_write) {
+            match run_dispatch(&state, &req.method, req.params, can_write).await {
                 Ok(result) => RpcResponse {
                     jsonrpc: "2.0",
                     id,
@@ -253,16 +453,184 @@ async fn handle_http(
     };
 
     let json_body = serde_json::to_string(&resp)?;
-    let http_resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        json_body.len(),
-        json_body
-    );
-    stream.write_all(http_resp.as_bytes()).await?;
+    write_http(
+        &mut stream,
+        200,
+        "OK",
+        CONTENT_JSON,
+        CACHE_WRITE,
+        json_body.as_bytes(),
+        &[],
+        false,
+    )
+    .await?;
     Ok(())
 }
 
+/// Write one complete response. `head_only` answers a HEAD with the same headers
+/// and no body. Every reply carries the security headers, so the explorer and the
+/// RPC are safe against framing and content sniffing even without a proxy.
+#[allow(clippy::too_many_arguments)]
+async fn write_http(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache: &str,
+    body: &[u8],
+    extra: &[(&str, String)],
+    head_only: bool,
+) -> Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {cache}\r\n",
+        body.len()
+    );
+    for (name, value) in SECURITY_HEADERS {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    // A client that stops reading must not hold its permit forever: every write
+    // is bounded, so a stalled reader is dropped instead of pinning the slot.
+    let write = async {
+        stream.write_all(head.as_bytes()).await?;
+        if !head_only && !body.is_empty() {
+            stream.write_all(body).await?;
+        }
+        stream.flush().await
+    };
+    tokio::time::timeout(RPC_WRITE_TIMEOUT, write)
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out writing the response"))??;
+    Ok(())
+}
+
+/// Answer a GET or HEAD for the site, honouring `If-None-Match` so a browser
+/// revalidates the files instead of re-downloading them.
+async fn serve_site(
+    stream: &mut TcpStream,
+    path: &str,
+    if_none_match: Option<&str>,
+    head_only: bool,
+) -> Result<()> {
+    let Some((content_type, cache, body)) = site_response(&site_path(path)) else {
+        return write_http(
+            stream,
+            404,
+            "Not Found",
+            CONTENT_HTML,
+            CACHE_PAGE,
+            NOT_FOUND_HTML.as_bytes(),
+            &[],
+            head_only,
+        )
+        .await;
+    };
+    let etag = blake3::hash(body.as_bytes()).to_hex().to_string();
+    let unchanged = if_none_match.is_some_and(|value| {
+        value.split(',').any(|candidate| {
+            candidate.trim().trim_start_matches("W/").trim_matches('"') == etag.as_str()
+        })
+    });
+    let extra = [("ETag", format!("\"{etag}\""))];
+    if unchanged {
+        return write_http(
+            stream,
+            304,
+            "Not Modified",
+            content_type,
+            cache,
+            b"",
+            &extra,
+            true,
+        )
+        .await;
+    }
+    write_http(
+        stream,
+        200,
+        "OK",
+        content_type,
+        cache,
+        body.as_bytes(),
+        &extra,
+        head_only,
+    )
+    .await
+}
+
+/// One block as the explorer's detail view wants it.
+fn block_json(blk: &consensus::Block) -> Result<Value> {
+    let txids: Vec<String> = blk.txs.iter().map(|tx| hex::encode(tx.txid())).collect();
+    let size: usize = blk.txs.iter().map(|tx| tx.canonical_size()).sum();
+    Ok(json!({
+        "height": blk.header.height,
+        "hash": hex::encode(blk.header.block_hash()),
+        "header": blk.header,
+        "txs": blk.txs,
+        "txids": txids,
+        "size": size,
+    }))
+}
+
+/// Serialize a list page, dropping items once the encoded size passes
+/// [`MAX_RPC_LIST_BYTES`] so one unauthenticated request cannot make the node
+/// build an unbounded `Value` tree. Byte-heavy items (transactions) are the
+/// reason this exists; the count cap alone does not bound the size.
+fn list_json_bounded<T: Serialize>(items: Vec<T>) -> Result<Value> {
+    let total = items.len();
+    let mut kept: Vec<Value> = Vec::with_capacity(total.min(64));
+    let mut bytes = 0usize;
+    for item in items {
+        let value = serde_json::to_value(&item)?;
+        let size = serde_json::to_string(&value)?.len();
+        if bytes + size > MAX_RPC_LIST_BYTES {
+            break;
+        }
+        bytes += size;
+        kept.push(value);
+    }
+    Ok(Value::Array(kept))
+}
+
+/// Run the RPC dispatcher on the blocking pool.
+///
+/// redb reads, UTXO-set loads and JSON work are blocking; running them directly in
+/// the tokio task let 128 concurrent requests stall the runtime that also serves
+/// P2P, the pool and mining. The semaphore bounds concurrent blocking work, and the
+/// timeout turns queueing into an explicit "busy" reply instead of an unbounded wait.
+async fn run_dispatch(
+    state: &Arc<NodeState>,
+    method: &str,
+    params: Value,
+    can_write: bool,
+) -> Result<Value> {
+    let slots = blocking_slots();
+    let permit = tokio::time::timeout(RPC_HANDLER_TIMEOUT, slots.acquire_owned())
+        .await
+        .map_err(|_| anyhow::anyhow!("node is busy; try again"))?
+        .map_err(|_| anyhow::anyhow!("node is shutting down"))?;
+    let st = Arc::clone(state);
+    let method = method.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        dispatch(&st, &method, params, can_write)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("handler task failed: {e}"))?
+}
+
+/// Process-wide blocking-slot budget for RPC handlers.
+fn blocking_slots() -> Arc<Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    Arc::clone(SLOTS.get_or_init(|| Arc::new(Semaphore::new(RPC_BLOCKING_SLOTS))))
+}
+
 fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> Result<Value> {
+    // Called only from the blocking pool (see `run_dispatch`): redb reads and JSON
+    // serialization must never occupy an async worker thread.
     if is_write_method(method) && !can_write {
         anyhow::bail!(
             "method `{method}` is only available to loopback clients without a browser Origin"
@@ -272,7 +640,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
         "getinfo" => {
             let tip = state.store.tip()?;
             let (_, utxo_count) = state.store.utxo_totals()?;
-            let peers = *state.peer_count.lock().unwrap();
+            let peers = *state.peer_count.lock().unwrap_or_else(|e| e.into_inner());
             let (height, tip_hash, total_work) = match tip {
                 Some((h, hash, w)) => (h, hex::encode(hash), w.to_string()),
                 None => (0, String::new(), "0".to_string()),
@@ -283,7 +651,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 "total_work": total_work,
                 "utxo_count": utxo_count,
                 "peer_count": peers,
-                "mempool_txs": state.mempool.lock().unwrap().len(),
+                "mempool_txs": state.mempool.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 "mempool_bytes": state.mempool_bytes(),
                 "network": network_name(state),
             }))
@@ -292,9 +660,14 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
             let Some((height, tip_hash, _)) = state.store.tip()? else {
                 return Ok(json!({ "hashps": "0", "attempts_per_sec": "0", "unit": "PRLT H/s" }));
             };
-            // One answer per tip: the homepage and explorer poll this.
+            // One answer per tip: the homepage and explorer poll this. The lock is
+            // held across the computation, which single-flights a burst at a new
+            // tip: the first caller builds the answer and the rest read it instead
+            // of each reloading 61 blocks. `dispatch` runs on the blocking pool, so
+            // holding it here does not stall the async runtime.
             static CACHE: std::sync::Mutex<Option<(Hash, Value)>> = std::sync::Mutex::new(None);
-            if let Some((hash, value)) = CACHE.lock().unwrap().as_ref() {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((hash, value)) = cache.as_ref() {
                 if *hash == tip_hash {
                     return Ok(value.clone());
                 }
@@ -323,7 +696,7 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 "tip_target_hashps": tip_target_attempts.saturating_mul(MACS_PER_ATTEMPT).to_string(),
                 "height": height,
             });
-            *CACHE.lock().unwrap() = Some((tip_hash, value.clone()));
+            *cache = Some((tip_hash, value.clone()));
             Ok(value)
         }
         "getblock" => {
@@ -335,14 +708,48 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 .store
                 .get_block(height)?
                 .ok_or_else(|| anyhow::anyhow!("block not found"))?;
-            let txids: Vec<String> = blk.txs.iter().map(|tx| hex::encode(tx.txid())).collect();
+            block_json(&blk)
+        }
+        // Compact header for the explorer's block list: a page of 20 blocks would
+        // otherwise transfer every transaction in all twenty.
+        "getblockheader" => {
+            let height = params
+                .get(0)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("missing height param"))?;
+            let blk = state
+                .store
+                .get_block(height)?
+                .ok_or_else(|| anyhow::anyhow!("block not found"))?;
+            let size: usize = blk.txs.iter().map(|tx| tx.canonical_size()).sum();
             Ok(json!({
                 "height": blk.header.height,
                 "hash": hex::encode(blk.header.block_hash()),
-                "header": blk.header,
-                "txs": blk.txs,
-                "txids": txids,
+                "prev_hash": hex::encode(blk.header.prev_hash),
+                "timestamp": blk.header.timestamp,
+                "txs": blk.txs.len(),
+                "size": size,
+                "work_hash": hex::encode(blk.header.pouw_cert.work_hash),
             }))
+        }
+        // Search box support: resolve a block hash to its canonical height.
+        "getblockbyhash" => {
+            let hash_hex = params
+                .get(0)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing block hash param"))?;
+            let hash: Hash = hex::decode(hash_hex)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("block hash must be 32 bytes hex"))?;
+            let height = state
+                .store
+                .canonical_height_of(&hash)?
+                .ok_or_else(|| anyhow::anyhow!("block not found"))?;
+            let blk = state
+                .store
+                .get_block(height)?
+                .ok_or_else(|| anyhow::anyhow!("block not found"))?;
+            block_json(&blk)
         }
         "getblockhash" => {
             let height = params
@@ -418,11 +825,11 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 "utxo_count": utxo_count,
                 "circulating_supply": supply,
                 "decimals": consensus::DECIMALS,
-                "peer_count": *state.peer_count.lock().unwrap(),
+                "peer_count": *state.peer_count.lock().unwrap_or_else(|e| e.into_inner()),
                 "network": network_name(state),
                 // Genesis hash; every signature commits to it (PRLT-SIGN-V3).
                 "chain_id": hex::encode(state.store.chain_id()?),
-                "mempool_size": state.mempool.lock().unwrap().len(),
+                "mempool_size": state.mempool.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 "mempool_bytes": state.mempool_bytes(),
                 "hashrate_unit": "PRLT H/s",
             }))
@@ -450,14 +857,17 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
             }))
         }
         "getmempool" => {
-            // The pool can hold 32 MiB; return at most MAX_RPC_LIST_ITEMS txs.
-            let pool = state.mempool.lock().unwrap();
-            let shown: Vec<&Transaction> = pool
-                .iter()
-                .take(MAX_RPC_LIST_ITEMS)
-                .map(|(_, tx)| tx)
-                .collect();
-            Ok(serde_json::to_value(shown)?)
+            // Clone the page out and drop the lock before serializing: byte fields
+            // become JSON number arrays, so serializing under the guard would pin
+            // the mempool, which block templates and tx validation also need.
+            let shown: Vec<Transaction> = {
+                let pool = state.mempool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.iter()
+                    .take(MAX_RPC_LIST_ITEMS)
+                    .map(|(_, tx)| tx.clone())
+                    .collect()
+            };
+            list_json_bounded(shown)
         }
         "sendrawtx" => {
             let tx_val = params
@@ -489,8 +899,10 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
         "getjobs" => {
             // Cached per tip: public callers no longer trigger a full UTXO scan.
             let escrows = state.open_escrows()?;
+            // A page, not the whole registry: one escrow costs a redb lookup.
             let jobs: Vec<Value> = escrows
                 .iter()
+                .take(MAX_RPC_LIST_ITEMS)
                 .filter_map(|(op, out)| match out.lock {
                     OutputLock::JobEscrow {
                         model_hash,
@@ -550,6 +962,11 @@ fn dispatch(state: &NodeState, method: &str, params: Value, can_write: bool) -> 
                 .blobs
                 .get(&hash)?
                 .ok_or_else(|| anyhow::anyhow!("blob not found"))?;
+            anyhow::ensure!(
+                data.len() <= MAX_RPC_BLOB_BYTES,
+                "blob is {} bytes (over {MAX_RPC_BLOB_BYTES}); refusing to serve it as hex",
+                data.len()
+            );
             Ok(json!({ "hash": hash_hex, "data": hex::encode(data) }))
         }
         "getpoolstats" => {
@@ -636,6 +1053,37 @@ mod tests {
     }
 
     #[test]
+    fn test_write_listener_refuses_non_loopback_binds() {
+        use std::net::SocketAddr;
+        let write = |addr: &str| check_write_bind(addr.parse::<SocketAddr>().unwrap(), true);
+        let read = |addr: &str| check_write_bind(addr.parse::<SocketAddr>().unwrap(), false);
+        // A write-enabled listener may only bind loopback, in any spelling.
+        assert!(write("127.0.0.1:9332").is_ok());
+        assert!(write("127.1.2.3:9332").is_ok());
+        assert!(write("[::1]:9332").is_ok());
+        assert!(write("[::ffff:127.0.0.1]:9332").is_ok());
+        // Wildcard or public binds are refused rather than silently advertised.
+        assert!(write("0.0.0.0:9332").is_err());
+        assert!(write("[::]:9332").is_err());
+        assert!(write("192.0.2.10:9332").is_err());
+        // The read-only listener may bind anything.
+        assert!(read("0.0.0.0:9334").is_ok());
+        assert!(read("[::]:9334").is_ok());
+    }
+
+    #[test]
+    fn test_ipv4_mapped_loopback_counts_as_local() {
+        use std::net::IpAddr;
+        let local = |ip: &str| is_loopback_ip(ip.parse::<IpAddr>().unwrap());
+        assert!(local("127.0.0.1"));
+        assert!(local("::1"));
+        assert!(local("::ffff:127.0.0.1"));
+        assert!(!local("::ffff:192.0.2.10"));
+        assert!(!local("192.0.2.10"));
+        assert!(!local("::"));
+    }
+
+    #[test]
     fn test_realized_rate_uses_work_over_elapsed_time() {
         let mut target = [0u8; 32];
         target[3] = 0x10; // 2^256 / (2^228 + 1): just under 2^28 attempts
@@ -669,5 +1117,110 @@ mod tests {
         assert!(!is_write_method("getinfo"));
         assert!(!is_write_method("getchainstats"));
         assert!(!is_write_method("getblock"));
+    }
+
+    #[test]
+    fn test_site_paths_accept_both_layouts() {
+        // Served directly by the node.
+        assert_eq!(site_path("/"), "/");
+        assert_eq!(site_path("/home"), "/home");
+        assert_eq!(site_path("/site.css"), "/site.css");
+        // Reverse proxy strips /explorer/ to the node root, and the browser may
+        // also ask for the assets through that prefix.
+        assert_eq!(site_path("/explorer/"), "/");
+        assert_eq!(site_path("/explorer"), "/explorer");
+        assert_eq!(site_path("/explorer/site.css"), "/site.css");
+        assert_eq!(site_path("/explorer/explorer.js"), "/explorer.js");
+        // Query strings and fragments never take part in routing.
+        assert_eq!(site_path("/site.css?v=2"), "/site.css");
+        assert_eq!(site_path("/explorer/#/pool"), "/");
+    }
+
+    #[test]
+    fn test_site_response_table() {
+        // The explorer is at the root because a reverse proxy maps /explorer/ here.
+        let root = site_response("/").expect("explorer at the root");
+        assert_eq!(root.0, CONTENT_HTML);
+        assert!(site_response("/home").is_some());
+        assert!(site_response("/health").is_some());
+        assert!(site_response("/robots.txt").is_some());
+        for asset in ["/site.css", "/home.js", "/explorer.js"] {
+            let file = site_response(asset).unwrap_or_else(|| panic!("missing {asset}"));
+            assert!(!file.2.is_empty(), "{asset} is empty");
+        }
+        assert_eq!(
+            site_response("/index.html").map(|response| response.2),
+            Some(EXPLORER_HTML),
+            "/index.html keeps serving the explorer"
+        );
+        // Nothing outside the known files is served, so there is no path traversal.
+        for unknown in [
+            "/nope",
+            "/../etc/passwd",
+            "/explorer/../../etc/passwd",
+            "/site.css.map",
+        ] {
+            assert!(
+                site_response(unknown).is_none(),
+                "{unknown} should not be served"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rpc_paths() {
+        for allowed in ["/", "/rpc", "/explorer", "/home"] {
+            assert!(is_rpc_path(allowed), "{allowed} should accept a POST");
+        }
+        for refused in ["/site.css", "/explorer.js", "/health", "/anything"] {
+            assert!(!is_rpc_path(refused), "{refused} should not accept a POST");
+        }
+    }
+
+    #[test]
+    fn test_security_headers_are_complete_and_strict() {
+        let names: Vec<&str> = SECURITY_HEADERS.iter().map(|(name, _)| *name).collect();
+        for required in [
+            "Content-Security-Policy",
+            "X-Content-Type-Options",
+            "X-Frame-Options",
+            "Referrer-Policy",
+        ] {
+            assert!(names.contains(&required), "missing header {required}");
+        }
+        let csp = SECURITY_HEADERS
+            .iter()
+            .find(|(name, _)| *name == "Content-Security-Policy")
+            .expect("csp present")
+            .1;
+        assert!(
+            !csp.contains("unsafe-inline"),
+            "the pages carry no inline script or style"
+        );
+        assert!(csp.contains("frame-ancestors 'none'"));
+    }
+
+    #[test]
+    fn test_pages_carry_no_inline_script_or_style() {
+        // The strict CSP above only holds while this is true.
+        for (name, body) in [
+            ("index.html", HOME_HTML),
+            ("explorer.html", EXPLORER_HTML),
+            ("not-found.html", NOT_FOUND_HTML),
+            ("explorer.js", EXPLORER_JS),
+            ("home.js", HOME_JS),
+        ] {
+            assert!(!body.contains("onclick="), "inline handler in {name}");
+            assert!(
+                !body.contains("style=\""),
+                "inline style attribute in {name}"
+            );
+            assert!(!body.contains("<style>"), "inline stylesheet in {name}");
+        }
+        // The explorer must load its assets and reach the RPC relatively, so the
+        // same page works at the node root and behind /explorer/.
+        assert!(EXPLORER_HTML.contains("href=\"site.css\""));
+        assert!(EXPLORER_HTML.contains("src=\"explorer.js\""));
+        assert!(EXPLORER_JS.contains("const RPC_URL = 'rpc'"));
     }
 }

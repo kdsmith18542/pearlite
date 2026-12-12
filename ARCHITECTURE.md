@@ -103,7 +103,7 @@ Each block header commits to:
 * Paid-job payloads are bounded by `MAX_JOB_DIM = 64` and `MAX_JOB_LAYERS = 16` before any CPU re-execution.
 * `PaidJob` is a validated label: the header must contain exactly one `JobClaim` spending the named `job_txid` with the same `output_hash`, and the label is part of `work_seed` so a mined header cannot be relabelled.
 * Every production node re-executes every block commitment and every job claim. The bonded `BlockChallenge` / `Challenge` games remain as defense-in-depth and are proved by re-execution before a slash is applied.
-* Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V3`), not JSON hashing. The signing view commits to every spent output (amount and lock), so a wallet misled about what it spends produces an invalid transaction instead of overpaying the fee. It also commits to the chain id (the genesis block hash), so a signature made for one network is invalid on every other, even when a reused key spends an outpoint that exists on both.
+* Headers, transactions, and signing views use versioned canonical binary encodings (`PRLT-HEADER-V2`, `PRLT-TX-V1`, `PRLT-SIGN-V3`), not JSON hashing. The signing view commits to every spent output (amount and lock), so a wallet misled about what it spends produces an invalid transaction instead of overpaying the fee. It also commits to the chain id (the genesis block hash), so a signature made for one network is invalid on every other, even when a reused key spends an outpoint that exists on both.
 
 ### 4.3 Why `INT8 × INT8 → INT32`?
 * **Bit-Exact Cross-Vendor Determinism:** Integer accumulation (`i8 * i8 -> i32`) produces identical results across NVIDIA, AMD, Intel, and CPU verifiers, avoiding floating-point rounding drift that forces hardware whitelists.
@@ -121,7 +121,7 @@ Each block header commits to:
 
 ## 5. Tokenomics
 * **Target Block Time:** `60s`, fixed by consensus (`TARGET_BLOCK_TIME_SECS`).
-* **Difficulty Retarget:** LWMA over `60` blocks applied to the window's average target (never the last block's, which compounds corrections), full 256-bit targets, median-time-past lower bound, and a +2 h future-drift limit.
+* **Difficulty Retarget:** LWMA over `60` blocks applied to the window's average target (never the last block's, which compounds corrections), full 256-bit targets, a median-time-past lower bound, monotonic timestamps (never older than the parent), and a two-block-time future-drift limit, which bounds how much future time a miner can bank into one difficulty easing step.
 * **Emission Curve:** Smooth per-block decay (no abrupt halving cliffs), with **0% premine**: 100% distributed via PoUW block rewards + `JobEscrow` fees. **30,000-block linear ramp** at launch, unpaid amount not minted.
 * **Max Supply:** `1,000,000,000` target for the decaying curve. Start at **347 PRLT/block**, halve smoothly every 2,000,000 blocks (integer fixed-point), plus a **10 PRLT/block permanent tail** (~0.5%/yr, intentionally uncapped). The decay-curve sum is pinned by `test_emission_schedule_is_integer_and_hits_1b`.
 * **Job Fees:** 95% to miner, **5% burned** in `JobClaim` (enforced in the UTXO layer).

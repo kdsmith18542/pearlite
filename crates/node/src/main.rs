@@ -2,6 +2,7 @@ mod p2p;
 mod pool;
 mod rpc;
 mod state;
+mod upnp;
 mod watcher;
 
 use anyhow::Result;
@@ -65,6 +66,9 @@ enum Commands {
         public_rpc: Option<String>,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
+        /// Try to open the P2P port with UPnP (IGD) so peers can reach this node.
+        #[arg(long, default_value_t = false)]
+        upnp: bool,
         #[arg(long, default_value_t = false)]
         mine: bool,
         /// Ignored: difficulty always targets `TARGET_BLOCK_TIME_SECS` (60 s),
@@ -94,6 +98,9 @@ enum Commands {
         public_rpc: Option<String>,
         #[arg(long, value_delimiter = ',')]
         peers: Vec<String>,
+        /// Try to open the P2P port with UPnP (IGD) so peers can reach this node.
+        #[arg(long, default_value_t = false)]
+        upnp: bool,
         #[arg(long, default_value = "127.0.0.1:9340")]
         listen: String,
         /// Ignored: difficulty always targets `TARGET_BLOCK_TIME_SECS` (60 s),
@@ -176,7 +183,13 @@ fn load_or_create_key_at(key_path: &std::path::Path, key_file: Option<&str>) -> 
         }
     }
     let key = SigningKey::generate();
-    write_secret_file(key_path, &hex::encode(key.to_seed()))?;
+    // `to_seed_zeroizing` wipes the seed copy when this temporary is dropped;
+    // `hex::encode` still allocates a temporary string, so wipe that too.
+    let seed = key.to_seed_zeroizing();
+    let mut hex_seed = hex::encode(seed.as_ref());
+    write_secret_file(key_path, &hex_seed)?;
+    use zeroize::Zeroize as _;
+    hex_seed.zeroize();
     Ok(key)
 }
 
@@ -240,12 +253,28 @@ fn main() -> Result<()> {
                 backend.description()
             );
             let mut checked = 0u64;
+            let mut prev: Option<(u64, utxo::Hash)> = None;
             for h in 1..=last {
-                let Some(block) = store.get_block(h)? else {
-                    continue;
-                };
+                // A gap is a failure, not a skip: `verify` is a release gate, so a
+                // missing block must not be reported as verified.
+                let block = store
+                    .get_block(h)?
+                    .ok_or_else(|| anyhow::anyhow!("block #{h} is missing from the chain store"))?;
+                anyhow::ensure!(
+                    block.header.height == h,
+                    "block #{h} carries height {}",
+                    block.header.height
+                );
+                if let Some((prev_height, prev_hash)) = prev {
+                    anyhow::ensure!(
+                        block.header.prev_hash == prev_hash,
+                        "block #{} does not link to #{prev_height}",
+                        h
+                    );
+                }
                 pouw_miner::verify_pouw_full(&backend, &block.header)
                     .map_err(|e| anyhow::anyhow!("block #{h}: {e}"))?;
+                prev = Some((h, block.header.block_hash()));
                 checked += 1;
             }
             println!(
@@ -264,7 +293,13 @@ fn main() -> Result<()> {
             // Devnet follows the same LWMA retarget rule as a real node.
             let mut headers: Vec<consensus::BlockHeader> = Vec::new();
 
-            let mut utxos = UtxoSet::new();
+            // Devnet is a self-contained demo, but the signing digest must still
+            // commit to a real chain id rather than the all-zero placeholder.
+            let mut utxos = UtxoSet::for_chain(
+                crate::state::genesis_block(Network::Devnet)
+                    .header
+                    .block_hash(),
+            );
             let mut prev_hash = [0u8; 32];
             let mut buyer_utxo: Option<OutPoint> = None;
             let mut escrow_utxo: Option<(OutPoint, [u8; 32])> = None;
@@ -450,6 +485,7 @@ fn main() -> Result<()> {
             rpc,
             public_rpc,
             peers,
+            upnp,
             mine,
             block_time,
             miner_key,
@@ -469,18 +505,24 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 state.keep_mempool_on_disk(data_dir.with_extension("mempool.json"));
+                // Optional UPnP mapping, started once the listener is bound.
+                let upnp_bind = if upnp {
+                    upnp::parse_bind_addr(&p2p)
+                } else {
+                    None
+                };
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
+                let upnp_task = upnp_bind.map(upnp::MappingTask::start);
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
                 if let Some(addr) = public_rpc {
                     rpc::start_public_rpc(addr, Arc::clone(&state)).await?;
                 }
 
                 let backend = Arc::new(backend);
-                watcher::start_challenge_watcher(
-                    Arc::clone(&state),
-                    Arc::clone(&backend),
-                    node_key.clone(),
-                );
+                // The watcher judges fraud with the CPU reference, so it does not
+                // need the mining backend: its verdict must be the one consensus
+                // will reach.
+                watcher::start_challenge_watcher(Arc::clone(&state), node_key.clone());
 
                 println!(
                     "Node running | Backend: {} | Miner addr: {}",
@@ -579,6 +621,9 @@ fn main() -> Result<()> {
                 }
 
                 tokio::signal::ctrl_c().await?;
+                if let Some(upnp_task) = upnp_task {
+                    upnp_task.stop().await;
+                }
                 Ok::<(), anyhow::Error>(())
             })?;
         }
@@ -588,6 +633,7 @@ fn main() -> Result<()> {
             rpc,
             public_rpc,
             peers,
+            upnp,
             listen,
             block_time,
             pool_key,
@@ -610,7 +656,14 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async {
                 state.keep_mempool_on_disk(data_dir.with_extension("mempool.json"));
+                // Optional UPnP mapping, started once the listener is bound.
+                let upnp_bind = if upnp {
+                    upnp::parse_bind_addr(&p2p)
+                } else {
+                    None
+                };
                 p2p::start_p2p(p2p, peers, Arc::clone(&state)).await?;
+                let upnp_task = upnp_bind.map(upnp::MappingTask::start);
                 rpc::start_rpc(rpc, Arc::clone(&state)).await?;
                 if let Some(addr) = public_rpc {
                     rpc::start_public_rpc(addr, Arc::clone(&state)).await?;
@@ -618,6 +671,9 @@ fn main() -> Result<()> {
                 pool::start_pool_server(listen, Arc::clone(&state), key, shares_path, pool_fee_bps)
                     .await?;
                 tokio::signal::ctrl_c().await?;
+                if let Some(upnp_task) = upnp_task {
+                    upnp_task.stop().await;
+                }
                 Ok::<(), anyhow::Error>(())
             })?;
         }

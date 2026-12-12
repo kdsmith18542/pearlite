@@ -34,7 +34,7 @@
 - [x] **ML-DSA-44 signatures** (FIPS 204) with `PqcHash` locks; legacy Ed25519 is sunset at height 1 (no Ed25519 spends and no new Ed25519 outputs). The key derivation is pinned to the IETF ML-DSA-44 example vector, and signing keys are wiped from memory on drop.
 - [x] **Proved job challenges:** claims carry the payload and per-layer roots; a challenge needs a proved layer mismatch and a `MIN_CHALLENGE_BOND`.
 - [x] **No floating point in consensus:** integer emission and integer LWMA.
-- [x] **Canonical binary encoding** for headers, transactions and signing (`PRLT-HEADER-V1`, `PRLT-TX-V1`, `PRLT-SIGN-V3`, which commits to the spent outputs and the chain id).
+- [x] **Canonical binary encoding** for headers, transactions and signing (`PRLT-HEADER-V2`, `PRLT-TX-V1`, `PRLT-SIGN-V3`, which commits to the spent outputs and the chain id).
 - [x] **Timestamp rules:** 11-block median-time-past lower bound and a +2 h future limit.
 - [x] **Tokenomics:** 347 PRLT starting reward, 30,000-block launch ramp, 10 PRLT tail, 5% job fee burn, 720-block reward lock, 6 decimals, no premine or treasury.
 - [x] **Fee market and DoS limits:** 2 MB blocks, 10,000 txs and 100 job txs per block, 1 nacre/byte relay floor, fee-rate ordering, mempool caps with eviction, per-peer rate limits, checked coinbase arithmetic.
@@ -53,12 +53,23 @@
 
 Served by the same host as the pool and explorer, behind the reverse proxy.
 
-- [ ] **Domain and TLS:** HTTPS for the site and explorer; DNS names for the P2P seeds and the pool endpoint.
+- [x] **Domain and TLS:** HTTPS for the site and explorer; DNS names for the P2P seeds and the pool endpoint.
 - [x] **Homepage:** `web/index.html`, a static page explaining what Pearlite is (GPU proof of work with verifiable INT8 compute jobs), its testnet status, and links to the explorer, pool page, repository and docs. Wording follows the naming rules in [ARCHITECTURE.md](../ARCHITECTURE.md) section 2.5.
 - [x] **Pool page:** the explorer's Pool view shows the connect command (host from the page, port from the pool), hardware notes, the payout rules (per-block rounds, 720-block lock, minimum payout, opt-in fee), recent pool blocks with their unlock heights, and a lookup by payout address.
 - [x] **Pool statistics:** read-only `getpoolstats` RPC: workers and shares in the open round, total shares, blocks found, rounds awaiting unlock, next unlock height and recent pool blocks. Served from memory (no file reads per query) and free of worker connection details.
 - [x] **Per-worker lookup:** `getpoolworker <address>` returns the address's shares in the open round and in total, and its part of each of the last 32 pool blocks with unlock status. Payouts show in the address history.
-- [ ] **Explorer link:** link the explorer and pool page from the README once TLS is live.
+- [x] **One front end:** a shared stylesheet and hash-routed views for the explorer and Pool page, a strict `Content-Security-Policy` with `nosniff`, framing and referrer headers, `ETag` revalidation, `no-store` RPC replies, and a compact `getblockheader` block list so a page of blocks does not transfer every transaction.
+- [x] **Static or node-served:** the pages use relative asset paths, so a reverse proxy can serve `web/` and keep `/explorer/` proxied to the node, or the node can serve the whole site.
+- [ ] **Explorer link from the README:** blocked by AGENTS rule 9, which keeps hostnames out of public docs; the site links itself, and this needs an operator decision rather than code.
+- [x] **Desktop wallet:** `apps/wallet-desktop`, a native offline wallet with no browser engine. It opens on the DNS seeds with no node selection: reads default to the seed node's published read-only endpoint (a local node at `127.0.0.1:9332` takes over when it answers, keeping queries private), and broadcasts try a local node first, then the seeds directly. Endpoints live behind a Settings window. Built and tested: 23 unit tests pass.
+- [x] **Compile and verify:** `cargo fmt`, `clippy -j 8 --locked --workspace --all-targets -- -D warnings` and all 124 workspace tests pass; `node` and `wallet` build in release; the node was run locally and its routes, headers, `ETag` revalidation, 404/405 switch and write refusal were checked over HTTP.
+- [ ] **Exercising the desktop wallet by hand:** it compiles and its logic is unit-tested, but nobody has yet clicked through the window against a live node.
+- [x] **Fifth pass (node-local, no reset):** P2P fork buffering now enforces per-block height and prev-link continuity inside a chunk, from-genesis reorgs respect the depth bound they previously skipped, and block replies are charged against a node-wide 64 MiB/s egress budget. Verified by tests and by a live sync from 0 to the tip with no rejected chunks.
+- [x] **Fourth pass (node-local, no reset):** block commit no longer deserializes the whole UTXO set. An authoritative in-memory set is loaded once, mutated in place, invalidated on reorg and on any failed commit, and revalidated against the chain id. Proven by a test (at most one reload across a run of blocks) and by a full 612-block network sync that matched the live tip, supply and UTXO count exactly and then re-verified every block.
+- [x] **Third hardening pass (node-local, no reset):** single-flight `getnetworkhashps` (512 concurrent calls in 0.67 s), payout ledger cached on `(mtime, len)` and invalidated on rewrite, `Authorize` logged once per connection, a 120 s per-line P2P deadline so a partial line cannot be trickled into residence, and a node-wide 512 MiB fork-buffer budget shared by all peers.
+- [x] **Second hardening pass (node-local, no reset):** RPC dispatch moved to a bounded blocking pool, fraud proofs re-proved at mempool admission and again at template build, watcher claim caching, pool share rate limiting with nonce dedupe, and seed zeroization. Verified under load: 96 concurrent clients left P2P handshakes at 17 ms; 3,000 junk shares were throttled to 7 while a real worker kept mining.
+- [x] **Reset validated on the live chain:** the new consensus rules mined 612 blocks (past the point where difficulty converged) and `node verify` fully re-executed every one, matching every commitment.
+- [x] **Hardening pass on the review findings:** RPC response timeouts and byte-bounded replies, accept loops that survive transient errors, poison-proof locks, JSON-aware `NewTx` bounds, a global verification budget, atomic blob writes, job-claim payload binding against the escrow, rejection of unspendable coinbase outputs, duplicate-txid rejection, pinned genesis hashes and decay constants, and payout/pre-auth pool fixes. Remaining open items are tracked in the internal review notes.
 
 ## Phase 4: Audit, public testnet and fair-launch mainnet
 

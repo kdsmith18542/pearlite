@@ -1,4 +1,4 @@
-use crate::state::{NodeState, P2pMessage, MAX_JOB_PAYLOADS, MAX_MEMPOOL_TXS, MAX_TX_BYTES};
+use crate::state::{NodeState, P2pMessage, MAX_JOB_PAYLOADS, MAX_MEMPOOL_TXS};
 use anyhow::Result;
 use consensus::{Block, BlockHeader};
 use std::sync::Arc;
@@ -27,6 +27,14 @@ pub const PEER_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 pub const MAX_P2P_LINE: usize = 16 * 1024 * 1024;
 /// Per-peer message budget per second (burst included).
 pub const MAX_PEER_MSGS_PER_SEC: u32 = 64;
+/// Pause after a transient accept error before listening again.
+const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
+/// A `NewTx` line is JSON where byte fields become number arrays, so it is
+/// several times larger than the canonical transaction it carries. Comparing the
+/// line length against the canonical limit dropped every transfer above roughly
+/// 20 KB; this bound is deliberately loose, and the canonical size is checked
+/// again after deserialization.
+const MAX_TX_LINE_BYTES: usize = crate::state::MAX_TX_BYTES * 6;
 /// Maximum blocks returned in one sync response.
 pub const MAX_SYNC_BLOCKS: u64 = 2_000;
 /// Minimum spacing between `GetBlocks` requests served to one peer. Each one can
@@ -38,6 +46,13 @@ pub const MIN_GETBLOCKS_INTERVAL: Duration = Duration::from_millis(500);
 pub const MAX_PENDING_SYNC_BLOCKS: usize = 200_000;
 /// Most canonical bytes buffered from one peer for a pending fork.
 pub const MAX_PENDING_SYNC_BYTES: usize = 256 * 1024 * 1024;
+/// Global cap on fork-buffer bytes across every peer. The per-peer cap alone let
+/// 48 inbound peers account for 12 GiB, so this bounds it for the whole node.
+pub const MAX_TOTAL_PENDING_SYNC_BYTES: u64 = 512 * 1024 * 1024;
+/// Deadline for one complete line. An idle timeout alone let a peer dribble bytes
+/// to keep a large partial buffer resident; a large `Blocks` line still arrives
+/// well inside this on any usable link.
+const PEER_LINE_DEADLINE: Duration = Duration::from_secs(120);
 /// Locator hashes accepted from a peer (a real locator is ~log2(height) + 10).
 pub const MAX_LOCATOR_HASHES: usize = 128;
 /// Largest serialized `Blocks` reply. Half the line limit, so the receiver never
@@ -50,10 +65,24 @@ pub(crate) struct SyncBuffer {
     fork_height: u64,
     blocks: Vec<Block>,
     bytes: usize,
+    /// Node-wide byte budget; held bytes are released when the buffer resets.
+    budget: Option<std::sync::Arc<crate::state::SyncBudget>>,
+    /// Bytes this buffer currently reserves from `budget`.
+    reserved: u64,
     /// The last `LWMA_WINDOW + 1` headers before the next expected block (local
     /// headers below the fork point, then buffered ones), used to check each
     /// buffered block's difficulty target and timestamp.
     context: Vec<BlockHeader>,
+}
+
+impl Drop for SyncBuffer {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            if let Some(budget) = &self.budget {
+                budget.release(self.reserved);
+            }
+        }
+    }
 }
 
 /// Local canonical headers for heights `below - count .. below`.
@@ -179,7 +208,21 @@ pub(crate) fn handle_blocks_chunk(
         *buf = SyncBuffer::default();
         return None;
     }
+    // What the next block must be: continue the buffered run, or start the fork at
+    // the first block (whose own height/prev were checked by the caller).
+    let mut expected = match buf.blocks.last() {
+        Some(last) => (last.header.height + 1, last.header.block_hash()),
+        None => (first.header.height, first.header.prev_hash),
+    };
     for blk in &blocks {
+        // Heights and prev links must be contiguous inside one chunk too: only the
+        // first block was previously checked, so a peer could glue unrelated blocks
+        // together and leave the final reorg to discover it after buffering
+        // megabytes.
+        if blk.header.height != expected.0 || blk.header.prev_hash != expected.1 {
+            *buf = SyncBuffer::default();
+            return None;
+        }
         if blk.header.height > 0 && !screen_fork_header(&buf.context, &blk.header) {
             *buf = SyncBuffer::default();
             return None;
@@ -189,10 +232,23 @@ pub(crate) fn handle_blocks_chunk(
             *buf = SyncBuffer::default();
             return None;
         }
+        // Charge the block against the node-wide budget so peers cannot each claim
+        // the per-peer limit and multiply it.
+        let size = consensus::block_size_bytes(blk) as u64;
+        if let Some(budget) = &buf.budget {
+            if !budget.try_reserve(size) {
+                let mut fresh = SyncBuffer::default();
+                fresh.budget = buf.budget.clone();
+                *buf = fresh;
+                return None;
+            }
+            buf.reserved = buf.reserved.saturating_add(size);
+        }
         buf.context.push(blk.header.clone());
         if buf.context.len() > consensus::LWMA_WINDOW + 1 {
             buf.context.remove(0);
         }
+        expected = (blk.header.height + 1, blk.header.block_hash());
     }
     buf.blocks.extend(blocks);
     next
@@ -252,12 +308,15 @@ impl PeerSlot {
         state: &Arc<NodeState>,
         inbound_ip: Option<std::net::IpAddr>,
     ) -> Option<Self> {
-        let mut total = state.peer_count.lock().unwrap();
+        let mut total = state.peer_count.lock().unwrap_or_else(|e| e.into_inner());
         if *total >= MAX_PEERS {
             return None;
         }
         if let Some(ip) = inbound_ip {
-            let mut inbound = state.inbound_peers.lock().unwrap();
+            let mut inbound = state
+                .inbound_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if inbound.values().sum::<usize>() >= MAX_INBOUND_PEERS {
                 return None;
             }
@@ -277,10 +336,18 @@ impl PeerSlot {
 
 impl Drop for PeerSlot {
     fn drop(&mut self) {
-        let mut total = self.state.peer_count.lock().unwrap();
+        let mut total = self
+            .state
+            .peer_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *total = total.saturating_sub(1);
         if let Some(ip) = self.inbound_ip {
-            let mut inbound = self.state.inbound_peers.lock().unwrap();
+            let mut inbound = self
+                .state
+                .inbound_peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(n) = inbound.get_mut(&ip) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
@@ -332,7 +399,17 @@ pub async fn start_p2p(
     }
 
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(err) => {
+                    // A transient accept error must not silently end P2P for the
+                    // life of the process.
+                    eprintln!("P2P accept error: {err}");
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                    continue;
+                }
+            };
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 handle_peer(stream, st, true).await;
@@ -354,8 +431,12 @@ async fn read_peer_lines(
     let mut reader = BufReader::new(reader);
     let mut greeted = false;
     loop {
+        // Two bounds, not one: a peer may wait `PEER_IDLE_TIMEOUT` for its next
+        // message, but once a line has started it must complete within
+        // `PEER_LINE_DEADLINE`, so a partial line cannot be kept resident by
+        // trickling a byte at a time.
         let wait = if greeted {
-            PEER_IDLE_TIMEOUT
+            PEER_IDLE_TIMEOUT.min(PEER_LINE_DEADLINE)
         } else {
             HANDSHAKE_TIMEOUT
         };
@@ -421,6 +502,8 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
     let mut last_sync_request = Instant::now() - Duration::from_secs(60);
     let mut last_getblocks_served = Instant::now() - Duration::from_secs(60);
     let mut sync = SyncBuffer::default();
+    // The node-wide budget is shared through the state so all peers draw from it.
+    sync.budget = Some(std::sync::Arc::clone(&state.sync_budget));
     let mut rate_window = Instant::now();
     let mut rate_count = 0u32;
     // Mempool exchange: ask once this node has the peer's tip, answer once, and
@@ -445,8 +528,11 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
             line_res = line_rx.recv() => {
                 match line_res {
                     Some(line) => {
-                        // Reject oversized NewTx before JSON deserialization.
-                        if line.contains("NewTx") && line.len() > MAX_TX_BYTES + 256 {
+                        // Reject oversized NewTx before JSON deserialization. The
+                        // line is JSON (bytes as number arrays), so the bound is
+                        // larger than the canonical transaction limit; the real
+                        // size is checked against MAX_TX_BYTES after parsing.
+                        if line.contains("NewTx") && line.len() > MAX_TX_LINE_BYTES {
                             continue;
                         }
                         if rate_window.elapsed() >= Duration::from_secs(1) {
@@ -507,6 +593,12 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     last_getblocks_served = Instant::now();
                                     let blocks = blocks_from(&state, from_height);
                                     if let Ok(s) = serde_json::to_string(&P2pMessage::Blocks(blocks)) {
+                                        // Charge the node-wide egress budget before
+                                        // serving; a peer over its share simply gets
+                                        // nothing this round and retries.
+                                        if !state.egress_budget.try_take(s.len() as u64) {
+                                            continue;
+                                        }
                                         if !send_line(&mut writer, &s).await {
                                             break;
                                         }
@@ -526,6 +618,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                         .unwrap_or(0);
                                     let blocks = blocks_from(&state, from_height);
                                     if let Ok(s) = serde_json::to_string(&P2pMessage::Blocks(blocks)) {
+                                        if !state.egress_budget.try_take(s.len() as u64) {
+                                            continue;
+                                        }
                                         if !send_line(&mut writer, &s).await {
                                             break;
                                         }
@@ -550,6 +645,12 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     }
                                 }
                                 P2pMessage::NewBlock(blk) => {
+                                    // A block costs a full 64^3 GEMM to verify, so
+                                    // the global budget gates it, not just the
+                                    // per-peer message rate.
+                                    if !state.work_budget.try_take() {
+                                        continue;
+                                    }
                                     if state.store.commit_block(&blk).is_ok() {
                                         state.on_block_committed(&blk);
                                         let _ = state.gossip_tx.send(P2pMessage::NewBlock(blk));
@@ -566,7 +667,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     }
                                 }
                                 P2pMessage::NewTx(tx) => {
-                                    let _ = state.add_peer_tx(tx);
+                                    if state.work_budget.try_take() {
+                                        let _ = state.add_peer_tx(tx);
+                                    }
                                 }
                                 P2pMessage::NewJobPayload(payload) => {
                                     let _ = state.register_peer_job_payload(payload);
@@ -592,6 +695,9 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     // before the payloads they pay for.
                                     for tx in txs {
                                         if mempool_txs_taken >= MAX_MEMPOOL_TXS {
+                                            break;
+                                        }
+                                        if !state.work_budget.try_take() {
                                             break;
                                         }
                                         mempool_txs_taken += 1;
@@ -793,6 +899,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A `Blocks` chunk whose heights or prev links do not line up is refused, so a
+    /// peer cannot glue unrelated blocks together and defer the failure to the end
+    /// of a multi-megabyte download.
+    #[test]
+    fn test_sync_chunk_rejects_discontinuous_blocks() {
+        let backend = ComputeBackend::new_auto();
+        let (dir, a) = node("continuity");
+        for _ in 0..3 {
+            mine(&a, &backend, [0xaa; 32]);
+        }
+        // Real blocks 1 and 3, skipping 2: each is valid on its own, but the chunk
+        // is not a contiguous run.
+        let b1 = a.store.get_block(1).unwrap().unwrap();
+        let b3 = a.store.get_block(3).unwrap().unwrap();
+        let mut buf = SyncBuffer::default();
+        assert_eq!(
+            handle_blocks_chunk(&a, &mut buf, vec![b1, b3]),
+            None,
+            "a discontinuous chunk must be refused"
+        );
+        assert!(buf.blocks.is_empty(), "nothing may be buffered from it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The global budget bounds what all peers together can buffer, and a reset
+    /// buffer releases its reservation.
+    #[test]
+    fn test_sync_budget_is_node_wide_and_released() {
+        let budget = std::sync::Arc::new(crate::state::SyncBudget::new());
+        let limit = MAX_TOTAL_PENDING_SYNC_BYTES;
+        // Two peers cannot each claim half and then double it.
+        assert!(budget.try_reserve(limit / 2));
+        assert!(budget.try_reserve(limit / 2));
+        assert!(!budget.try_reserve(1), "the budget must be exhausted");
+        budget.release(limit / 2);
+        assert!(budget.try_reserve(limit / 4), "released bytes are reusable");
+
+        // A buffer that holds a reservation gives its bytes back when reset.
+        let before = budget.used();
+        {
+            let mut buf = SyncBuffer::default();
+            buf.budget = Some(std::sync::Arc::clone(&budget));
+            assert!(budget.try_reserve(4096));
+            buf.reserved = 4096;
+            assert_eq!(budget.used(), before + 4096);
+        }
+        assert_eq!(budget.used(), before, "dropping the buffer must release it");
+    }
+
     /// A sync reply must fit the receiver's line limit whatever the block size.
     #[test]
     fn test_sync_reply_is_capped_by_size() {
@@ -925,7 +1080,12 @@ mod tests {
         let mut got = false;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if b.mempool.lock().unwrap().iter().any(|(id, _)| *id == txid) {
+            if b.mempool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|(id, _)| *id == txid)
+            {
                 got = true;
                 break;
             }
@@ -951,7 +1111,12 @@ mod tests {
         let block1 = a.store.get_block(1).unwrap().unwrap();
         b.store.commit_block(&block1).unwrap();
         assert_eq!(b.load_mempool(&path).unwrap(), 1);
-        assert!(b.mempool.lock().unwrap().iter().any(|(id, _)| *id == txid));
+        assert!(b
+            .mempool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, _)| *id == txid));
 
         // Once a block includes it, a reload keeps nothing.
         let (_dc, c) = node("mempool_stale");
@@ -1001,7 +1166,7 @@ mod tests {
         w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
         assert!(read_msg(&mut r).await.is_none(), "connection must close");
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(*a.peer_count.lock().unwrap(), 0);
+        assert_eq!(*a.peer_count.lock().unwrap_or_else(|e| e.into_inner()), 0);
     }
 
     /// Inbound peers cannot take every slot, and one address cannot take many.
@@ -1024,7 +1189,7 @@ mod tests {
         let out = PeerSlot::acquire(&a, None).expect("outbound slot");
         drop(out);
         drop(held);
-        assert_eq!(*a.peer_count.lock().unwrap(), 0);
+        assert_eq!(*a.peer_count.lock().unwrap_or_else(|e| e.into_inner()), 0);
         assert!(PeerSlot::acquire(&a, ip(1)).is_some());
     }
 }

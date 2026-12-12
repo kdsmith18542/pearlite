@@ -107,16 +107,40 @@ Files the node writes next to `--data-dir`:
 
 ## 5. Reverse proxy and explorer
 
-The node serves a self-contained explorer at `GET /` on the same origin as the
-RPC. Proxy only the read-only listener. The layout below serves the static
-homepage from `web/` at `/`, the explorer at `/explorer/` and the JSON-RPC API
-at `/rpc` (the homepage reads live figures from it):
+The node serves the whole front end from the same origin as the RPC, and the same
+files in `web/` can be served by the reverse proxy instead. Both layouts work:
+the pages use relative asset paths, so the browser asks for `/site.css` at the
+site root and `/explorer/site.css` under the proxy, and the node answers either.
+
+Routes the node serves:
+
+| Method | Path | Content |
+| :--- | :--- | :--- |
+| GET | `/`, `/index.html`, `/explorer` | Explorer (a proxy maps `/explorer/` here) |
+| GET | `/home` | Homepage, for running the node without a proxy |
+| GET | `/site.css`, `/home.js`, `/explorer.js` | The pages' assets |
+| GET | `/health` | `{"ok":true}` |
+| POST | `/`, `/rpc`, `/home`, `/explorer` | JSON-RPC |
+
+Every response carries `Content-Security-Policy` (the pages contain no inline
+script or style), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer` and a `Cache-Control` policy (`no-store` for RPC).
+Static files are sent with an `ETag`, so a browser revalidates them instead of
+downloading them again.
+
+### 5.1 Static homepage plus proxied explorer
 
 ```nginx
 server {
   listen 80;
   server_name example.org;
-  root /var/www/pearlite;   # copy of the repository's web/ folder
+  root /var/www/pearlite;     # a copy of the repository's web/ directory
+
+  # These hold for the static homepage and for the proxied pages alike.
+  add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
+  add_header X-Content-Type-Options "nosniff" always;
+  add_header X-Frame-Options "DENY" always;
+  add_header Referrer-Policy "no-referrer" always;
 
   location / { try_files $uri $uri/ =404; }
 
@@ -135,17 +159,47 @@ server {
 }
 ```
 
-Copy the homepage with `sudo cp -r web/. /var/www/pearlite/` after each
-update. The explorer sends its RPC calls to a relative path, so it works both
-at the node's own root and under `/explorer/`.
+Copy the homepage after each update with `sudo cp -r web/. /var/www/pearlite/`.
+The explorer's own assets are fetched through the `/explorer/` prefix and answered
+by the node, so only the homepage needs copying.
 
-Add TLS with your usual tool (for example `certbot --nginx`).
+### 5.2 The node serves everything
 
-On a `node pool` server the explorer also has a Pool view (`/#pool`): pool
-statistics from `getpoolstats`, the connect command with the pool port, the
-payout rules, recent pool blocks with their unlock heights, and a lookup by
-payout address (`getpoolworker`). Both RPCs are read-only and expose share
-counts by payout address only, never connection details.
+With no static directory, proxy every path to the read-only listener:
+
+```nginx
+location / {
+  proxy_pass http://127.0.0.1:9334;
+  proxy_set_header Host $host;
+  proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
+The site is then at `/`, the explorer at `/explorer/` and the homepage at `/home`.
+Add the same security headers when the proxy terminates TLS.
+
+Add TLS with your usual tool (for example `certbot --nginx`). Once renewal works,
+add `add_header Strict-Transport-Security "max-age=31536000" always;`.
+
+The node sends its own `Connection: close` and keeps no session state, so a proxy
+does not need a keepalive upstream.
+
+### 5.3 Explorer views
+
+Views are hash routes, so they can be linked, bookmarked and reloaded without
+server rules: `/explorer/#/block/<height>`, `#/tx/<txid>`, `#/address/<address>`,
+`#/blocks/<top>`, `#/pool` and `#/worker/<address>`. Old `#pool` links redirect
+to `#/pool`.
+
+On a `node pool` server the Pool view shows pool statistics from `getpoolstats`,
+the connect command with the pool port, the payout rules, recent pool blocks with
+their unlock heights, and a lookup by payout address (`getpoolworker`). Both RPCs
+are read-only and expose share counts by payout address only, never connection
+details.
+
+The explorer uses two extra read-only methods: `getblockheader`, a compact header
+for the block list so a page of blocks does not transfer every transaction, and
+`getblockbyhash` for the search box.
 
 RPC access rules:
 
@@ -168,6 +222,21 @@ sudo ufw enable
 
 Use key-only SSH (`PasswordAuthentication no`) and do not forward your SSH agent
 to the server.
+
+### UPnP (optional)
+
+`node run` and `node pool` accept `--upnp`, which is off by default. When it is
+set, the node asks the router's UPnP Internet Gateway Device to forward the P2P
+TCP port, renews the lease while it runs and removes the mapping when it exits.
+Only that port is mapped: the JSON-RPC, read-only RPC, explorer and Stratum
+listeners are never exposed. The P2P listener must also accept connections from
+the LAN, so it cannot stay on its loopback default; a loopback listener is
+skipped.
+
+This helps only on a host behind a router that offers UPnP, and it is not a
+substitute for a firewall, because the forwarded port is open to the internet.
+Do not enable it when the host has a public interface or when the port is already
+forwarded, and leave it off when the router has no gateway device.
 
 ## 7. Pool payouts
 
