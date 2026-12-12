@@ -73,9 +73,14 @@ async fn start_rpc_with_mode(
                 break;
             };
             let st = Arc::clone(&state);
+            let max_body = if allow_writes {
+                MAX_RPC_BODY_WRITE
+            } else {
+                MAX_RPC_BODY_READ
+            };
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_http(stream, st, allow_writes).await;
+                let _ = handle_http(stream, st, allow_writes, max_body).await;
             });
         }
     });
@@ -112,9 +117,13 @@ fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Largest accepted HTTP body. Job payloads are ≤ ~16 KiB; larger blobs should
-/// be chunked rather than sent as one request.
-const MAX_RPC_BODY: usize = 4 * 1024 * 1024;
+/// Largest accepted HTTP body on the write listener. `putblob` carries a blob as
+/// hex, so a 2 MiB blob (the most the store accepts) is a 4 MiB body.
+const MAX_RPC_BODY_WRITE: usize = 4 * 1024 * 1024;
+/// Largest accepted body on the read-only listener. No read method takes a large
+/// body, so 128 connections holding the write cap (half a gigabyte of transient
+/// allocation for a client that pays nothing) is not a cost this listener pays.
+const MAX_RPC_BODY_READ: usize = 256 * 1024;
 /// Maximum concurrent HTTP connections per listener.
 const MAX_RPC_CONNECTIONS: usize = 128;
 
@@ -258,7 +267,7 @@ struct HttpRequest {
 
 /// Read a complete HTTP request, honouring `Content-Length` and rejecting
 /// oversize bodies.
-async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
+async fn read_http_request(stream: &mut TcpStream, max_body: usize) -> Result<HttpRequest> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -275,7 +284,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest> {
         buf.extend_from_slice(&chunk[..n]);
     };
 
-    let head = parse_request_head(&String::from_utf8_lossy(&buf[..header_end]))?;
+    let head = parse_request_head(&String::from_utf8_lossy(&buf[..header_end]), max_body)?;
     while buf.len() < header_end + head.content_length {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
@@ -304,7 +313,7 @@ struct RequestHead {
     if_none_match: Option<String>,
 }
 
-fn parse_request_head(head: &str) -> Result<RequestHead> {
+fn parse_request_head(head: &str, max_body: usize) -> Result<RequestHead> {
     let headers = head.to_ascii_lowercase();
     let mut lines = headers.lines();
     let request_line = lines.next().unwrap_or_default();
@@ -329,8 +338,8 @@ fn parse_request_head(head: &str) -> Result<RequestHead> {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0);
     anyhow::ensure!(
-        content_length <= MAX_RPC_BODY,
-        "request body too large ({content_length} bytes)"
+        content_length <= max_body,
+        "request body too large ({content_length} bytes, limit {max_body})"
     );
     let has_origin = headers.lines().any(|line| line.starts_with("origin:"));
     let if_none_match = headers
@@ -356,6 +365,7 @@ async fn handle_http(
     mut stream: TcpStream,
     state: Arc<NodeState>,
     allow_writes: bool,
+    max_body: usize,
 ) -> Result<()> {
     // Loopback clients (the wallet, local scripts) may submit transactions;
     // remote clients are restricted to read-only methods. Public listeners force
@@ -365,7 +375,7 @@ async fn handle_http(
             .peer_addr()
             .map(|addr| is_loopback_ip(addr.ip()))
             .unwrap_or(false);
-    let read = tokio::time::timeout(RPC_READ_TIMEOUT, read_http_request(&mut stream))
+    let read = tokio::time::timeout(RPC_READ_TIMEOUT, read_http_request(&mut stream, max_body))
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("request timed out")));
     let HttpRequest {
@@ -1091,6 +1101,7 @@ mod tests {
     fn test_request_head_parsing_rejects_malformed_framing() {
         let ok = parse_request_head(
             "POST /rpc HTTP/1.1\r\ncontent-length: 12\r\nif-none-match: \"abc\"\r\n\r\n",
+            MAX_RPC_BODY_WRITE,
         )
         .unwrap();
         assert_eq!(ok.method, "POST");
@@ -1100,23 +1111,30 @@ mod tests {
         assert!(!ok.has_origin);
 
         // A request line needs a method and a target.
-        assert!(parse_request_head("GET\r\n\r\n").is_err());
-        assert!(parse_request_head("\r\n\r\n").is_err());
+        assert!(parse_request_head("GET\r\n\r\n", MAX_RPC_BODY_WRITE).is_err());
+        assert!(parse_request_head("\r\n\r\n", MAX_RPC_BODY_WRITE).is_err());
         // A chunked body is refused instead of being mis-framed.
-        assert!(
-            parse_request_head("POST /rpc HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n").is_err()
-        );
+        assert!(parse_request_head(
+            "POST /rpc HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n",
+            MAX_RPC_BODY_WRITE,
+        )
+        .is_err());
         // An oversize declared body is refused before it is read.
         let big = format!(
             "POST /rpc HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
-            MAX_RPC_BODY + 1
+            MAX_RPC_BODY_WRITE + 1
         );
-        assert!(parse_request_head(&big).is_err());
+        assert!(parse_request_head(&big, MAX_RPC_BODY_WRITE).is_err());
+        // The read-only listener refuses a body it could never need.
+        assert!(parse_request_head(&big, MAX_RPC_BODY_READ).is_err());
         // A browser POST is visible to the write gate.
         assert!(
-            parse_request_head("POST /rpc HTTP/1.1\r\norigin: https://example.test\r\n\r\n")
-                .unwrap()
-                .has_origin
+            parse_request_head(
+                "POST /rpc HTTP/1.1\r\norigin: https://example.test\r\n\r\n",
+                MAX_RPC_BODY_WRITE,
+            )
+            .unwrap()
+            .has_origin
         );
     }
 
