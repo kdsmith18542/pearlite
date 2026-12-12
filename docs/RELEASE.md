@@ -26,7 +26,10 @@ git-ignored; upload the binaries and checksums to the release page.
 - The CUDA feature is optional; the default build uses the portable WGSL kernel.
 - Record the exact Rust version and target triple from `RELEASE.txt`.
 - For a CUDA release, set `PEARLITE_CUDA_ARCH=sm_61` (Pascal floor) or the
-  intended architecture, and publish separate checksums per build.
+  intended architecture, and publish separate checksums per build. Set
+  `PEARLITE_NVCC` to the exact compiler path if more than one toolkit is
+  installed: the build records the compiler version it used (and prints it as a
+  cargo warning), so a release can be tied to a toolkit.
 
 ## 3. Public testnet gate
 
