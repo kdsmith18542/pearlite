@@ -1133,15 +1133,36 @@ impl ChainStore {
             }
             Ok((spent_outputs, created_outputs, spent_sum))
         })();
-        let (spent_outputs, created_outputs, spent_sum) = match applied {
-            Ok(applied) => applied,
-            Err(e) => {
-                // Drop the cache: the partially applied block must not be reused.
-                *cache = None;
-                return Err(e);
-            }
-        };
-        let created_sum = sum_output_amounts(&created_outputs)?;
+        // The cached set now holds the block. Any error before redb commits, in
+        // application or in the persistence tail (accounting, serialization, the
+        // write transaction), drops it: a dirty cache ahead of redb would make the
+        // node reject every valid block until restart.
+        let persisted = applied.and_then(|(spent_outputs, created_outputs, spent_sum)| {
+            self.persist_block(
+                block,
+                current_work,
+                &spent_outputs,
+                &created_outputs,
+                spent_sum,
+            )
+        });
+        if persisted.is_err() {
+            *cache = None;
+        }
+        persisted
+    }
+
+    /// Write a block whose transactions the cached set has already applied:
+    /// accounting, indexes, UTXO delta and tip metadata in one transaction.
+    fn persist_block(
+        &self,
+        block: &Block,
+        current_work: u128,
+        spent_outputs: &[(OutPoint, TxOutput)],
+        created_outputs: &[(OutPoint, TxOutput)],
+        spent_sum: u64,
+    ) -> Result<()> {
+        let created_sum = sum_output_amounts(created_outputs)?;
         let created_count = created_outputs.len() as i64;
         let spent_count = spent_outputs.len() as i64;
 
@@ -1207,14 +1228,14 @@ impl ChainStore {
 
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
             let mut by_addr = w.open_table(UTXO_BY_ADDRESS_TABLE)?;
-            for (op, out) in &spent_outputs {
+            for (op, out) in spent_outputs {
                 let k = bincode::serialize(op)?;
                 utxo_tbl.remove(k.as_slice())?;
                 if let Some(addr) = Self::lock_address(&out.lock) {
                     by_addr.remove(Self::utxo_addr_key(&addr, op).as_slice())?;
                 }
             }
-            for (op, out) in &created_outputs {
+            for (op, out) in created_outputs {
                 let k = bincode::serialize(op)?;
                 let v = bincode::serialize(out)?;
                 utxo_tbl.insert(k.as_slice(), v.as_slice())?;

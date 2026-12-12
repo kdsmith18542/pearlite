@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
+use std::net::IpAddr;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -479,6 +480,13 @@ const SHARE_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_POOL_LINE: usize = 256 * 1024;
 /// Maximum concurrent pool worker connections.
 const MAX_POOL_CONNECTIONS: usize = 128;
+/// Maximum concurrent pool connections from one IP address, so one host cannot
+/// take every slot. A farm behind one NAT address still fits comfortably.
+const MAX_POOL_CONNECTIONS_PER_IP: usize = 32;
+/// Nonces remembered per connection on one template. At the share target a
+/// real worker submits a handful per block; past this the set is cleared and
+/// the global seen-share set still refuses credit for a replay.
+const MAX_WORKER_NONCES: usize = 4096;
 /// A worker that sends nothing for this long gives its connection slot back.
 /// Workers submit shares far more often than this at the pool's share target.
 const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
@@ -496,21 +504,24 @@ pub fn is_new_share(seen: &mut HashSet<Hash>, work_hash: Hash) -> bool {
     seen.insert(work_hash)
 }
 
-/// Shares already credited at the current share height. A share is only worth
-/// anything at the newest height (an older one can never become a block), so
-/// the set is cleared whenever the height advances and stays bounded.
-pub type SeenShares = Arc<Mutex<(u64, HashSet<Hash>)>>;
+/// Shares already credited on the current tip. A share is only worth anything
+/// when it builds on the tip (anything else can never become a block), so the
+/// set belongs to one parent hash and is cleared whenever the tip changes.
+///
+/// Keying by parent hash rather than by the highest height ever seen matters
+/// after a reorg to a lower tip: a height watermark would reject every share
+/// below it, including one that meets the network target, and a pool that is
+/// the only miner would never extend the chain again.
+pub type SeenShares = Arc<Mutex<(Hash, HashSet<Hash>)>>;
 
 /// Global (cross-connection) replay check. A worker can reconnect, but the pool
-/// must not credit the same header twice. Shares below the newest height seen
-/// are stale and rejected.
-pub fn is_new_global_share(seen: &SeenShares, height: u64, work_hash: Hash) -> bool {
+/// must not credit the same header twice. The caller checks that `prev_hash`
+/// is the current tip, so the set only moves with the chain and two stale
+/// connections cannot alternate it to re-credit a share.
+pub fn is_new_global_share(seen: &SeenShares, prev_hash: Hash, work_hash: Hash) -> bool {
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    if height < seen.0 {
-        return false;
-    }
-    if height > seen.0 {
-        *seen = (height, HashSet::new());
+    if seen.0 != prev_hash {
+        *seen = (prev_hash, HashSet::new());
     }
     is_new_share(&mut seen.1, work_hash)
 }
@@ -649,15 +660,22 @@ pub async fn start_pool_server(
     {
         eprintln!("Pool: stats view was already set");
     }
-    let seen_shares: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
+    let seen_shares: SeenShares = Arc::new(Mutex::new(([0u8; 32], HashSet::new())));
     let connections = Arc::new(Semaphore::new(MAX_POOL_CONNECTIONS));
     println!(
         "Stratum-PRLT Pool listening on {listen_addr} (shares: {})",
         shares_path.display()
     );
 
+    let templates = Arc::new(TemplateSource::new(Arc::clone(&state), pool_key));
+    let per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        while let Ok((stream, peer)) = listener.accept().await {
+            let Some(ip_slot) = IpSlot::take(&per_ip, peer.ip()) else {
+                // Dropping the stream closes it; the host already holds its share.
+                continue;
+            };
             let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
                 break;
             };
@@ -665,10 +683,11 @@ pub async fn start_pool_server(
             let acc = Arc::clone(&accounting);
             let shares = shares_path.clone();
             let seen = Arc::clone(&seen_shares);
-            let key = Arc::clone(&pool_key);
+            let tmpl = Arc::clone(&templates);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = handle_worker(stream, st, acc, key, shares, seen).await;
+                let _ip_slot = ip_slot;
+                let _ = handle_worker(stream, st, acc, tmpl, shares, seen).await;
             });
         }
     });
@@ -676,15 +695,187 @@ pub async fn start_pool_server(
     Ok(())
 }
 
+/// One connection slot held by an IP address; released on drop.
+struct IpSlot {
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl IpSlot {
+    fn take(map: &Arc<Mutex<HashMap<IpAddr, usize>>>, ip: IpAddr) -> Option<Self> {
+        let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_POOL_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            map: Arc::clone(map),
+            ip,
+        })
+    }
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// A built work template and the chain state it was built for.
+#[derive(Clone)]
+struct BuiltTemplate {
+    height: u64,
+    tip_hash: Hash,
+    revision: u64,
+    timestamp: u64,
+    txs: Vec<Transaction>,
+    network_target: Hash,
+}
+
+impl BuiltTemplate {
+    fn reply(&self) -> Option<TemplateReply> {
+        let merkle_root = compute_merkle_root(&self.txs);
+        let msg = PoolMessage::WorkTemplate {
+            height: self.height,
+            prev_hash: self.tip_hash,
+            merkle_root,
+            timestamp: self.timestamp,
+            difficulty_target: self.network_target,
+            share_target: make_share_target(&self.network_target),
+            matrix_dim: POUW_MATRIX_DIM,
+            mode: template_mode(&self.txs),
+        };
+        let line = serde_json::to_string(&msg).ok()?;
+        Some((
+            line,
+            self.txs.clone(),
+            self.network_target,
+            self.height,
+            self.tip_hash,
+            merkle_root,
+            self.timestamp,
+        ))
+    }
+}
+
+/// Node-wide template cache shared by every pool connection.
+///
+/// Building a template loads the UTXO set and re-verifies the mempool, so it
+/// runs on the blocking pool, and at most one build runs at a time: every
+/// other connection waits on the lock and then reuses the result. A per
+/// connection cache let 128 `Authorize` messages run 128 builds at once on the
+/// async workers and starve P2P, RPC and mining.
+pub(crate) struct TemplateSource {
+    state: Arc<NodeState>,
+    pool_key: Arc<SigningKey>,
+    cache: tokio::sync::Mutex<Option<BuiltTemplate>>,
+}
+
+impl TemplateSource {
+    fn new(state: Arc<NodeState>, pool_key: Arc<SigningKey>) -> Self {
+        Self {
+            state,
+            pool_key,
+            cache: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The template for the current tip and mempool, built if it changed.
+    async fn current(&self) -> Option<TemplateReply> {
+        let Ok(Some((tip_h, tip_hash, _))) = self.state.store.tip() else {
+            return None;
+        };
+        let height = tip_h + 1;
+        let revision = self.state.mempool_revision();
+        let mut cache = self.cache.lock().await;
+        if let Some(t) = cache.as_ref() {
+            if t.height == height && t.tip_hash == tip_hash && t.revision == revision {
+                return t.reply();
+            }
+        }
+        let state = Arc::clone(&self.state);
+        let key = Arc::clone(&self.pool_key);
+        let built = tokio::task::spawn_blocking(move || {
+            build_template(&state, &key, height, tip_hash, revision)
+        })
+        .await
+        .ok()??;
+        let reply = built.reply();
+        *cache = Some(built);
+        reply
+    }
+}
+
+/// Build a template on `tip_hash`: the mempool transactions still valid against
+/// the tip, the pool's own job claim if one is ready, and a coinbase claiming
+/// their fees. Blocking: it loads the UTXO set and re-verifies every candidate.
+fn build_template(
+    state: &NodeState,
+    pool_key: &SigningKey,
+    height: u64,
+    tip_hash: Hash,
+    revision: u64,
+) -> Option<BuiltTemplate> {
+    let network_target = state.next_difficulty_target().unwrap_or([0x1f; 32]);
+    let mut utxos = state.store.load_utxo_set().ok()?;
+    // Respect every consensus block limit, or the found block is rejected.
+    // One job slot and room for the claim stay free for the pool's own claim.
+    let (mut included, mut fees) = state.select_template_txs(
+        &mut utxos,
+        height,
+        1,
+        crate::state::TEMPLATE_RESERVED_BYTES + crate::state::TEMPLATE_CLAIM_RESERVED_BYTES,
+    );
+    if let Some((claim, claim_fee, _)) = state.build_job_claim(&mut utxos, height, pool_key) {
+        fees = fees.saturating_add(claim_fee);
+        included.push(claim);
+    }
+
+    let cb = Transaction {
+        kind: TxKind::Coinbase { height },
+        inputs: vec![],
+        outputs: vec![TxOutput {
+            amount: block_reward(height).saturating_add(fees),
+            lock: OutputLock::BlockReward {
+                miner_pubkey_hash: pool_key.address(),
+                unlock_height: height + CHALLENGE_WINDOW,
+                block_height: height,
+            },
+        }],
+    };
+    let mut txs = vec![cb];
+    txs.extend(included);
+
+    let recent = state
+        .store
+        .recent_headers(MEDIAN_TIME_PAST_WINDOW)
+        .unwrap_or_default();
+    let timestamp = template_timestamp(&recent, now_secs());
+    Some(BuiltTemplate {
+        height,
+        tip_hash,
+        revision,
+        timestamp,
+        txs,
+        network_target,
+    })
+}
+
 async fn handle_worker(
     stream: AsyncTcpStream,
     state: Arc<NodeState>,
     accounting: Arc<Mutex<PoolAccounting>>,
-    pool_key: Arc<SigningKey>,
+    templates: Arc<TemplateSource>,
     shares_path: PathBuf,
     seen_shares: SeenShares,
 ) -> Result<()> {
-    let pool_addr = pool_key.address();
     let (reader, mut writer) = stream.into_split();
     // Cancel-safe reads: dedicated task owns the BufReader and passes whole
     // lines over a channel. A timeout on `recv` never cancels a partial read,
@@ -699,111 +890,6 @@ async fn handle_worker(
         }
     });
 
-    let send_template = |cached: &mut Option<(u64, Hash, u64, u64)>,
-                         cached_txs: &mut Vec<Transaction>,
-                         cached_target: &mut Hash|
-     -> Option<TemplateReply> {
-        let Ok(Some((tip_h, tip_hash, _))) = state.store.tip() else {
-            return None;
-        };
-        let height = tip_h + 1;
-        let rev = state.mempool_revision();
-
-        // Reuse the template while the tip and mempool are unchanged.
-        if let Some((h, hash, r, timestamp)) = *cached {
-            if h == height && hash == tip_hash && r == rev {
-                let msg = PoolMessage::WorkTemplate {
-                    height,
-                    prev_hash: tip_hash,
-                    merkle_root: compute_merkle_root(cached_txs),
-                    timestamp,
-                    difficulty_target: *cached_target,
-                    share_target: make_share_target(cached_target),
-                    matrix_dim: POUW_MATRIX_DIM,
-                    mode: template_mode(cached_txs),
-                };
-                let merkle_root = compute_merkle_root(cached_txs);
-                let line = serde_json::to_string(&msg).ok()?;
-                return Some((
-                    line,
-                    cached_txs.clone(),
-                    *cached_target,
-                    height,
-                    tip_hash,
-                    merkle_root,
-                    timestamp,
-                ));
-            }
-        }
-
-        let network_target = state.next_difficulty_target().unwrap_or([0x1f; 32]);
-        let share_target = make_share_target(&network_target);
-
-        // Include only mempool txs that are still valid against the tip and
-        // claim their fees in the pool coinbase.
-        let Ok(mut utxos) = state.store.load_utxo_set() else {
-            return None;
-        };
-        // Respect every consensus block limit, or the found block is rejected.
-        // One job slot and room for the claim stay free for the pool's own claim.
-        let (mut included, mut fees) = state.select_template_txs(
-            &mut utxos,
-            height,
-            1,
-            crate::state::TEMPLATE_RESERVED_BYTES + crate::state::TEMPLATE_CLAIM_RESERVED_BYTES,
-        );
-        if let Some((claim, claim_fee, _)) = state.build_job_claim(&mut utxos, height, &pool_key) {
-            fees = fees.saturating_add(claim_fee);
-            included.push(claim);
-        }
-
-        let cb = Transaction {
-            kind: TxKind::Coinbase { height },
-            inputs: vec![],
-            outputs: vec![TxOutput {
-                amount: block_reward(height).saturating_add(fees),
-                lock: OutputLock::BlockReward {
-                    miner_pubkey_hash: pool_addr,
-                    unlock_height: height + CHALLENGE_WINDOW,
-                    block_height: height,
-                },
-            }],
-        };
-        let mut txs = vec![cb];
-        txs.extend(included);
-        let merkle_root = compute_merkle_root(&txs);
-
-        let recent = state
-            .store
-            .recent_headers(MEDIAN_TIME_PAST_WINDOW)
-            .unwrap_or_default();
-        let timestamp = template_timestamp(&recent, now_secs());
-        *cached = Some((height, tip_hash, rev, timestamp));
-        *cached_txs = txs.clone();
-        *cached_target = network_target;
-
-        let msg = PoolMessage::WorkTemplate {
-            height,
-            prev_hash: tip_hash,
-            merkle_root,
-            timestamp,
-            difficulty_target: network_target,
-            share_target,
-            matrix_dim: POUW_MATRIX_DIM,
-            mode: template_mode(&txs),
-        };
-        let line = serde_json::to_string(&msg).ok()?;
-        Some((
-            line,
-            txs,
-            network_target,
-            height,
-            tip_hash,
-            merkle_root,
-            timestamp,
-        ))
-    };
-
     let mut current_txs: Vec<Transaction> = Vec::new();
     let mut current_net_target = [0x1fu8; 32];
     let mut current_template: Option<(u64, Hash, Hash, u64, Hash)> = None;
@@ -817,11 +903,6 @@ async fn handle_worker(
     let mut rate_count = 0u32;
     let mut rate_throttled = 0u32;
     let mut last_flush = Instant::now();
-    // Cache the last built template; rebuilding it per share re-reads the whole
-    // UTXO set, which is the pool's hottest path at high share rates.
-    let mut cached: Option<(u64, Hash, u64, u64)> = None;
-    let mut cached_txs: Vec<Transaction> = Vec::new();
-    let mut cached_target = [0x1fu8; 32];
 
     let mut tick = tokio::time::interval(POOL_TIP_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -866,11 +947,15 @@ async fn handle_worker(
                     // New block from anyone (this pool, a peer, a reorg): push
                     // fresh work now rather than after the worker's next share.
                     if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
-                        send_template(&mut cached, &mut cached_txs, &mut cached_target)
+                        templates.current().await
                     {
                         current_txs = txs;
                         current_net_target = net_t;
-                        current_template = Some((h, prev, merkle, ts, net_t));
+                        let next = Some((h, prev, merkle, ts, net_t));
+                        if next != current_template {
+                            worker_nonces.clear();
+                        }
+                        current_template = next;
                         write_line(&mut writer, &tmpl).await?;
                         last_tx = Instant::now();
                     }
@@ -899,9 +984,7 @@ async fn handle_worker(
                     println!("Pool: worker authorized {normalized}");
                 }
                 authorized_worker = Some(normalized);
-                if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
-                    send_template(&mut cached, &mut cached_txs, &mut cached_target)
-                {
+                if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) = templates.current().await {
                     current_txs = txs;
                     current_net_target = net_t;
                     current_template = Some((h, prev, merkle, ts, net_t));
@@ -943,7 +1026,32 @@ async fn handle_worker(
                     last_tx = Instant::now();
                     continue;
                 }
+                // A share that does not build on the current tip can never become a
+                // block; refuse it before it costs a verification. This also keeps
+                // the global seen set keyed to the chain, not to a stale connection.
+                let on_tip = matches!(
+                    state.store.tip(),
+                    Ok(Some((_, tip, _))) if tip == header.prev_hash
+                );
+                if !on_tip {
+                    let res = {
+                        let acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
+                        PoolMessage::ShareResult {
+                            accepted: false,
+                            reason: "stale share: the tip has moved".to_string(),
+                            worker_shares: *acc.shares.get(&worker_addr_hex).unwrap_or(&0),
+                            total_shares: acc.total_shares,
+                        }
+                    };
+                    let s = serde_json::to_string(&res)?;
+                    write_line(&mut writer, &s).await?;
+                    last_tx = Instant::now();
+                    continue;
+                }
                 let share_target = make_share_target(&current_net_target);
+                if worker_nonces.len() >= MAX_WORKER_NONCES {
+                    worker_nonces.clear();
+                }
                 // Reject replays before the full PoUW verification: `verify_share`
                 // is a 64^3 GEMM and a duplicate header is free to spot. The same
                 // (height, nonce) pair is never a fresh share.
@@ -965,7 +1073,7 @@ async fn handle_worker(
                 }
                 let res = match verify_share(&header, &share_target) {
                     Ok(work_hash) => {
-                        if !is_new_global_share(&seen_shares, header.height, work_hash) {
+                        if !is_new_global_share(&seen_shares, header.prev_hash, work_hash) {
                             // Replaying an identical (or stale) header must not earn credit.
                             let acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
                             PoolMessage::ShareResult {
@@ -1065,12 +1173,15 @@ async fn handle_worker(
                 let s = serde_json::to_string(&res)?;
                 write_line(&mut writer, &s).await?;
                 last_tx = Instant::now();
-                if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) =
-                    send_template(&mut cached, &mut cached_txs, &mut cached_target)
-                {
+                if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) = templates.current().await {
                     current_txs = txs;
                     current_net_target = net_t;
-                    current_template = Some((h, prev, merkle, ts, net_t));
+                    let next = Some((h, prev, merkle, ts, net_t));
+                    if next != current_template {
+                        // Nonces only identify a share within one template.
+                        worker_nonces.clear();
+                    }
+                    current_template = next;
                     write_line(&mut writer, &tmpl).await?;
                     last_tx = Instant::now();
                 }
@@ -1271,6 +1382,12 @@ pub struct LedgerState {
     /// Records of the rounds file already settled (paid, credited or orphaned).
     #[serde(default)]
     pub settled_rounds: usize,
+    /// Records past `settled_rounds` already settled out of order. A reorg can
+    /// append a lower, still-locked record before a mature one; settling the
+    /// later record must not advance the prefix over the earlier one, or that
+    /// round's reward is never fetched and its shares are never credited.
+    #[serde(default)]
+    pub settled_ahead: std::collections::BTreeSet<usize>,
     /// Credited amounts not yet paid (below `--min-payout`), held in `change`.
     #[serde(default)]
     pub owed: HashMap<String, u64>,
@@ -1288,6 +1405,20 @@ pub struct LedgerState {
     /// command line. Absent in ledgers written before this field existed.
     #[serde(default)]
     pub fee_bps: Option<u64>,
+}
+
+impl LedgerState {
+    /// Mark record `index` settled, and advance the settled prefix over every
+    /// record that is now settled in order.
+    pub fn mark_settled(&mut self, index: usize) {
+        if index < self.settled_rounds {
+            return;
+        }
+        self.settled_ahead.insert(index);
+        while self.settled_ahead.remove(&self.settled_rounds) {
+            self.settled_rounds += 1;
+        }
+    }
 }
 
 /// Payout ledger. A payout's effects are recorded in `pending` before it is
@@ -1720,9 +1851,12 @@ pub fn run_pool_payout(
     // charged, not whatever the serving process was started with.
     after.fee_bps = Some(pool_fee_bps);
     let mut matured = Vec::new();
-    for record in records.iter().skip(after.settled_rounds) {
+    for (index, record) in records.iter().enumerate().skip(after.settled_rounds) {
         if matured.len() >= MAX_ROUNDS_PER_RUN {
             break;
+        }
+        if after.settled_ahead.contains(&index) {
+            continue;
         }
         // Skip rather than stop: after a reorg a record can be appended out of
         // height order, and stopping here would delay every later round until
@@ -1751,7 +1885,7 @@ pub fn run_pool_payout(
                 }
             }
         }
-        after.settled_rounds += 1;
+        after.mark_settled(index);
         if found.is_empty() {
             // The block left the chain: its shares count toward the next block.
             for (w, n) in &record.shares {
@@ -1943,17 +2077,29 @@ mod tests {
 
     #[test]
     fn test_replayed_share_is_rejected_across_connections() {
-        let seen: SeenShares = Arc::new(Mutex::new((0, HashSet::new())));
+        let seen: SeenShares = Arc::new(Mutex::new(([0u8; 32], HashSet::new())));
+        let tip_a = [0xa1u8; 32];
         let work = [0x5au8; 32];
-        assert!(is_new_global_share(&seen, 10, work));
+        assert!(is_new_global_share(&seen, tip_a, work));
         // A second connection shares the same set.
-        assert!(!is_new_global_share(&seen, 10, work));
-        assert!(is_new_global_share(&seen, 10, [0x5bu8; 32]));
-        // A new height clears the set, so it stays bounded...
-        assert!(is_new_global_share(&seen, 11, [0x5cu8; 32]));
+        assert!(!is_new_global_share(&seen, tip_a, work));
+        assert!(is_new_global_share(&seen, tip_a, [0x5bu8; 32]));
+        // A new tip clears the set, so it stays bounded.
+        let tip_b = [0xb2u8; 32];
+        assert!(is_new_global_share(&seen, tip_b, [0x5cu8; 32]));
         assert_eq!(seen.lock().unwrap_or_else(|e| e.into_inner()).1.len(), 1);
-        // ...and shares for an older height are stale, so replays stay rejected.
-        assert!(!is_new_global_share(&seen, 10, [0x5du8; 32]));
+        assert!(!is_new_global_share(&seen, tip_b, [0x5cu8; 32]));
+    }
+
+    #[test]
+    fn test_shares_are_accepted_after_a_reorg_to_a_lower_tip() {
+        // The pool saw shares at a high tip, then the chain reorganised to a
+        // shorter one with more work. Shares on the new tip must still count,
+        // or a pool that is the only miner can never extend the chain again.
+        let seen: SeenShares = Arc::new(Mutex::new(([0u8; 32], HashSet::new())));
+        assert!(is_new_global_share(&seen, [0x11u8; 32], [0x01u8; 32]));
+        assert!(is_new_global_share(&seen, [0x22u8; 32], [0x02u8; 32]));
+        assert!(is_new_global_share(&seen, [0x33u8; 32], [0x03u8; 32]));
     }
 
     #[test]
@@ -2107,6 +2253,22 @@ mod tests {
             "tiny paid its round plus carried credit"
         );
         assert!(!after2.owed.contains_key(&w(tiny)));
+    }
+
+    #[test]
+    fn test_out_of_order_settlement_keeps_the_skipped_round() {
+        // Record 0 is still locked, record 1 matures first (appended after a
+        // reorg). Settling 1 must leave 0 pending until it settles too.
+        let mut state = LedgerState::default();
+        state.mark_settled(1);
+        assert_eq!(state.settled_rounds, 0);
+        assert!(state.settled_ahead.contains(&1));
+        state.mark_settled(0);
+        assert_eq!(state.settled_rounds, 2);
+        assert!(state.settled_ahead.is_empty());
+        // In-order settlement still moves the prefix one at a time.
+        state.mark_settled(2);
+        assert_eq!(state.settled_rounds, 3);
     }
 
     #[test]
