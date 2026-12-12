@@ -1064,7 +1064,13 @@ impl NodeState {
             .store
             .get_job_index(&model_hash, &input_hash)?
             .is_some();
-        if !existing && self.store.list_job_index()?.len() >= MAX_JOB_PAYLOADS {
+        if existing {
+            // Already registered. Re-sending it is free for a peer (the escrow is
+            // still open) and would otherwise rewrite two redb tables and fsync
+            // per message, so stop here instead of committing the same bytes again.
+            return Ok((model_hash, input_hash));
+        }
+        if self.store.list_job_index()?.len() >= MAX_JOB_PAYLOADS {
             self.prune_job_payloads()?;
             anyhow::ensure!(
                 self.store.list_job_index()?.len() < MAX_JOB_PAYLOADS,
