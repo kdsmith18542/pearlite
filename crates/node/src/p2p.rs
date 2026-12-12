@@ -73,6 +73,29 @@ pub(crate) struct SyncBuffer {
     /// headers below the fork point, then buffered ones), used to check each
     /// buffered block's difficulty target and timestamp.
     context: Vec<BlockHeader>,
+    /// Set when the peer sent blocks no honest node produces (broken links
+    /// inside a chunk, a fork at height 0, a header that fails the work or
+    /// target screen). The connection handler reads and clears it.
+    misbehaved: bool,
+}
+
+impl SyncBuffer {
+    /// Drop the buffered fork but keep the node-wide budget. Replacing the
+    /// buffer with `SyncBuffer::default()` released the reserved bytes but also
+    /// lost the budget handle, so every later chunk from that peer went
+    /// uncounted against the global cap.
+    fn reset(&mut self) {
+        let mut fresh = SyncBuffer::default();
+        fresh.budget = self.budget.clone();
+        // The old buffer is dropped here and releases its reservation.
+        *self = fresh;
+    }
+
+    /// Reset after invalid data, and flag the peer for a misbehaviour penalty.
+    fn reject(&mut self) {
+        self.reset();
+        self.misbehaved = true;
+    }
 }
 
 impl Drop for SyncBuffer {
@@ -205,7 +228,7 @@ pub(crate) fn handle_blocks_chunk(
             || first.header.prev_hash != last.header.block_hash()
         {
             // The peer's chain changed mid-download; start over next time.
-            *buf = SyncBuffer::default();
+            buf.reset();
             return None;
         }
     }
@@ -214,7 +237,7 @@ pub(crate) fn handle_blocks_chunk(
     // requires, so a buffered fork costs its sender real mining work. Full
     // transaction validation happens in the reorg.
     if buf.blocks.len() + blocks.len() > MAX_PENDING_SYNC_BLOCKS {
-        *buf = SyncBuffer::default();
+        buf.reset();
         return None;
     }
     // What the next block must be: continue the buffered run, or start the fork at
@@ -230,23 +253,23 @@ pub(crate) fn handle_blocks_chunk(
         // together and leave the final reorg to discover it after buffering
         // megabytes.
         if blk.header.height != expected.0 || blk.header.prev_hash != expected.1 {
-            *buf = SyncBuffer::default();
+            buf.reject();
             return None;
         }
         // A fork chunk can never legitimately contain height 0: every node creates
         // its own genesis at startup and the handshake pins which one, so a block
         // claiming height 0 in a fork is a different chain.
         if blk.header.height == 0 {
-            *buf = SyncBuffer::default();
+            buf.reject();
             return None;
         }
         if !screen_fork_header(&buf.context, &blk.header, now) {
-            *buf = SyncBuffer::default();
+            buf.reject();
             return None;
         }
         buf.bytes = buf.bytes.saturating_add(consensus::block_size_bytes(blk));
         if buf.bytes > MAX_PENDING_SYNC_BYTES {
-            *buf = SyncBuffer::default();
+            buf.reset();
             return None;
         }
         // Charge the block against the node-wide budget so peers cannot each claim
@@ -254,9 +277,7 @@ pub(crate) fn handle_blocks_chunk(
         let size = consensus::block_size_bytes(blk) as u64;
         if let Some(budget) = &buf.budget {
             if !budget.try_reserve(size) {
-                let mut fresh = SyncBuffer::default();
-                fresh.budget = buf.budget.clone();
-                *buf = fresh;
+                buf.reset();
                 return None;
             }
             buf.reserved = buf.reserved.saturating_add(size);
@@ -273,7 +294,11 @@ pub(crate) fn handle_blocks_chunk(
 
 /// Validate a fully downloaded fork as one reorg from its fork point.
 fn finish_fork(state: &NodeState, buf: &mut SyncBuffer) {
+    // Keep the budget handle on the live buffer; `pending` releases its
+    // reservation when it is dropped at the end of this function.
+    let budget = buf.budget.clone();
     let pending = std::mem::take(buf);
+    buf.budget = budget;
     if state
         .store
         .try_reorg_from(pending.fork_height, &pending.blocks)
@@ -332,6 +357,9 @@ impl PeerSlot {
             return None;
         }
         if let Some(ip) = inbound_ip {
+            if state.peer_scores.is_banned(ip) {
+                return None;
+            }
             let mut inbound = state
                 .inbound_peers
                 .lock()
@@ -564,7 +592,24 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                             // on the next window without a reconnect storm.
                             continue;
                         }
-                        if let Ok(msg) = serde_json::from_str::<P2pMessage>(&line) {
+                        let parsed = serde_json::from_str::<P2pMessage>(&line);
+                        if parsed.is_err() {
+                            // Valid JSON with an unknown shape is version skew and
+                            // costs nothing; a line that is not JSON at all is
+                            // garbage no honest node sends.
+                            let malformed =
+                                serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err();
+                            if let (true, Some(ip)) = (malformed, inbound_ip) {
+                                if state.peer_scores.penalize(
+                                    ip,
+                                    crate::state::PENALTY_MALFORMED,
+                                    "malformed message",
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(msg) = parsed {
                             match msg {
                                 P2pMessage::Hello {
                                     height,
@@ -653,7 +698,32 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     }
                                 }
                                 P2pMessage::Blocks(blocks) => {
-                                    if let Some(from_height) = handle_blocks_chunk(&state, &mut sync, blocks) {
+                                    // Committing or reorging runs full verification
+                                    // (a 64^3 GEMM per block), so it runs on the
+                                    // blocking pool instead of an async worker.
+                                    let mut chunk_buf = std::mem::take(&mut sync);
+                                    let st = Arc::clone(&state);
+                                    let Ok((chunk_buf, next)) = tokio::task::spawn_blocking(move || {
+                                        let next = handle_blocks_chunk(&st, &mut chunk_buf, blocks);
+                                        (chunk_buf, next)
+                                    })
+                                    .await
+                                    else {
+                                        break;
+                                    };
+                                    sync = chunk_buf;
+                                    if std::mem::take(&mut sync.misbehaved) {
+                                        if let Some(ip) = inbound_ip {
+                                            if state.peer_scores.penalize(
+                                                ip,
+                                                crate::state::PENALTY_INVALID_BLOCKS,
+                                                "invalid fork blocks",
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(from_height) = next {
                                         let req = P2pMessage::GetBlocks { from_height };
                                         if let Ok(s) = serde_json::to_string(&req) {
                                             if !send_line(&mut writer, &s).await {
@@ -677,7 +747,16 @@ async fn handle_peer(stream: TcpStream, state: Arc<NodeState>, inbound: bool) {
                                     if !state.work_budget.try_take() {
                                         continue;
                                     }
-                                    if state.store.commit_block(&blk).is_ok() {
+                                    let st = Arc::clone(&state);
+                                    let Ok((blk, committed)) = tokio::task::spawn_blocking(move || {
+                                        let ok = st.store.commit_block(&blk).is_ok();
+                                        (blk, ok)
+                                    })
+                                    .await
+                                    else {
+                                        break;
+                                    };
+                                    if committed {
                                         state.on_block_committed(&blk);
                                         let _ = state.gossip_tx.send(P2pMessage::NewBlock(blk));
                                     } else if last_sync_request.elapsed() >= Duration::from_secs(5) {
@@ -919,9 +998,14 @@ mod tests {
             });
         }
         let mut buf = SyncBuffer::default();
+        buf.budget = Some(std::sync::Arc::clone(&a.sync_budget));
         // Junk must end the download instead of asking for more.
         assert_eq!(handle_blocks_chunk(&a, &mut buf, junk), None);
         assert!(buf.blocks.is_empty(), "junk fork blocks were buffered");
+        // The peer is flagged for a penalty, and the reset buffer still draws
+        // from the node-wide budget.
+        assert!(buf.misbehaved, "junk fork blocks were not flagged");
+        assert!(buf.budget.is_some(), "the reset dropped the sync budget");
         let _ = std::fs::remove_dir_all(dir);
     }
 

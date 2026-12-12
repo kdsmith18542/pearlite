@@ -1071,7 +1071,14 @@ async fn handle_worker(
                     last_tx = Instant::now();
                     continue;
                 }
-                let res = match verify_share(&header, &share_target) {
+                // A share costs a full 64^3 GEMM; verify it off the async workers.
+                let verified = {
+                    let header = header.clone();
+                    tokio::task::spawn_blocking(move || verify_share(&header, &share_target))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow!("share verification task failed: {e}")))
+                };
+                let res = match verified {
                     Ok(work_hash) => {
                         if !is_new_global_share(&seen_shares, header.prev_hash, work_hash) {
                             // Replaying an identical (or stale) header must not earn credit.
@@ -1111,7 +1118,18 @@ async fn handle_worker(
                                     header,
                                     txs: current_txs.clone(),
                                 };
-                                match state.store.commit_block(&block) {
+                                let committed = {
+                                    let st = Arc::clone(&state);
+                                    let candidate = block.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        st.store.commit_block(&candidate)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| {
+                                        Err(anyhow!("block commit task failed: {e}"))
+                                    })
+                                };
+                                match committed {
                                     Ok(()) => {
                                         state.on_block_committed(&block);
                                         let mut acc =

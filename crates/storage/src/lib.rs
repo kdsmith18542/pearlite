@@ -68,6 +68,19 @@ pub struct ChainStore {
 }
 
 impl ChainStore {
+    /// Open a chain database that must already exist. For read-only tools
+    /// such as `node verify`: a mistyped path must fail, not verify an empty
+    /// chain it just created.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        ensure!(
+            path.is_file(),
+            "no chain database at {} (check --data-dir)",
+            path.display()
+        );
+        Self::open(path)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
             if !parent.as_os_str().is_empty() {
@@ -318,12 +331,18 @@ impl ChainStore {
     }
 
     /// The chain id signatures commit to (`PRLT-SIGN-V3`): the genesis block
-    /// hash, or all zeros before genesis is stored.
+    /// hash. A store without a genesis block is an error rather than an
+    /// all-zero id that a signer could silently commit to (AGENTS.md rule 6).
     pub fn chain_id(&self) -> Result<Hash> {
+        self.genesis_hash()?
+            .ok_or_else(|| anyhow::anyhow!("chain has no genesis block, so it has no chain id"))
+    }
+
+    /// The genesis hash, or `None` before genesis is committed.
+    fn genesis_hash(&self) -> Result<Option<Hash>> {
         Ok(self
             .get_block(0)?
-            .map(|genesis| genesis.header.block_hash())
-            .unwrap_or_default())
+            .map(|genesis| genesis.header.block_hash()))
     }
 
     /// The current UTXO set, tagged with this chain's id.
@@ -331,7 +350,10 @@ impl ChainStore {
         #[cfg(test)]
         self.utxo_loads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let chain_id = self.chain_id()?;
+        // Before genesis the set is empty and only the genesis coinbase (which
+        // carries no signature) is applied to it, so the zero id is never signed
+        // over; the cache re-tags the set once block 0 exists.
+        let chain_id = self.genesis_hash()?.unwrap_or_default();
         let r = self.db.begin_read()?;
         let table = r.open_table(UTXOS_TABLE)?;
         let mut set = UtxoSet::for_chain(chain_id);
@@ -885,6 +907,49 @@ impl ChainStore {
     }
 
     /// Validate and atomically commit a new tip block.
+    /// Header rules for a non-genesis block, judged against the headers before
+    /// it (oldest first; only the last `HEADER_CONTEXT_WINDOW` are used). The
+    /// cheap rules run first, so a header with a stale timestamp or a
+    /// self-chosen target is refused before it costs a full GEMM. Shared by
+    /// `commit_block` and reorg replay so the two can never disagree.
+    fn check_header(&self, header: &BlockHeader, prior: &[BlockHeader]) -> Result<()> {
+        let mtp = median_time_past(prior).unwrap_or(0);
+        ensure!(
+            header.timestamp > mtp,
+            "timestamp {} is not greater than median-time-past {mtp}",
+            header.timestamp
+        );
+        ensure!(
+            header.timestamp <= now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS),
+            "timestamp {} is more than {MAX_FUTURE_DRIFT_SECS}s in the future",
+            header.timestamp
+        );
+        // Timestamps must not go backwards: otherwise a miner can rewind the
+        // clock to make its solve times look short and drive the target up.
+        if let Some(parent) = prior.last() {
+            ensure!(
+                header.timestamp >= parent.timestamp,
+                "timestamp {} is older than parent #{} ({})",
+                header.timestamp,
+                parent.height,
+                parent.timestamp
+            );
+        }
+        // The claimed target must equal the LWMA-retargeted value for this height.
+        let expected = retarget_difficulty_target(prior, TARGET_BLOCK_TIME_SECS);
+        ensure!(
+            header.difficulty_target == expected,
+            "difficulty target mismatch at height {}",
+            header.height
+        );
+        if self.full_verification_enabled()? {
+            verify_pouw_full(header)?;
+        } else {
+            consensus::verify_pouw_certificate(header)?;
+        }
+        Ok(())
+    }
+
     pub fn commit_block(&self, block: &Block) -> Result<()> {
         let _write_guard = self.write_lock.lock().unwrap();
         let tip = self.tip()?;
@@ -902,134 +967,11 @@ impl ChainStore {
             block.header.prev_hash == expected_prev,
             "prev_hash mismatch at height {expected_height}"
         );
-        ensure!(
-            block.header.merkle_root == compute_merkle_root(&block.txs),
-            "merkle_root mismatch"
-        );
-        ensure!(
-            block_size_bytes(block) <= MAX_BLOCK_BYTES,
-            "block exceeds {MAX_BLOCK_BYTES} consensus bytes"
-        );
-        ensure!(
-            block.txs.len() <= MAX_TXS_PER_BLOCK,
-            "block contains {} txs, max {MAX_TXS_PER_BLOCK}",
-            block.txs.len()
-        );
-        // The merkle tree pairs an odd last leaf with itself, so [A,B,C] and
-        // [A,B,C,C] share a root and therefore a block hash (CVE-2012-2459
-        // class). Reject duplicates outright instead of relying on the fact that
-        // a repeated tx cannot be applied twice.
-        {
-            let mut seen = std::collections::HashSet::with_capacity(block.txs.len());
-            for tx in &block.txs {
-                ensure!(
-                    seen.insert(tx.txid()),
-                    "block contains a duplicate transaction"
-                );
-            }
-        }
-        ensure!(
-            matches!(
-                block.txs.first().map(|tx| &tx.kind),
-                Some(TxKind::Coinbase { .. })
-            ),
-            "block must start with a coinbase"
-        );
-        // A coinbase has no inputs, so it cannot prove a claim or fund an escrow.
-        // Minting covenant outputs here would break the invariant that a
-        // ChallengeLocked output implies a proved claim.
-        if let Some(coinbase) = block.txs.first() {
-            ensure!(
-                !coinbase.outputs.iter().any(|out| matches!(
-                    out.lock,
-                    OutputLock::ChallengeLocked { .. } | OutputLock::JobEscrow { .. }
-                )),
-                "coinbase cannot create covenant outputs without a funding transaction"
-            );
-        }
-        ensure!(
-            !block
-                .txs
-                .iter()
-                .skip(1)
-                .any(|tx| matches!(tx.kind, TxKind::Coinbase { .. })),
-            "only the first transaction may be a coinbase"
-        );
-        let job_txs = block
-            .txs
-            .iter()
-            .filter(|tx| {
-                matches!(
-                    tx.kind,
-                    TxKind::JobEscrow
-                        | TxKind::JobClaim { .. }
-                        | TxKind::JobRefund
-                        | TxKind::Challenge { .. }
-                        | TxKind::BlockChallenge { .. }
-                )
-            })
-            .count();
-        ensure!(
-            job_txs <= MAX_JOB_TXS_PER_BLOCK,
-            "block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
-        );
-        // DoS ceiling: total paid-job MACs re-executed per block (claims carry
-        // payloads; challenges re-execute the challenged claim which was capped
-        // at claim time and additionally costs MIN_CHALLENGE_BOND).
-        // Claims execute their payload and challenges re-execute the challenged
-        // claim's payload, so both consume verifier work. Counting only claims let
-        // a block carry 100 challenges against one claim for the price of one.
-        let job_macs_total: u64 = block
-            .txs
-            .iter()
-            .filter_map(|tx| match &tx.kind {
-                TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
-                TxKind::Challenge { .. } => Some(consensus::MAX_JOB_MACS_PER_CLAIM),
-                _ => None,
-            })
-            .fold(0u64, |acc, m| acc.saturating_add(m));
-        ensure!(
-            job_macs_total <= MAX_JOB_MACS_PER_BLOCK,
-            "block requires {job_macs_total} job MACs, max {MAX_JOB_MACS_PER_BLOCK}"
-        );
+        check_block_body(block)?;
         self.ensure_coinbase_bond(block)?;
         if expected_height > 0 {
-            if self.full_verification_enabled()? {
-                verify_pouw_full(&block.header)?;
-            } else {
-                consensus::verify_pouw_certificate(&block.header)?;
-            }
-            // Median-time-past lower bound and +2h future-drift ceiling.
-            let recent = self.recent_headers(MEDIAN_TIME_PAST_WINDOW)?;
-            let mtp = median_time_past(&recent).unwrap_or(0);
-            ensure!(
-                block.header.timestamp > mtp,
-                "timestamp {} is not greater than median-time-past {mtp}",
-                block.header.timestamp
-            );
-            ensure!(
-                block.header.timestamp <= now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS),
-                "timestamp {} is more than {MAX_FUTURE_DRIFT_SECS}s in the future",
-                block.header.timestamp
-            );
-            // Timestamps must not go backwards: otherwise a miner can rewind the
-            // clock to make its solve times look short and drive the target up.
-            if let Some(parent) = self.get_block(expected_height - 1)? {
-                ensure!(
-                    block.header.timestamp >= parent.header.timestamp,
-                    "timestamp {} is older than parent #{} ({})",
-                    block.header.timestamp,
-                    parent.header.height,
-                    parent.header.timestamp
-                );
-            }
-            // The claimed target must equal the LWMA-retargeted value for this height.
-            let recent = self.recent_headers(consensus::LWMA_WINDOW + 1)?;
-            let expected = retarget_difficulty_target(&recent, TARGET_BLOCK_TIME_SECS);
-            ensure!(
-                block.header.difficulty_target == expected,
-                "difficulty target mismatch at height {expected_height}"
-            );
+            let prior = self.recent_headers(HEADER_CONTEXT_WINDOW)?;
+            self.check_header(&block.header, &prior)?;
         }
 
         // The cached set is this tip's authoritative UTXO state, so a block costs
@@ -1361,7 +1303,8 @@ impl ChainStore {
         }
         let new_work: u128 = blocks
             .iter()
-            .fold(0u128, |acc, b| acc.saturating_add(block_work(&b.header)));
+            .try_fold(0u128, |acc, b| acc.checked_add(block_work(&b.header)))
+            .ok_or_else(|| anyhow::anyhow!("fork work overflows u128"))?;
 
         if let Some((_, _, current_work)) = self.tip()? {
             if new_work <= current_work {
@@ -1377,7 +1320,6 @@ impl ChainStore {
         );
         let mut prev = [0u8; 32];
         let mut headers: Vec<BlockHeader> = Vec::new();
-        let target_time = TARGET_BLOCK_TIME_SECS;
         for (i, blk) in blocks.iter().enumerate() {
             ensure!(blk.header.height == i as u64, "non-contiguous reorg height");
             ensure!(blk.header.prev_hash == prev, "broken prev_hash in reorg");
@@ -1404,92 +1346,11 @@ impl ChainStore {
                 prev = blk.header.block_hash();
                 continue;
             }
-            ensure!(
-                blk.header.merkle_root == compute_merkle_root(&blk.txs),
-                "merkle_root mismatch in reorg"
-            );
-            ensure!(
-                block_size_bytes(blk) <= MAX_BLOCK_BYTES,
-                "reorg block exceeds {MAX_BLOCK_BYTES} consensus bytes"
-            );
-            ensure!(
-                blk.txs.len() <= MAX_TXS_PER_BLOCK,
-                "reorg block contains {} txs, max {MAX_TXS_PER_BLOCK}",
-                blk.txs.len()
-            );
-            ensure!(
-                matches!(
-                    blk.txs.first().map(|tx| &tx.kind),
-                    Some(TxKind::Coinbase { .. })
-                ),
-                "reorg block must start with a coinbase"
-            );
-            ensure!(
-                !blk.txs
-                    .iter()
-                    .skip(1)
-                    .any(|tx| matches!(tx.kind, TxKind::Coinbase { .. })),
-                "only the first transaction may be a coinbase"
-            );
-            let job_txs = blk
-                .txs
-                .iter()
-                .filter(|tx| {
-                    matches!(
-                        tx.kind,
-                        TxKind::JobEscrow
-                            | TxKind::JobClaim { .. }
-                            | TxKind::JobRefund
-                            | TxKind::Challenge { .. }
-                            | TxKind::BlockChallenge { .. }
-                    )
-                })
-                .count();
-            ensure!(
-                job_txs <= MAX_JOB_TXS_PER_BLOCK,
-                "reorg block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
-            );
-            let job_macs_total: u64 = blk
-                .txs
-                .iter()
-                .filter_map(|tx| match &tx.kind {
-                    TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
-                    TxKind::Challenge { .. } => Some(consensus::MAX_JOB_MACS_PER_CLAIM),
-                    _ => None,
-                })
-                .fold(0u64, |acc, m| acc.saturating_add(m));
-            ensure!(
-                job_macs_total <= MAX_JOB_MACS_PER_BLOCK,
-                "reorg block requires {job_macs_total} job MACs, max {MAX_JOB_MACS_PER_BLOCK}"
-            );
+            check_block_body(blk).map_err(|e| anyhow::anyhow!("reorg block at height {i}: {e}"))?;
             self.ensure_coinbase_bond(blk)?;
             if i > 0 {
-                if self.full_verification_enabled()? {
-                    verify_pouw_full(&blk.header)?;
-                } else {
-                    consensus::verify_pouw_certificate(&blk.header)?;
-                }
-                let mtp = median_time_past(&headers).unwrap_or(0);
-                ensure!(
-                    blk.header.timestamp > mtp,
-                    "timestamp {} is not greater than median-time-past {mtp} in reorg",
-                    blk.header.timestamp
-                );
-                ensure!(
-                    blk.header.timestamp <= now_secs().saturating_add(MAX_FUTURE_DRIFT_SECS),
-                    "timestamp {} is too far in the future in reorg",
-                    blk.header.timestamp
-                );
-                ensure!(
-                    blk.header.timestamp >= headers[i - 1].timestamp,
-                    "timestamp {} is older than its parent in reorg at height {i}",
-                    blk.header.timestamp
-                );
-                let expected = retarget_difficulty_target(&headers, target_time);
-                ensure!(
-                    blk.header.difficulty_target == expected,
-                    "difficulty target mismatch in reorg at height {i}"
-                );
+                self.check_header(&blk.header, &headers)
+                    .map_err(|e| anyhow::anyhow!("reorg block at height {i}: {e}"))?;
             }
             let verified_job_challenges = self.validate_job_txs(
                 blk,
@@ -1596,7 +1457,8 @@ impl ChainStore {
             let supply: u64 = utxos
                 .entries
                 .values()
-                .fold(0u64, |acc, o| acc.saturating_add(o.amount));
+                .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
+                .ok_or_else(|| anyhow::anyhow!("supply overflows u64 after reorg"))?;
             let count = utxos.entries.len() as u64;
 
             let mut meta = w.open_table(META_TABLE)?;
@@ -1612,6 +1474,109 @@ impl ChainStore {
         w.commit()?;
         Ok(true)
     }
+}
+
+/// Headers of context a block needs: the LWMA window plus its parent, which
+/// also covers the median-time-past window.
+const HEADER_CONTEXT_WINDOW: usize = if consensus::LWMA_WINDOW + 1 > MEDIAN_TIME_PAST_WINDOW {
+    consensus::LWMA_WINDOW + 1
+} else {
+    MEDIAN_TIME_PAST_WINDOW
+};
+
+/// Context-free block rules: merkle root, size and count limits, no duplicate
+/// transactions, exactly one leading coinbase that mints no covenant outputs,
+/// and the per-block job limits. Shared by `commit_block` and reorg replay;
+/// the reorg path once carried its own copy that lacked the duplicate and
+/// covenant rules, so a fork could be accepted that block-by-block sync rejects.
+fn check_block_body(block: &Block) -> Result<()> {
+    ensure!(
+        block.header.merkle_root == compute_merkle_root(&block.txs),
+        "merkle_root mismatch"
+    );
+    ensure!(
+        block_size_bytes(block) <= MAX_BLOCK_BYTES,
+        "block exceeds {MAX_BLOCK_BYTES} consensus bytes"
+    );
+    ensure!(
+        block.txs.len() <= MAX_TXS_PER_BLOCK,
+        "block contains {} txs, max {MAX_TXS_PER_BLOCK}",
+        block.txs.len()
+    );
+    // The merkle tree pairs an odd last leaf with itself, so [A,B,C] and
+    // [A,B,C,C] share a root and therefore a block hash (CVE-2012-2459
+    // class). Reject duplicates outright instead of relying on the fact that
+    // a repeated tx cannot be applied twice.
+    let mut seen = HashSet::with_capacity(block.txs.len());
+    for tx in &block.txs {
+        ensure!(
+            seen.insert(tx.txid()),
+            "block contains a duplicate transaction"
+        );
+    }
+    ensure!(
+        matches!(
+            block.txs.first().map(|tx| &tx.kind),
+            Some(TxKind::Coinbase { .. })
+        ),
+        "block must start with a coinbase"
+    );
+    // A coinbase has no inputs, so it cannot prove a claim or fund an escrow.
+    // Minting covenant outputs here would break the invariant that a
+    // ChallengeLocked output implies a proved claim.
+    if let Some(coinbase) = block.txs.first() {
+        ensure!(
+            !coinbase.outputs.iter().any(|out| matches!(
+                out.lock,
+                OutputLock::ChallengeLocked { .. } | OutputLock::JobEscrow { .. }
+            )),
+            "coinbase cannot create covenant outputs without a funding transaction"
+        );
+    }
+    ensure!(
+        !block
+            .txs
+            .iter()
+            .skip(1)
+            .any(|tx| matches!(tx.kind, TxKind::Coinbase { .. })),
+        "only the first transaction may be a coinbase"
+    );
+    let job_txs = block
+        .txs
+        .iter()
+        .filter(|tx| {
+            matches!(
+                tx.kind,
+                TxKind::JobEscrow
+                    | TxKind::JobClaim { .. }
+                    | TxKind::JobRefund
+                    | TxKind::Challenge { .. }
+                    | TxKind::BlockChallenge { .. }
+            )
+        })
+        .count();
+    ensure!(
+        job_txs <= MAX_JOB_TXS_PER_BLOCK,
+        "block contains {job_txs} job txs, max {MAX_JOB_TXS_PER_BLOCK}"
+    );
+    // DoS ceiling on paid-job MACs re-executed per block. Claims execute their
+    // payload and challenges re-execute the challenged claim's payload, so both
+    // count; counting only claims let a block carry 100 challenges against one
+    // claim for the price of one.
+    let job_macs_total: u64 = block
+        .txs
+        .iter()
+        .filter_map(|tx| match &tx.kind {
+            TxKind::JobClaim { payload, .. } => Some(job_macs(payload)),
+            TxKind::Challenge { .. } => Some(consensus::MAX_JOB_MACS_PER_CLAIM),
+            _ => None,
+        })
+        .fold(0u64, |acc, m| acc.saturating_add(m));
+    ensure!(
+        job_macs_total <= MAX_JOB_MACS_PER_BLOCK,
+        "block requires {job_macs_total} job MACs, max {MAX_JOB_MACS_PER_BLOCK}"
+    );
+    Ok(())
 }
 
 /// Prove a `JobClaim` against the escrow it spends in `utxos`: the payload must
@@ -2016,6 +1981,32 @@ mod tests {
     /// Block commit must not reload the whole UTXO set: the set is cached and
     /// mutated in place, so committing N blocks costs a bounded number of loads
     /// no matter how long the chain is.
+    #[test]
+    fn test_chain_id_is_an_error_before_genesis() {
+        let path =
+            std::env::temp_dir().join(format!("pearlite_chain_id_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        assert!(store.chain_id().is_err());
+        // The pre-genesis UTXO set still loads (genesis is applied to it).
+        assert!(store.load_utxo_set().unwrap().entries.is_empty());
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_open_existing_refuses_a_missing_database() {
+        let dir =
+            std::env::temp_dir().join(format!("pearlite_open_existing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("chain.redb");
+        assert!(ChainStore::open_existing(&path).is_err());
+        assert!(!path.exists(), "a refused open must not create the file");
+        drop(ChainStore::open(&path).unwrap());
+        assert!(ChainStore::open_existing(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_block_commit_reuses_the_cached_utxo_set() {
         // Unique name: a previous failed run can leave the file locked.
@@ -2595,6 +2586,65 @@ mod tests {
                 .sum::<u64>()
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_reorg_applies_the_same_block_rules_as_commit() {
+        // A fork block whose coinbase mints a JobEscrow is refused by
+        // commit_block; the reorg path must refuse it too, or a node that
+        // reorgs would follow a chain every block-by-block node rejects.
+        let path =
+            std::env::temp_dir().join(format!("pearlite_reorg_rules_{}.redb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        store.set_coinbase_bond_required(false).unwrap();
+        store.set_target_block_time(60).unwrap();
+
+        let mut easy = [0xffu8; 32];
+        easy[0] = 0x1f;
+        let genesis = build_block_to(0, [0u8; 32], easy, 1_700_000_000, [0xa1u8; 32]);
+        store.commit_block(&genesis).unwrap();
+        let target = retarget_difficulty_target(std::slice::from_ref(&genesis.header), 60);
+        let local1 = build_block_to(
+            1,
+            genesis.header.block_hash(),
+            target,
+            1_700_000_060,
+            [0xa1u8; 32],
+        );
+        store.commit_block(&local1).unwrap();
+
+        let escrow_lock = OutputLock::JobEscrow {
+            model_hash: [1u8; 32],
+            input_hash: [2u8; 32],
+            work_units: 1,
+            expiry_height: 100,
+            buyer_pubkey_hash: [0xb2u8; 32],
+            min_vram_mb: 0,
+        };
+        let mut fork = vec![build_block_locked(
+            1,
+            genesis.header.block_hash(),
+            target,
+            1_700_000_067,
+            escrow_lock,
+        )];
+        let headers = vec![genesis.header.clone(), fork[0].header.clone()];
+        let target2 = retarget_difficulty_target(&headers, 60);
+        fork.push(build_block_to(
+            2,
+            fork[0].header.block_hash(),
+            target2,
+            1_700_000_127,
+            [0xb2u8; 32],
+        ));
+
+        // The fork is heavier (two blocks against one), so only the block rule
+        // can refuse it.
+        let err = store.try_reorg_from(1, &fork).unwrap_err().to_string();
+        assert!(err.contains("covenant"), "unexpected error: {err}");
+        assert_eq!(store.tip().unwrap().unwrap().1, local1.header.block_hash());
         let _ = std::fs::remove_file(&path);
     }
 

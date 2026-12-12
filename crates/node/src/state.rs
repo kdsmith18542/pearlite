@@ -316,6 +316,9 @@ pub struct NodeState {
     pub network: std::sync::OnceLock<Network>,
     /// Inbound peer connections per remote address (see `p2p::PeerSlot`).
     pub inbound_peers: Mutex<HashMap<std::net::IpAddr, usize>>,
+    /// Misbehaviour scores of inbound peers; an address that reaches
+    /// `BAN_SCORE` is refused for `BAN_DURATION`.
+    pub peer_scores: PeerScores,
     pub target_block_time_secs: u64,
     /// Worker VRAM budget in MB; jobs declaring more are not claimed.
     pub miner_vram_mb: AtomicU64,
@@ -343,6 +346,7 @@ impl NodeState {
             peer_count: Mutex::new(0),
             network: std::sync::OnceLock::new(),
             inbound_peers: Mutex::new(HashMap::new()),
+            peer_scores: PeerScores::default(),
             target_block_time_secs,
             miner_vram_mb: AtomicU64::new(utxo::DEFAULT_MIN_VRAM_MB),
             pool: std::sync::OnceLock::new(),
@@ -1247,8 +1251,129 @@ fn undo_view_apply(
     view.entries.extend(restored);
 }
 
+/// Points for a line that is not JSON at all.
+pub const PENALTY_MALFORMED: u32 = 20;
+/// Points for fork blocks that fail the header screen or break their own links.
+pub const PENALTY_INVALID_BLOCKS: u32 = 50;
+/// Score at which an address is banned.
+pub const BAN_SCORE: u32 = 100;
+/// How long a ban lasts.
+pub const BAN_DURATION: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Addresses tracked at once; past this, everything but active bans is dropped.
+const MAX_TRACKED_PEERS: usize = 4096;
+/// A score resets after this long without new misbehaviour.
+const SCORE_DECAY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[derive(Clone, Copy)]
+struct PeerScore {
+    score: u32,
+    last: std::time::Instant,
+    banned_until: Option<std::time::Instant>,
+}
+
+/// Per-address misbehaviour scores for inbound peers.
+///
+/// Only behaviour no honest node shows is scored (lines that are not JSON,
+/// fork blocks that fail the work screen), so a peer on a competing fork or
+/// a different version is never banned. Loopback is exempt.
+#[derive(Default)]
+pub struct PeerScores {
+    inner: Mutex<HashMap<std::net::IpAddr, PeerScore>>,
+}
+
+impl PeerScores {
+    /// Add `points` to `ip`'s score. Returns true when the address is banned,
+    /// so the caller drops the connection.
+    pub fn penalize(&self, ip: std::net::IpAddr, points: u32, reason: &str) -> bool {
+        self.penalize_at(ip, points, reason, std::time::Instant::now())
+    }
+
+    fn penalize_at(
+        &self,
+        ip: std::net::IpAddr,
+        points: u32,
+        reason: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        if ip.is_loopback() {
+            return false;
+        }
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_TRACKED_PEERS && !map.contains_key(&ip) {
+            map.retain(|_, s| s.banned_until.is_some_and(|t| t > now));
+            if map.len() >= MAX_TRACKED_PEERS {
+                return false;
+            }
+        }
+        let entry = map.entry(ip).or_insert(PeerScore {
+            score: 0,
+            last: now,
+            banned_until: None,
+        });
+        if entry.banned_until.is_some_and(|t| t <= now)
+            || now.duration_since(entry.last) >= SCORE_DECAY
+        {
+            entry.score = 0;
+            entry.banned_until = None;
+        }
+        entry.score = entry.score.saturating_add(points);
+        entry.last = now;
+        if entry.banned_until.is_some() {
+            return true;
+        }
+        if entry.score >= BAN_SCORE {
+            entry.banned_until = Some(now + BAN_DURATION);
+            eprintln!(
+                "P2P: banning {ip} for {}h (score {}, last: {reason})",
+                BAN_DURATION.as_secs() / 3600,
+                entry.score
+            );
+            return true;
+        }
+        false
+    }
+
+    /// True while `ip` is banned.
+    pub fn is_banned(&self, ip: std::net::IpAddr) -> bool {
+        self.is_banned_at(ip, std::time::Instant::now())
+    }
+
+    fn is_banned_at(&self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&ip)
+            .and_then(|s| s.banned_until)
+            .is_some_and(|t| t > now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_peer_scores_ban_garbage_but_not_loopback() {
+        let scores = PeerScores::default();
+        let ip: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(!scores.penalize_at(ip, PENALTY_INVALID_BLOCKS, "test", t0));
+        assert!(!scores.is_banned_at(ip, t0));
+        assert!(scores.penalize_at(ip, PENALTY_INVALID_BLOCKS, "test", t0));
+        assert!(scores.is_banned_at(ip, t0));
+        // The ban expires and the address starts again from zero.
+        let later = t0 + BAN_DURATION + std::time::Duration::from_secs(1);
+        assert!(!scores.is_banned_at(ip, later));
+        assert!(!scores.penalize_at(ip, PENALTY_MALFORMED, "test", later));
+        // Scores decay: occasional garbage spread over hours never bans.
+        let mut t = later;
+        for _ in 0..20 {
+            t += SCORE_DECAY;
+            assert!(!scores.penalize_at(ip, PENALTY_MALFORMED, "test", t));
+        }
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..10 {
+            assert!(!scores.penalize_at(lo, PENALTY_INVALID_BLOCKS, "test", t0));
+        }
+        assert!(!scores.is_banned_at(lo, t0));
+    }
+
     use super::*;
     use utxo::{SigType, SigningKey, TxInput};
 

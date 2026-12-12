@@ -200,6 +200,36 @@ fn load_or_create_key_at(key_path: &std::path::Path, key_file: Option<&str>) -> 
 }
 
 /// Key file used by the `pool` node (distinct from the plain node key).
+/// The default `--data-dir` of `run` and `pool`.
+const DEFAULT_DATA_DIR: &str = "./data/chain.redb";
+
+/// Open a node's chain database, creating it only when that is plainly meant.
+///
+/// A mistyped `--data-dir` used to create an empty chain silently, with a new
+/// node or pool key beside it, so the node resynced from genesis and a pool
+/// paid its blocks to a fresh address. A new database is now created only in
+/// a directory that already exists (the default `./data` is still created),
+/// and the creation is always announced.
+fn open_node_store(data_dir: &std::path::Path) -> Result<ChainStore> {
+    if !data_dir.exists() {
+        let parent = data_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        anyhow::ensure!(
+            parent.is_dir() || data_dir == std::path::Path::new(DEFAULT_DATA_DIR),
+            "--data-dir {}: directory {} does not exist. Create it first if a new chain is intended",
+            data_dir.display(),
+            parent.display()
+        );
+        eprintln!(
+            "No chain database at {}: creating a new one",
+            data_dir.display()
+        );
+    }
+    ChainStore::open(data_dir)
+}
+
 fn pool_key_path(data_dir: &std::path::Path) -> PathBuf {
     let mut p = data_dir.as_os_str().to_owned();
     p.push(".pool.key");
@@ -264,7 +294,7 @@ fn main() -> Result<()> {
             );
         }
         Commands::Verify { data_dir, limit } => {
-            let store = ChainStore::open(&data_dir)?;
+            let store = ChainStore::open_existing(&data_dir)?;
             let Some((tip_h, tip_hash, _)) = store.tip()? else {
                 println!("Chain is empty: nothing to verify.");
                 return Ok(());
@@ -515,7 +545,7 @@ fn main() -> Result<()> {
             vram_mb,
             network,
         } => {
-            let store = ChainStore::open(&data_dir)?;
+            let store = open_node_store(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let node_key =
                 load_or_create_key_at(&data_dir.with_extension("key"), miner_key.as_deref())?;
@@ -667,7 +697,7 @@ fn main() -> Result<()> {
             if let Some(bps) = pool_fee_bps {
                 anyhow::ensure!(bps <= 10_000, "pool fee must be at most 100% (10000 bps)");
             }
-            let store = ChainStore::open(&data_dir)?;
+            let store = open_node_store(&data_dir)?;
             let blobs = BlobStore::open(data_dir.with_extension("blobs"))?;
             let key = load_or_create_key_at(&pool_key_path(&data_dir), pool_key.as_deref())?;
             let pool_addr = key.address();
