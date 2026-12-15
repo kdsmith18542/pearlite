@@ -10,7 +10,9 @@ use tokio::net::{TcpListener, TcpStream};
 pub const MAX_PEERS: usize = 64;
 /// Inbound peers allowed, so the node can always dial out to its own peers.
 pub const MAX_INBOUND_PEERS: usize = 48;
-/// Inbound peers allowed from one IP address (loopback is exempt for devnets).
+/// Inbound peers allowed from one address (IPv6 is grouped by /64 so one
+/// subscriber cannot bypass the limit with an address inside its prefix;
+/// IPv4-mapped IPv6 counts as its IPv4 address; loopback is exempt for devnets).
 pub const MAX_INBOUND_PER_IP: usize = 4;
 /// Time a new peer has to send its `Hello`.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -339,9 +341,36 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     read_line_max(reader, MAX_P2P_LINE).await
 }
 
+/// Canonical spelling of a peer address for limits and bans: `::ffff:a.b.c.d`
+/// collapses to the same IPv4 address. Loopback spellings stay loopback.
+pub(crate) fn canonical_peer_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Key used by the per-address inbound limit. IPv6 addresses are grouped by
+/// their /64 prefix; loopback keeps its exact address so it stays exempt.
+pub(crate) fn peer_limit_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match canonical_peer_ip(ip) {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) if v6.is_loopback() => std::net::IpAddr::V6(v6),
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+    }
+}
+
 /// One connection's claim on a peer slot, released when dropped.
 pub(crate) struct PeerSlot {
     state: Arc<NodeState>,
+    /// Already normalised with [`peer_limit_key`], so Drop decrements the
+    /// exact map entry acquire incremented.
     inbound_ip: Option<std::net::IpAddr>,
 }
 
@@ -356,10 +385,13 @@ impl PeerSlot {
         if *total >= MAX_PEERS {
             return None;
         }
+        let limit_ip = inbound_ip.map(peer_limit_key);
         if let Some(ip) = inbound_ip {
-            if state.peer_scores.is_banned(ip) {
+            if state.peer_scores.is_banned(canonical_peer_ip(ip)) {
                 return None;
             }
+        }
+        if let Some(ip) = limit_ip {
             let mut inbound = state
                 .inbound_peers
                 .lock()
@@ -376,7 +408,7 @@ impl PeerSlot {
         *total += 1;
         Some(Self {
             state: Arc::clone(state),
-            inbound_ip,
+            inbound_ip: limit_ip,
         })
     }
 }
@@ -1371,6 +1403,67 @@ mod tests {
                 "{label}: connection must close"
             );
         }
+    }
+
+    #[test]
+    fn test_peer_limit_key_collapses_v4_mapped_and_groups_ipv6_by_64() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let mapped: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+        assert_eq!(
+            peer_limit_key(mapped),
+            "10.0.0.7".parse::<IpAddr>().unwrap()
+        );
+
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(peer_limit_key(a), peer_limit_key(b));
+        assert_ne!(peer_limit_key(a), peer_limit_key(other));
+        assert_eq!(
+            peer_limit_key(a),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 0))
+        );
+        // Loopback remains loopback and is never grouped with a wildcard prefix.
+        assert_eq!(
+            peer_limit_key("::1".parse().unwrap()),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            peer_limit_key("::ffff:127.0.0.1".parse().unwrap()),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_ipv6_peers_share_a_64_and_v4_mapped_peer_counts_as_v4() {
+        let (_dir, a) = node("v6slots");
+        let one: Vec<_> = (0..MAX_INBOUND_PER_IP)
+            .map(|i| {
+                let ip: std::net::IpAddr = format!("2001:db8:aa:bb::{i:x}").parse().unwrap();
+                PeerSlot::acquire(&a, Some(ip)).unwrap()
+            })
+            .collect();
+        // A different host in the same /64 is refused.
+        let same_prefix: std::net::IpAddr = "2001:db8:aa:bb:ffff::1".parse().unwrap();
+        assert!(PeerSlot::acquire(&a, Some(same_prefix)).is_none());
+        // A different /64 still has room.
+        let other_prefix: std::net::IpAddr = "2001:db8:aa:bc::1".parse().unwrap();
+        let other = PeerSlot::acquire(&a, Some(other_prefix)).expect("different /64");
+        drop(other);
+        drop(one);
+
+        let v4: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+        let mapped: std::net::IpAddr = "::ffff:10.0.0.9".parse().unwrap();
+        let held: Vec<_> = (0..MAX_INBOUND_PER_IP - 1)
+            .map(|_| PeerSlot::acquire(&a, Some(v4)).unwrap())
+            .collect();
+        let fourth = PeerSlot::acquire(&a, Some(v4)).expect("fourth IPv4 slot");
+        assert!(
+            PeerSlot::acquire(&a, Some(mapped)).is_none(),
+            "IPv4-mapped address must count against its IPv4 source"
+        );
+        drop(fourth);
+        drop(held);
     }
 
     /// Inbound peers cannot take every slot, and one address cannot take many.

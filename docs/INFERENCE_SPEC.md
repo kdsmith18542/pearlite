@@ -67,6 +67,11 @@ it cannot overflow. The shift is arithmetic and rounds toward negative infinity.
 The current format corresponds to `M = 1` and `S = 8`, but wraps instead of
 clamping.
 
+The reference helper `consensus::requantize_i32` implements this formula and is
+checked against an `i128` scalar reference by
+`test_requantize_matches_scalar_reference`. Committing `M` and `S` in a new
+payload version remains to be done.
+
 ### 4.2 Activation functions
 
 | Function | Definition |

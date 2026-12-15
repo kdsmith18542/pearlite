@@ -53,6 +53,38 @@ pub fn start_challenge_watcher(state: Arc<NodeState>, verifier_key: SigningKey) 
     });
 }
 
+/// Sign `tx` while leaving enough value in its single output for the node's
+/// relay fee floor (`MIN_RELAY_FEE_PER_BYTE` times the signed canonical size).
+/// Returns false when the input is too small to pay the fee. A transaction is
+/// re-signed because the fee changes the output amount covered by the digest.
+fn sign_challenge_with_relay_fee(
+    tx: &mut Transaction,
+    key: &SigningKey,
+    spent: &[TxOutput],
+    chain_id: &Hash,
+) -> bool {
+    let Some(full_amount) = tx.outputs.first().map(|o| o.amount) else {
+        return false;
+    };
+    let mut amount = full_amount;
+    for _ in 0..4 {
+        tx.outputs[0].amount = amount;
+        tx.sign_all(key, spent, chain_id);
+        let fee = (tx.canonical_size() as u64).saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+        let Some(next) = full_amount.checked_sub(fee) else {
+            return false;
+        };
+        if next == amount {
+            return next > 0;
+        }
+        if next == 0 {
+            return false;
+        }
+        amount = next;
+    }
+    false
+}
+
 /// Scan bonded block rewards for blocks whose full GEMM commitment is forged and
 /// return signed `BlockChallenge` txs. Heights already audited are skipped.
 pub fn detect_block_challenges(
@@ -110,8 +142,14 @@ pub fn detect_block_challenges(
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(verifier_key, std::slice::from_ref(&out), &utxos.chain_id);
-        challenges.push(challenge);
+        if sign_challenge_with_relay_fee(
+            &mut challenge,
+            verifier_key,
+            std::slice::from_ref(&out),
+            &utxos.chain_id,
+        ) {
+            challenges.push(challenge);
+        }
     }
     challenges
 }
@@ -220,8 +258,14 @@ pub fn detect_fraudulent_claims(
                 lock: OutputLock::PqcHash(verifier_addr),
             }],
         };
-        challenge.sign_all(verifier_key, &[out.clone(), bond_out], &utxos.chain_id);
-        challenges.push(challenge);
+        if sign_challenge_with_relay_fee(
+            &mut challenge,
+            verifier_key,
+            &[out.clone(), bond_out],
+            &utxos.chain_id,
+        ) {
+            challenges.push(challenge);
+        }
     }
     // Say why nothing is being challenged: a verifier without a spendable bond
     // used to sit silent while work went unreported.
@@ -497,7 +541,12 @@ mod tests {
             challenges[0].kind,
             TxKind::BlockChallenge { block_height } if block_height == 1
         ));
-        assert_eq!(challenges[0].outputs[0].amount, block_reward(1));
+        let block_challenge_fee =
+            challenges[0].canonical_size() as u64 * consensus::MIN_RELAY_FEE_PER_BYTE;
+        assert_eq!(
+            challenges[0].outputs[0].amount,
+            block_reward(1) - block_challenge_fee
+        );
         assert_eq!(
             challenges[0].outputs[0].lock,
             OutputLock::PqcHash(verifier_addr)
@@ -762,7 +811,11 @@ mod tests {
             })
             .unwrap()
             .amount;
-        assert_eq!(challenge.outputs[0].amount, claim_amount + bond_amount);
+        let challenge_fee = challenge.canonical_size() as u64 * consensus::MIN_RELAY_FEE_PER_BYTE;
+        assert_eq!(
+            challenge.outputs[0].amount,
+            claim_amount + bond_amount - challenge_fee
+        );
         assert_eq!(
             challenge.outputs[0].lock,
             OutputLock::PqcHash(verifier.address())
@@ -776,7 +829,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             utxos.balance_of(&verifier.address()),
-            claim_amount + bond_amount
+            claim_amount + bond_amount - challenge_fee
         );
         assert!(
             !utxos.entries.contains_key(&OutPoint {

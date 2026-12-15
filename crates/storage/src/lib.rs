@@ -54,6 +54,7 @@ const META_FULL_VERIFY: &str = "full_verify";
 const META_COINBASE_BOND: &str = "coinbase_bond_required";
 const META_SUPPLY: &str = "supply";
 const META_UTXO_COUNT: &str = "utxo_count";
+const META_JOB_PAYLOAD_BYTES: &str = "job_payload_bytes";
 
 pub struct ChainStore {
     db: Database,
@@ -443,6 +444,28 @@ impl ChainStore {
         Ok(out)
     }
 
+    /// Total serialized bytes currently held in the node-local job payload table.
+    /// The counter is updated atomically with each insert/remove; older databases
+    /// without the counter fall back to one scan of the table.
+    pub fn job_payload_total_bytes(&self) -> Result<u64> {
+        let r = self.db.begin_read()?;
+        let meta = r.open_table(META_TABLE)?;
+        if let Some(v) = meta.get(META_JOB_PAYLOAD_BYTES)? {
+            if let Ok(arr) = <[u8; 8]>::try_from(v.value()) {
+                return Ok(u64::from_le_bytes(arr));
+            }
+        }
+        let payloads = r.open_table(JOB_PAYLOADS_TABLE)?;
+        let mut total = 0u64;
+        for entry in payloads.iter()? {
+            let (_, v) = entry?;
+            total = total
+                .checked_add(v.value().len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("job payload byte total overflow"))?;
+        }
+        Ok(total)
+    }
+
     /// Persist a complete job payload on-chain (data availability for claim proofs).
     /// Returns the BLAKE3 blob hash of the serialized payload.
     pub fn put_job_payload(&self, payload: &ComputeJobPayload) -> Result<Hash> {
@@ -455,7 +478,34 @@ impl ChainStore {
         let w = self.db.begin_write()?;
         {
             let mut payloads = w.open_table(JOB_PAYLOADS_TABLE)?;
+            let old_len = payloads
+                .get(key.as_slice())?
+                .map(|v| v.value().len() as u64)
+                .unwrap_or(0);
+            let mut meta = w.open_table(META_TABLE)?;
+            let old_total = match meta.get(META_JOB_PAYLOAD_BYTES)? {
+                Some(v) => u64::from_le_bytes(
+                    v.value()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt job payload byte counter"))?,
+                ),
+                None => {
+                    let mut total = 0u64;
+                    for entry in payloads.iter()? {
+                        let (_, v) = entry?;
+                        total = total
+                            .checked_add(v.value().len() as u64)
+                            .ok_or_else(|| anyhow::anyhow!("job payload byte total overflow"))?;
+                    }
+                    total
+                }
+            };
+            let new_total = old_total
+                .checked_sub(old_len)
+                .and_then(|t| t.checked_add(bytes.len() as u64))
+                .ok_or_else(|| anyhow::anyhow!("job payload byte total overflow"))?;
             payloads.insert(key.as_slice(), bytes.as_slice())?;
+            meta.insert(META_JOB_PAYLOAD_BYTES, new_total.to_le_bytes().as_slice())?;
             let mut index = w.open_table(JOB_INDEX_TABLE)?;
             index.insert(key.as_slice(), &blob_hash)?;
         }
@@ -471,7 +521,31 @@ impl ChainStore {
         let w = self.db.begin_write()?;
         let blob = {
             let mut payloads = w.open_table(JOB_PAYLOADS_TABLE)?;
-            payloads.remove(key.as_slice())?;
+            let removed_len = payloads
+                .remove(key.as_slice())?
+                .map(|v| v.value().len() as u64)
+                .unwrap_or(0);
+            let mut meta = w.open_table(META_TABLE)?;
+            let old_total = match meta.get(META_JOB_PAYLOAD_BYTES)? {
+                Some(v) => u64::from_le_bytes(
+                    v.value()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("corrupt job payload byte counter"))?,
+                ),
+                None => {
+                    let mut total = 0u64;
+                    for entry in payloads.iter()? {
+                        let (_, v) = entry?;
+                        total = total
+                            .checked_add(v.value().len() as u64)
+                            .ok_or_else(|| anyhow::anyhow!("job payload byte total overflow"))?;
+                    }
+                    // The removed row is no longer in the table.
+                    total.saturating_add(removed_len)
+                }
+            };
+            let new_total = old_total.saturating_sub(removed_len);
+            meta.insert(META_JOB_PAYLOAD_BYTES, new_total.to_le_bytes().as_slice())?;
             let mut index = w.open_table(JOB_INDEX_TABLE)?;
             let removed = index.remove(key.as_slice())?.map(|v| *v.value());
             removed
@@ -4150,6 +4224,48 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+    #[test]
+    fn test_job_payload_byte_counter_tracks_insert_overwrite_and_remove() {
+        let path = std::env::temp_dir().join(format!(
+            "pearlite_payload_bytes_test_{}.redb",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ChainStore::open(&path).unwrap();
+        let payload = ComputeJobPayload {
+            dim: 4,
+            layers: 2,
+            weights_a: (0..16).map(|v| v as i8 - 8).collect(),
+            input_b: (0..16).map(|v| 8 - v as i8).collect(),
+        };
+        let size = bincode::serialize(&payload).unwrap().len() as u64;
+        assert_eq!(store.job_payload_total_bytes().unwrap(), 0);
+        store.put_job_payload(&payload).unwrap();
+        assert_eq!(store.job_payload_total_bytes().unwrap(), size);
+        // Re-putting the same payload replaces its row, not double-counts it.
+        store.put_job_payload(&payload).unwrap();
+        assert_eq!(store.job_payload_total_bytes().unwrap(), size);
+
+        let other = ComputeJobPayload {
+            dim: 2,
+            layers: 1,
+            weights_a: vec![1; 4],
+            input_b: vec![2; 4],
+        };
+        let other_size = bincode::serialize(&other).unwrap().len() as u64;
+        store.put_job_payload(&other).unwrap();
+        assert_eq!(store.job_payload_total_bytes().unwrap(), size + other_size);
+        store
+            .remove_job_payload(&payload.model_hash(), &payload.input_hash())
+            .unwrap();
+        assert_eq!(store.job_payload_total_bytes().unwrap(), other_size);
+        store
+            .remove_job_payload(&other.model_hash(), &other.input_hash())
+            .unwrap();
+        assert_eq!(store.job_payload_total_bytes().unwrap(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Accounting fails closed: a value that does not fit means the block or the
     /// index is already wrong, so it must be an error, not a saturated number.
     #[test]

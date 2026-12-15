@@ -194,6 +194,9 @@ extern "C" int pearlite_cuda_gemm_batch(const int8_t* a,
     const dim3 grid((n + BLOCK - 1) / BLOCK, (n + BLOCK - 1) / BLOCK, (unsigned)count);
     const dim3 block(16, 16);
     gemm_int8_kernel<<<grid, block, 0, s.stream>>>(s.a, s.b, s.c, n);
+    // Surface a launch error (including device loss) as a return code instead
+    // of letting it turn into a Rust-side panic; the caller falls back to CPU.
+    if (cudaGetLastError() != cudaSuccess) return -6;
     if (cudaMemcpyAsync(s.pc, s.c, need * sizeof(int32_t), cudaMemcpyDeviceToHost, s.stream) !=
         cudaSuccess)
         return -7;
@@ -518,6 +521,7 @@ extern "C" int pearlite_cuda_mine_batch(const uint8_t* seeds_host, int n, int co
     b3_out_hash_kernel<<<count, B3_OUT_CHUNKS, 0, cs.stream>>>(s.c, count, s.commit);
     b3_work_hash_kernel<<<count, 1, 0, cs.stream>>>(s.seeds, s.commit, count, s.work);
 
+    if (cudaGetLastError() != cudaSuccess) return -36;
     if (cudaStreamSynchronize(cs.stream) != cudaSuccess) return -32;
     if (cudaMemcpyAsync(commitments_out, s.commit, (size_t)count * 32, cudaMemcpyDeviceToHost,
                         cs.stream) != cudaSuccess)
@@ -532,6 +536,8 @@ extern "C" int pearlite_cuda_mine_batch(const uint8_t* seeds_host, int n, int co
 // Test hooks: expose the two hash kernels so the Rust tests can compare them
 // against the blake3 crate directly.
 extern "C" int pearlite_cuda_debug_xof(const uint8_t* seed, int n, uint8_t* out_host) {
+    // The XOF packing assumes whole u32 words and consensus shape.
+    if (n != 64 || n % 64 != 0) return -98;
     const size_t bytes = 2 * (size_t)n * (size_t)n;
     uint8_t* dev = nullptr;
     uint8_t* dseed = nullptr;

@@ -625,6 +625,18 @@ pub fn retarget_difficulty_target(
     out
 }
 
+/// Integer requantisation for the normative v2 tensor contract in
+/// `docs/INFERENCE_SPEC.md` section 1:
+/// `y = clamp((acc * M) >> S, -128, 127)`, with an `i64` intermediate and an
+/// arithmetic (round-toward-negative-infinity) shift. The current v1 job
+/// runner keeps its `(acc >> 8) as i8` truncation until a payload version
+/// commits `M` and `S`.
+pub fn requantize_i32(acc: i32, m: u32, s: u8) -> i8 {
+    assert!(s <= 31, "requantisation shift {s} outside 0..=31");
+    let product = (acc as i64) * (m as i64);
+    (product >> s).clamp(i8::MIN as i64, i8::MAX as i64) as i8
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobExecution {
     pub output_hash: Hash,
@@ -1031,6 +1043,48 @@ mod tests {
         let working_set = n * n * 2 // two INT8 matrices
             + n * n * 4; // INT32 output
         assert!(working_set <= MAX_MINING_WORKING_SET_BYTES);
+    }
+
+    /// Property check for the integer-only requantisation in INFERENCE_SPEC
+    /// section 1: random `(acc, M, S)` triples must match a scalar reference
+    /// computed in `i128` with the same floor shift and clamp. No floating point.
+    #[test]
+    fn test_requantize_matches_scalar_reference() {
+        let scalar_reference = |acc: i32, m: u32, s: u8| -> i8 {
+            let product = acc as i128 * m as i128;
+            let shifted = product >> s;
+            shifted.clamp(i8::MIN as i128, i8::MAX as i128) as i8
+        };
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let r = next();
+            let acc = (r as i32).wrapping_mul(0x9e37_79b1_u32 as i32);
+            let m = (next() as u32).max(1);
+            let s = (next() % 32) as u8;
+            assert_eq!(
+                requantize_i32(acc, m, s),
+                scalar_reference(acc, m, s),
+                "acc={acc} m={m} s={s}"
+            );
+        }
+        // Extremes exercise the i64 product and both clamp directions.
+        for (acc, m, s) in [
+            (i32::MIN, u32::MAX, 31),
+            (i32::MAX, u32::MAX, 31),
+            (i32::MIN, 1, 0),
+            (i32::MAX, 1, 0),
+            (-1, 1, 8),
+            (-128, 1, 0),
+            (127, 1, 0),
+        ] {
+            assert_eq!(requantize_i32(acc, m, s), scalar_reference(acc, m, s));
+        }
     }
 
     #[test]

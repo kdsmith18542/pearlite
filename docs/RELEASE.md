@@ -30,7 +30,22 @@ Upload the binaries, `SHA256SUMS` and `RELEASE.txt` to the release page. To
 reproduce a build, use the commit, Rust version and target listed in
 `RELEASE.txt`.
 
-## 3. CUDA builds
+## 3. Reproducibility
+
+- `Cargo.lock` is tracked and every Cargo command uses `--locked`; dependency
+  metadata is read with `cargo metadata --locked --no-deps`.
+- `rust-toolchain.toml` pins Rust 1.100.1 with `rustfmt` and `clippy`.
+- `scripts/release.sh` sets `SOURCE_DATE_EPOCH` from the commit (or the caller),
+  disables incremental compilation, and applies `--remap-path-prefix` for the
+  checkout and Cargo home. `RELEASE.txt` also records the epoch, Cargo version
+  and selected `node` package version.
+- `OUT` is validated before `rm -rf --`: empty, parent/root and repository-root
+  targets are refused.
+- `.github/workflows/release.yml` runs the same script on a manual or tag
+  dispatch, verifies `SHA256SUMS`, uploads `dist/` and emits a SLSA build
+  provenance attestation for both binaries.
+
+## 4. CUDA builds
 
 The script builds the default backend, which needs no CUDA toolkit. To build with
 CUDA:

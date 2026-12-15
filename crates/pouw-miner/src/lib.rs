@@ -312,6 +312,12 @@ impl ComputeBackend {
     /// a winning item with the CPU reference before submitting it.
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     pub fn mine_batch_hashes(&self, seeds: &[Hash], dim: u32) -> Option<(Vec<Hash>, Vec<Hash>)> {
+        // The GPU XOF kernels pack 4 bytes per u32 and assume the consensus
+        // 64x64 shape (dim % 64 == 0). Refuse any other shape before touching a
+        // backend so a caller cannot ask a kernel to write past its buffers.
+        if dim != consensus::POUW_MATRIX_DIM {
+            return None;
+        }
         match self {
             Self::Wgpu(gpu) => Self::wgpu_mine_batch(gpu, seeds, dim),
             #[cfg(feature = "cuda")]
@@ -354,17 +360,12 @@ impl ComputeBackend {
         match self {
             Self::Wgpu(gpu) => Self::wgpu_gemm(gpu, a, b, dim, count),
             #[cfg(feature = "cuda")]
-            Self::Cuda => cuda::gemm_batch(a, b, dim, count),
-            Self::CpuFallback => {
-                let mat = (dim as usize) * (dim as usize);
-                let mut out = Vec::with_capacity(mat * count);
-                for i in 0..count {
-                    let start = i * mat;
-                    let one = gemm_cpu(&a[start..start + mat], &b[start..start + mat], dim);
-                    out.extend_from_slice(&one);
-                }
-                out
-            }
+            Self::Cuda => cuda::gemm_batch(a, b, dim, count).unwrap_or_else(|| {
+                // A lost device or failed launch must degrade to the CPU
+                // reference instead of panicking the mining process (S23).
+                cpu_gemm_batch(a, b, dim, count)
+            }),
+            Self::CpuFallback => cpu_gemm_batch(a, b, dim, count),
         }
     }
 
@@ -703,13 +704,35 @@ impl ComputeBackend {
     }
 }
 
+fn cpu_gemm_batch(a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
+    let mat = (dim as usize) * (dim as usize);
+    let mut out = Vec::with_capacity(mat * count);
+    for i in 0..count {
+        let start = i * mat;
+        let one = gemm_cpu(&a[start..start + mat], &b[start..start + mat], dim);
+        out.extend_from_slice(&one);
+    }
+    out
+}
+
 #[cfg(feature = "cuda")]
 mod cuda {
     use crate::Hash;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Set on the first CUDA failure (device loss, failed allocation, launch
+    /// error). The backend then takes the CPU fallback path for the rest of
+    /// the process instead of aborting or retrying a dead device forever.
+    static CUDA_DISABLED: AtomicBool = AtomicBool::new(false);
+
+    fn disable(reason: &str) {
+        if !CUDA_DISABLED.swap(true, Ordering::Relaxed) {
+            eprintln!("mining: CUDA backend failed ({reason}); continuing on the CPU path");
+        }
+    }
 
     extern "C" {
         fn pearlite_cuda_available() -> i32;
-        fn pearlite_cuda_gemm(a: *const i8, b: *const i8, c: *mut i32, n: i32) -> i32;
         fn pearlite_cuda_gemm_batch(
             a: *const i8,
             b: *const i8,
@@ -727,11 +750,14 @@ mod cuda {
     }
 
     pub fn available() -> bool {
-        unsafe { pearlite_cuda_available() == 1 }
+        !CUDA_DISABLED.load(Ordering::Relaxed) && unsafe { pearlite_cuda_available() == 1 }
     }
 
     /// Matrix XOF + GEMM + output/work hashes for a whole batch of seeds.
     pub fn mine_batch(seeds: &[Hash], dim: u32) -> Option<(Vec<Hash>, Vec<Hash>)> {
+        if CUDA_DISABLED.load(Ordering::Relaxed) || dim != consensus::POUW_MATRIX_DIM {
+            return None;
+        }
         let count = seeds.len();
         let mut flat = Vec::with_capacity(count * 32);
         for s in seeds {
@@ -749,6 +775,7 @@ mod cuda {
             )
         };
         if rc != 0 {
+            disable(&format!("mining batch returned code {rc}"));
             return None;
         }
         let to_hashes = |bytes: &[u8]| -> Vec<Hash> {
@@ -763,15 +790,12 @@ mod cuda {
         Some((to_hashes(&commit), to_hashes(&work)))
     }
 
-    pub fn gemm(a: &[i8], b: &[i8], dim: u32) -> Vec<i32> {
-        let n = dim as usize;
-        let mut c = vec![0i32; n * n];
-        let rc = unsafe { pearlite_cuda_gemm(a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), dim as i32) };
-        assert_eq!(rc, 0, "CUDA INT8 GEMM failed with code {rc}");
-        c
-    }
-
-    pub fn gemm_batch(a: &[i8], b: &[i8], dim: u32, count: usize) -> Vec<i32> {
+    /// Returns `None` after disabling the CUDA path on any runtime error
+    /// (including device loss) so the caller can fall back to the CPU.
+    pub fn gemm_batch(a: &[i8], b: &[i8], dim: u32, count: usize) -> Option<Vec<i32>> {
+        if CUDA_DISABLED.load(Ordering::Relaxed) {
+            return None;
+        }
         let n = dim as usize;
         let mut c = vec![0i32; n * n * count];
         let rc = unsafe {
@@ -783,8 +807,11 @@ mod cuda {
                 count as i32,
             )
         };
-        assert_eq!(rc, 0, "CUDA INT8 GEMM batch failed with code {rc}");
-        c
+        if rc != 0 {
+            disable(&format!("GEMM batch returned code {rc}"));
+            return None;
+        }
+        Some(c)
     }
 }
 
@@ -967,7 +994,6 @@ pub fn mine_header_until(
             backend.mine_batch_hashes(&seeds, matrix_dim)
         };
         if let Some((commitments, work_hashes)) = gpu_batch {
-            MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
             let mut mismatch = false;
             for i in 0..batch {
                 if work_hashes[i] <= accept {
@@ -997,6 +1023,7 @@ pub fn mine_header_until(
                             value: c[(row as usize) * n + (col as usize)],
                         })
                         .collect();
+                    MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
                     return Some(BlockHeader {
                         height,
                         prev_hash,
@@ -1015,10 +1042,12 @@ pub fn mine_header_until(
                 }
             }
             if !mismatch {
+                MINE_ATTEMPTS.fetch_add(batch as u64, Ordering::Relaxed);
                 nonce = nonce.wrapping_add(batch as u64);
                 continue;
             }
-            // Redo this batch on the CPU path below.
+            // The GPU batch is discarded and this same batch is recomputed on
+            // the CPU path below, so count it only there (once per attempt).
         }
 
         // CPU reference path (backends without a GPU mining pipeline).
@@ -1205,6 +1234,25 @@ mod tests {
             err.contains("commitment mismatch"),
             "full verification must catch it, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_gpu_mining_batch_requires_consensus_dimension() {
+        let backend = ComputeBackend::new_auto();
+        let seed = [7u8; 32];
+        for dim in [
+            1u32,
+            32,
+            consensus::POUW_MATRIX_DIM - 1,
+            consensus::POUW_MATRIX_DIM + 1,
+        ] {
+            assert!(
+                backend
+                    .mine_batch_hashes(std::slice::from_ref(&seed), dim)
+                    .is_none(),
+                "non-consensus dimension {dim} must be refused"
+            );
+        }
     }
 
     #[test]

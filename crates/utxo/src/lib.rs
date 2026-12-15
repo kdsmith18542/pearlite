@@ -1829,7 +1829,7 @@ mod tests {
         assert!(err.contains("ML-DSA"), "unexpected error: {err}");
 
         // Legacy Ed25519 outputs are refused from the sunset height (1) onward.
-        let legacy = Ed25519SigningKey::generate(&mut rand::rngs::OsRng);
+        let legacy = Ed25519SigningKey::from_bytes(&[9u8; 32]);
         let legacy_cb = Transaction {
             kind: TxKind::Coinbase { height: 2 },
             inputs: vec![],

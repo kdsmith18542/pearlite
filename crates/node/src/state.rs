@@ -145,6 +145,18 @@ pub const MEMPOOL_BATCH_BYTES: usize = 2 * 1024 * 1024;
 pub const MEMPOOL_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Maximum distinct job payloads retained on disk.
 pub const MAX_JOB_PAYLOADS: usize = 10_000;
+/// Byte quota for serialized job payloads in redb (the blob store holds the
+/// same bytes, so this bounds both copies). At MAX_JOB_DIM a payload is about
+/// 8.2 KiB, so the old 10,000-entry cap alone allowed ~80 MiB.
+pub const MAX_JOB_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn check_payload_quota(total: u64, incoming: u64, limit: u64) -> Result<()> {
+    anyhow::ensure!(
+        total.checked_add(incoming).is_some_and(|v| v <= limit),
+        "job payload registry is full ({limit} bytes with open escrows)"
+    );
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 struct MempoolMeta {
@@ -550,16 +562,13 @@ impl NodeState {
         // `apply_tx_with_fraud` only mutates the set after every check passes.
         let outcome = view.apply_tx_with_fraud(&tx, height, 0, fraud)?;
         let paid = outcome.fee.saturating_add(outcome.burned);
-        let is_fraud_proof = matches!(
-            tx.kind,
-            TxKind::Challenge { .. } | TxKind::BlockChallenge { .. }
-        );
-        if !is_fraud_proof {
-            let min_fee = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
-            if paid < min_fee {
-                undo_view_apply(view, &tx, txid, restored);
-                anyhow::bail!("relay fee {paid} below {min_fee} (1 nacre/byte)");
-            }
+        // Fraud proofs pay the same relay floor as any other transaction:
+        // exempting them let a verified-but-useless challenge spam every
+        // template for free. The watcher deducts this fee from its payout.
+        let min_fee = size.saturating_mul(consensus::MIN_RELAY_FEE_PER_BYTE);
+        if paid < min_fee {
+            undo_view_apply(view, &tx, txid, restored);
+            anyhow::bail!("relay fee {paid} below {min_fee} (1 nacre/byte)");
         }
 
         let mut meta = self.mempool_meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -1085,6 +1094,13 @@ impl NodeState {
         // otherwise pruning looks up a hash that was never stored and every
         // payload leaks in the blob directory forever.
         let bytes = bincode::serialize(&payload)?;
+        let incoming = bytes.len() as u64;
+        let total = self.store.job_payload_total_bytes()?;
+        if check_payload_quota(total, incoming, MAX_JOB_PAYLOAD_BYTES).is_err() {
+            self.prune_job_payloads()?;
+            let total = self.store.job_payload_total_bytes()?;
+            check_payload_quota(total, incoming, MAX_JOB_PAYLOAD_BYTES)?;
+        }
         // Keep the content-addressed blob for large model distribution, and the
         // redb copy so consensus can prove claims without the blob directory.
         let _ = self.blobs.put(&bytes)?;
@@ -1295,6 +1311,7 @@ impl PeerScores {
         reason: &str,
         now: std::time::Instant,
     ) -> bool {
+        let ip = crate::p2p::canonical_peer_ip(ip);
         if ip.is_loopback() {
             return false;
         }
@@ -1339,6 +1356,7 @@ impl PeerScores {
     }
 
     fn is_banned_at(&self, ip: std::net::IpAddr, now: std::time::Instant) -> bool {
+        let ip = crate::p2p::canonical_peer_ip(ip);
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&ip)
             .and_then(|s| s.banned_until)
@@ -1717,5 +1735,26 @@ mod tests {
         assert_eq!(state.mempool_bytes(), 0, "nothing may enter the pool");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_job_payload_byte_quota_bounds_the_registry() {
+        // A max-shape payload (64x64 * 2 bytes + bincode overhead) fits well
+        // within the quota, while two such payloads exceed a one-payload limit.
+        let max_payload = ComputeJobPayload {
+            dim: utxo::MAX_JOB_DIM,
+            layers: utxo::MAX_JOB_LAYERS,
+            weights_a: vec![0; (utxo::MAX_JOB_DIM * utxo::MAX_JOB_DIM) as usize],
+            input_b: vec![0; (utxo::MAX_JOB_DIM * utxo::MAX_JOB_DIM) as usize],
+        };
+        let size = bincode::serialize(&max_payload).unwrap().len() as u64;
+        assert!(
+            (8_000..9_000).contains(&size),
+            "max payload is {size} bytes"
+        );
+        assert!(MAX_JOB_PAYLOAD_BYTES >= size);
+        check_payload_quota(0, size, size).unwrap();
+        assert!(check_payload_quota(size, 1, size).is_err());
+        assert!(check_payload_quota(u64::MAX, 1, MAX_JOB_PAYLOAD_BYTES).is_err());
     }
 }
