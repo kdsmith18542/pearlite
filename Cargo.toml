@@ -16,13 +16,16 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
+# Signature verification is a consensus rule, so the version is exact.
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
 bincode = "1.3"
 blake3 = "1.5"
 bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core", "serde"] }
 hex = "0.4"
-ml-dsa = { version = "0.1.3", features = ["getrandom", "zeroize"] }
+libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["std", "mldsa44"] }
+ml-dsa = "=0.1.3"
 pollster = "0.3"
 primitive-types = { version = "0.12", default-features = false, features = ["std"] }
 rand = "0.8"

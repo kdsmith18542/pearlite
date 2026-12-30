@@ -64,10 +64,12 @@ fn example_key_spends_a_pqc_output() {
     };
     tx.sign_all(&key, std::slice::from_ref(&spent), &TEST_CHAIN);
     assert_eq!(tx.inputs[0].signature.len(), ML_DSA_44_SIGNATURE_BYTES);
-    // Signing is deterministic: the same transaction always gets the same txid.
+    // Signing is randomized: a second signature is also valid, but the txid
+    // covers it and changes. Resending must reuse the signed transaction.
     let mut again = tx.clone();
     again.sign_all(&key, std::slice::from_ref(&spent), &TEST_CHAIN);
-    assert_eq!(again.txid(), tx.txid());
+    assert_ne!(again.txid(), tx.txid());
+    assert_eq!(utxos.clone().apply_tx(&again, 10, 0).unwrap(), 10_000);
 
     // Any change to a signature byte is rejected.
     let mut forged = tx.clone();

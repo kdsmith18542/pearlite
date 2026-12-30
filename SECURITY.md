@@ -1,8 +1,7 @@
 # Security Policy
 
 Pearlite is pre-launch and has not been audited. Do not use it to hold value.
-Its post-quantum signatures use the `ml-dsa` crate, whose maintainers state that
-it has not been independently audited either.
+Its post-quantum signatures use AWS-LC through the `aws-lc-rs` crate.
 
 ## Reporting a vulnerability
 

@@ -18,7 +18,7 @@ locked dependencies, and writes:
 | `dist/RELEASE.txt` | Version, commit, date, Rust version and target |
 
 The script replaces the `dist/` directory on every run. It needs Python 3 in
-addition to the Rust toolchain.
+addition to the build tools listed in the [README](../README.md#quickstart).
 
 ## 2. Verify and publish
 

@@ -16,7 +16,8 @@ cargo build -j 8 --release
 ./target/release/pearlite-wallet
 ```
 
-On Debian or Ubuntu, install the GTK 3 development headers (`libgtk-3-dev`) for the
+You need the build tools listed in the [main README](../../README.md#quickstart). On
+Debian or Ubuntu, also install the GTK 3 development headers (`libgtk-3-dev`) for the
 file dialogs. The window also needs the usual X11 or Wayland and OpenGL libraries.
 
 Run the tests, which need no network or node, with `cargo test -j 8`.

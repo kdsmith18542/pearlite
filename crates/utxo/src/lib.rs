@@ -1,14 +1,13 @@
 use anyhow::{bail, ensure, Result};
+use aws_lc_rs::signature::{
+    KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_44, ML_DSA_44_SIGNING,
+};
 use ed25519_dalek::{
     Signature as Ed25519Signature, SigningKey as Ed25519SigningKey, Verifier, VerifyingKey,
 };
-use ml_dsa::{
-    EncodedVerifyingKey, Generate, Keypair, MlDsa44, Signature as MlDsaSignature, Signer,
-    SigningKey as MlDsaSigningKey, Verifier as MlDsaVerifier, VerifyingKey as MlDsaVerifyingKey,
-};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub type Hash = [u8; 32];
 
@@ -114,25 +113,28 @@ pub enum SigType {
 }
 
 /// A Pearlite signing key. The 32-byte key file format is the ML-DSA seed.
+///
+/// AWS-LC holds the seed and the expanded key, and wipes both when the last
+/// clone is dropped.
 #[derive(Clone)]
 pub struct SigningKey {
-    inner: MlDsaSigningKey<MlDsa44>,
+    inner: PqdsaKeyPair,
 }
 
 impl SigningKey {
+    /// A new key from the operating system's random source.
     pub fn generate() -> Self {
         Self {
-            inner: MlDsaSigningKey::<MlDsa44>::generate(),
+            inner: PqdsaKeyPair::generate(&ML_DSA_44_SIGNING)
+                .expect("ML-DSA-44 key generation failed"),
         }
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let mut copy = *seed;
-        let key = MlDsaSigningKey::<MlDsa44>::from_seed(&ml_dsa::Seed::from(copy));
-        // The dependency zeroizes its own seed copy; this one is dropped here, so
-        // wipe it rather than leaving the FIPS 204 seed on the stack.
-        copy.zeroize();
-        Self { inner: key }
+        Self {
+            inner: PqdsaKeyPair::from_seed(&ML_DSA_44_SIGNING, seed)
+                .expect("every 32-byte seed is a valid ML-DSA-44 key"),
+        }
     }
 
     /// The 32-byte seed, for writing a key file.
@@ -140,8 +142,12 @@ impl SigningKey {
     /// The returned array is an ordinary copy: prefer [`SigningKey::to_seed_zeroizing`]
     /// when the caller only needs it briefly, and zeroize it otherwise.
     pub fn to_seed(&self) -> [u8; 32] {
+        let seed = self
+            .inner
+            .seed()
+            .expect("keys built by this type keep their seed");
         let mut out = [0u8; 32];
-        out.copy_from_slice(self.inner.to_seed().as_slice());
+        out.copy_from_slice(seed.as_ref());
         out
     }
 
@@ -151,16 +157,47 @@ impl SigningKey {
     }
 
     pub fn public_key(&self) -> Vec<u8> {
-        self.inner.verifying_key().encode().as_slice().to_vec()
+        self.inner.public_key().as_ref().to_vec()
     }
 
     pub fn address(&self) -> Hash {
         pubkey_hash(&self.public_key())
     }
 
+    /// Sign `digest` with ML-DSA-44 and an empty context string.
+    ///
+    /// Signing is randomized (the FIPS 204 default), so signing the same digest
+    /// twice gives two different valid signatures. The txid covers the
+    /// signature: to send a transaction again, resend the signed transaction
+    /// instead of signing a new copy.
     pub fn sign(&self, digest: &Hash) -> Vec<u8> {
-        self.inner.sign(digest).encode().as_slice().to_vec()
+        let mut signature = vec![0u8; ML_DSA_44_SIGNATURE_BYTES];
+        self.inner
+            .sign(digest, &mut signature)
+            .expect("ML-DSA-44 signing failed");
+        signature
     }
+}
+
+/// Verify an ML-DSA-44 signature over `message` with an empty context string.
+///
+/// This is a consensus rule: every node must accept exactly the same encodings.
+/// Raw keys and signatures of any other length are rejected, and so are
+/// non-canonical hint encodings, which would let a third party change a txid.
+pub fn verify_ml_dsa_44(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
+    ensure!(
+        public_key.len() == ML_DSA_44_PUBKEY_BYTES,
+        "invalid ML-DSA-44 public key length {}",
+        public_key.len()
+    );
+    ensure!(
+        signature.len() == ML_DSA_44_SIGNATURE_BYTES,
+        "invalid ML-DSA-44 signature length {}",
+        signature.len()
+    );
+    UnparsedPublicKey::new(&ML_DSA_44, public_key)
+        .verify(message, signature)
+        .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 signature"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1093,25 +1130,7 @@ fn verify_sig(input: &TxInput, digest: &Hash, block_height: u64) -> Result<()> {
             let sig = Ed25519Signature::from_bytes(&sig_arr);
             vk.verify(digest, &sig)?;
         }
-        SigType::MlDsa44 => {
-            ensure!(
-                input.pubkey.len() == ML_DSA_44_PUBKEY_BYTES,
-                "invalid ML-DSA-44 public key length {}",
-                input.pubkey.len()
-            );
-            ensure!(
-                input.signature.len() == ML_DSA_44_SIGNATURE_BYTES,
-                "invalid ML-DSA-44 signature length {}",
-                input.signature.len()
-            );
-            let pk_enc = EncodedVerifyingKey::<MlDsa44>::try_from(input.pubkey.as_slice())
-                .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 public key encoding"))?;
-            let vk = MlDsaVerifyingKey::<MlDsa44>::decode(&pk_enc);
-            let sig = MlDsaSignature::<MlDsa44>::try_from(input.signature.as_slice())
-                .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 signature encoding"))?;
-            vk.verify(digest, &sig)
-                .map_err(|_| anyhow::anyhow!("invalid ML-DSA-44 signature"))?;
-        }
+        SigType::MlDsa44 => verify_ml_dsa_44(&input.pubkey, digest, &input.signature)?,
     }
     Ok(())
 }

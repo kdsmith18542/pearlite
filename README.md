@@ -26,7 +26,19 @@ GPU proof of work plus a verifiable INT8 compute marketplace.
 
 ## Quickstart
 
-You need a stable Rust toolchain. The miner uses a Vulkan, Metal or DX12 GPU when
+You need a stable Rust toolchain and a C compiler, which builds the AWS-LC
+cryptography library:
+
+| Platform | Install |
+| :--- | :--- |
+| Debian or Ubuntu | `sudo apt-get install build-essential` |
+| macOS | `xcode-select --install` |
+| Windows | Visual Studio Build Tools with the C++ workload, and [NASM](https://www.nasm.us/) on the `PATH` |
+
+On Windows x86-64 you can skip NASM by setting `AWS_LC_SYS_PREBUILT_NASM=1`, which
+uses the assembled objects shipped with the library. CMake is not needed.
+
+The miner uses a Vulkan, Metal or DX12 GPU when
 one is available and falls back to the CPU otherwise.
 
 ### Build and test

@@ -1,0 +1,5 @@
+[env]
+# Always build the AWS-LC source that Cargo.lock pins. By default the build links
+# a system-installed AWS-LC if it finds one, and signature verification is a
+# consensus rule that must be the same on every node.
+AWS_LC_SYS_USE_SYSTEM = "0"

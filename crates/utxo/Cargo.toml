@@ -6,12 +6,16 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
-ml-dsa.workspace = true
 zeroize = "1"
 serde.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
 hex.workspace = true
+# Independent ML-DSA implementations, used only to cross-check aws-lc-rs.
+libcrux-ml-dsa.workspace = true
+ml-dsa.workspace = true
+serde_json.workspace = true
