@@ -335,202 +335,7 @@ fn main() -> Result<()> {
             );
         }
         Commands::Devnet { blocks } => {
-            println!("=== Starting Local PoUW Devnet ===");
-            println!("Compute Backend: {}", backend.description());
-
-            let miner_key = SigningKey::generate();
-            let buyer_key = SigningKey::generate();
-            let miner_addr = miner_key.address();
-            let buyer_addr = buyer_key.address();
-
-            // Devnet follows the same LWMA retarget rule as a real node.
-            let mut headers: Vec<consensus::BlockHeader> = Vec::new();
-
-            // Devnet is a self-contained demo, but the signing digest must still
-            // commit to a real chain id rather than the all-zero placeholder.
-            let mut utxos = UtxoSet::for_chain(
-                crate::state::genesis_block(Network::Devnet)
-                    .header
-                    .block_hash(),
-            );
-            let mut prev_hash = [0u8; 32];
-            let mut buyer_utxo: Option<OutPoint> = None;
-            let mut escrow_utxo: Option<(OutPoint, [u8; 32])> = None;
-
-            for height in 1..=blocks {
-                let reward = block_reward(height);
-                let mut txs = Vec::new();
-                let mut mode = PouwMode::FallbackGemm;
-
-                if height == 1 {
-                    // Split block 1 coinbase to fund buyer & miner for the demo
-                    let cb = Transaction {
-                        kind: TxKind::Coinbase { height },
-                        inputs: vec![],
-                        outputs: vec![
-                            TxOutput {
-                                amount: reward / 2,
-                                lock: OutputLock::PqcHash(miner_addr),
-                            },
-                            TxOutput {
-                                amount: reward - reward / 2,
-                                lock: OutputLock::PqcHash(buyer_addr),
-                            },
-                        ],
-                    };
-                    buyer_utxo = Some(OutPoint {
-                        txid: cb.txid(),
-                        vout: 1,
-                    });
-                    txs.push(cb);
-                } else if height == 2 {
-                    let cb = Transaction {
-                        kind: TxKind::Coinbase { height },
-                        inputs: vec![],
-                        outputs: vec![TxOutput {
-                            amount: reward,
-                            lock: OutputLock::PqcHash(miner_addr),
-                        }],
-                    };
-                    txs.push(cb);
-
-                    if let Some(prev_out) = buyer_utxo.take() {
-                        let available = utxos.entries[&prev_out].amount;
-                        let job_fee = (available / 2).max(1);
-                        let mut escrow_tx = Transaction {
-                            kind: TxKind::JobEscrow,
-                            inputs: vec![TxInput {
-                                prev_out,
-                                sig_type: utxo::SigType::MlDsa44,
-                                pubkey: Vec::new(),
-                                signature: vec![],
-                            }],
-                            outputs: vec![
-                                TxOutput {
-                                    amount: job_fee,
-                                    lock: OutputLock::JobEscrow {
-                                        model_hash: [0xaa; 32],
-                                        input_hash: [0xbb; 32],
-                                        work_units: 50_000,
-                                        expiry_height: height + 50,
-                                        buyer_pubkey_hash: buyer_addr,
-                                        min_vram_mb: DEFAULT_MIN_VRAM_MB,
-                                    },
-                                },
-                                TxOutput {
-                                    amount: available.saturating_sub(job_fee + 1000),
-                                    lock: OutputLock::PqcHash(buyer_addr),
-                                },
-                            ],
-                        };
-                        let spent = utxos
-                            .spent_outputs(&escrow_tx)
-                            .map_err(|e| anyhow::anyhow!("devnet escrow missing input: {e}"))?;
-                        escrow_tx.sign_all(&buyer_key, &spent, &utxos.chain_id);
-                        escrow_utxo = Some((
-                            OutPoint {
-                                txid: escrow_tx.txid(),
-                                vout: 0,
-                            },
-                            escrow_tx.txid(),
-                        ));
-                        txs.push(escrow_tx);
-                    }
-                } else {
-                    let cb = Transaction {
-                        kind: TxKind::Coinbase { height },
-                        inputs: vec![],
-                        outputs: vec![TxOutput {
-                            amount: reward,
-                            lock: OutputLock::PqcHash(miner_addr),
-                        }],
-                    };
-                    txs.push(cb);
-
-                    if let Some((prev_out, job_txid)) = escrow_utxo.take() {
-                        let amount = utxos.entries[&prev_out].amount;
-                        let out_hash = *blake3::hash(b"verified_ai_inference_output").as_bytes();
-                        let mut claim_tx = Transaction {
-                            kind: TxKind::JobClaim {
-                                output_hash: out_hash,
-                                layer_roots: vec![out_hash],
-                                payload: utxo::ComputeJobPayload {
-                                    dim: 1,
-                                    layers: 1,
-                                    weights_a: vec![1],
-                                    input_b: vec![1],
-                                },
-                            },
-                            inputs: vec![TxInput {
-                                prev_out,
-                                sig_type: utxo::SigType::MlDsa44,
-                                pubkey: Vec::new(),
-                                signature: vec![],
-                            }],
-                            outputs: vec![TxOutput {
-                                amount: amount.saturating_sub(amount.saturating_mul(500) / 10_000),
-                                lock: OutputLock::ChallengeLocked {
-                                    miner_pubkey_hash: miner_addr,
-                                    unlock_height: height + CHALLENGE_WINDOW,
-                                    job_txid,
-                                    claimed_output_hash: out_hash,
-                                },
-                            }],
-                        };
-                        let spent = utxos
-                            .spent_outputs(&claim_tx)
-                            .map_err(|e| anyhow::anyhow!("devnet claim missing input: {e}"))?;
-                        claim_tx.sign_all(&miner_key, &spent, &utxos.chain_id);
-                        mode = PouwMode::PaidJob {
-                            job_txid,
-                            output_hash: out_hash,
-                        };
-                        txs.push(claim_tx);
-                    }
-                }
-
-                let merkle_root = compute_merkle_root(&txs);
-                let target = retarget_difficulty_target(&headers, TARGET_BLOCK_TIME_SECS);
-                let header = mine_header(
-                    &backend,
-                    MineParams {
-                        height,
-                        prev_hash,
-                        merkle_root,
-                        timestamp: now_secs(),
-                        difficulty_target: target,
-                        mode: mode.clone(),
-                        matrix_dim: POUW_MATRIX_DIM,
-                        accept_target: None,
-                        nonce_start: 0,
-                    },
-                );
-                let block = Block { header, txs };
-
-                // Full node verification
-                verify_pouw_certificate(&block.header)?;
-                let mut total_fees = 0u64;
-                for (idx, tx) in block.txs.iter().enumerate() {
-                    let max_cb = if idx == 0 { reward + total_fees } else { 0 };
-                    total_fees += utxos.apply_tx(tx, height, max_cb)?;
-                }
-
-                prev_hash = block.header.block_hash();
-                headers.push(block.header.clone());
-                println!(
-                    "Block #{height} | hash={}.. | nonce={} | txs={} | mode={:?}",
-                    hex::encode(&prev_hash[..6]),
-                    block.header.nonce,
-                    block.txs.len(),
-                    mode
-                );
-            }
-
-            println!(
-                "Devnet complete! Miner balance: {} | Buyer balance: {}",
-                utxos.balance_of(&miner_addr),
-                utxos.balance_of(&buyer_addr)
-            );
+            run_devnet(&backend, blocks)?;
         }
         Commands::Run {
             data_dir,
@@ -798,4 +603,262 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Mine `blocks` in-memory blocks that show a coinbase, a paid job (escrow in
+/// block 2, claim in block 3) and fallback GEMM blocks. Returns the blocks and the
+/// final UTXO set.
+fn run_devnet(backend: &ComputeBackend, blocks: u64) -> Result<(Vec<Block>, UtxoSet)> {
+    println!("=== Starting Local PoUW Devnet ===");
+    println!("Compute Backend: {}", backend.description());
+
+    let miner_key = SigningKey::generate();
+    let buyer_key = SigningKey::generate();
+    let miner_addr = miner_key.address();
+    let buyer_addr = buyer_key.address();
+
+    // Devnet follows the same LWMA retarget rule as a real node.
+    let mut headers: Vec<consensus::BlockHeader> = Vec::new();
+
+    // Devnet is a self-contained demo, but the signing digest must still
+    // commit to a real chain id rather than the all-zero placeholder.
+    let mut utxos = UtxoSet::for_chain(
+        crate::state::genesis_block(Network::Devnet)
+            .header
+            .block_hash(),
+    );
+    // The job the buyer pays for and the miner executes.
+    let job = utxo::ComputeJobPayload {
+        dim: 2,
+        layers: 2,
+        weights_a: vec![64, -32, 16, 96],
+        input_b: vec![100, 50, -25, 75],
+    };
+    let mut prev_hash = [0u8; 32];
+    let mut mined = Vec::new();
+    let mut buyer_utxo: Option<OutPoint> = None;
+    let mut escrow_utxo: Option<(OutPoint, [u8; 32])> = None;
+
+    for height in 1..=blocks {
+        let reward = block_reward(height);
+        let mut txs = Vec::new();
+        let mut mode = PouwMode::FallbackGemm;
+
+        if height == 1 {
+            // Split block 1 coinbase to fund buyer & miner for the demo
+            let cb = Transaction {
+                kind: TxKind::Coinbase { height },
+                inputs: vec![],
+                outputs: vec![
+                    TxOutput {
+                        amount: reward / 2,
+                        lock: OutputLock::PqcHash(miner_addr),
+                    },
+                    TxOutput {
+                        amount: reward - reward / 2,
+                        lock: OutputLock::PqcHash(buyer_addr),
+                    },
+                ],
+            };
+            buyer_utxo = Some(OutPoint {
+                txid: cb.txid(),
+                vout: 1,
+            });
+            txs.push(cb);
+        } else if height == 2 {
+            let cb = Transaction {
+                kind: TxKind::Coinbase { height },
+                inputs: vec![],
+                outputs: vec![TxOutput {
+                    amount: reward,
+                    lock: OutputLock::PqcHash(miner_addr),
+                }],
+            };
+            txs.push(cb);
+
+            if let Some(prev_out) = buyer_utxo.take() {
+                let available = utxos.entries[&prev_out].amount;
+                let job_fee = (available / 2).max(1);
+                let mut escrow_tx = Transaction {
+                    kind: TxKind::JobEscrow,
+                    inputs: vec![TxInput {
+                        prev_out,
+                        sig_type: utxo::SigType::MlDsa44,
+                        pubkey: Vec::new(),
+                        signature: vec![],
+                    }],
+                    outputs: vec![
+                        TxOutput {
+                            amount: job_fee,
+                            lock: OutputLock::JobEscrow {
+                                model_hash: job.model_hash(),
+                                input_hash: job.input_hash(),
+                                work_units: consensus::job_macs(&job),
+                                expiry_height: height + 50,
+                                buyer_pubkey_hash: buyer_addr,
+                                min_vram_mb: DEFAULT_MIN_VRAM_MB,
+                            },
+                        },
+                        TxOutput {
+                            amount: available.saturating_sub(job_fee + 1000),
+                            lock: OutputLock::PqcHash(buyer_addr),
+                        },
+                    ],
+                };
+                let spent = utxos
+                    .spent_outputs(&escrow_tx)
+                    .map_err(|e| anyhow::anyhow!("devnet escrow missing input: {e}"))?;
+                escrow_tx.sign_all(&buyer_key, &spent, &utxos.chain_id);
+                escrow_utxo = Some((
+                    OutPoint {
+                        txid: escrow_tx.txid(),
+                        vout: 0,
+                    },
+                    escrow_tx.txid(),
+                ));
+                txs.push(escrow_tx);
+            }
+        } else {
+            let cb = Transaction {
+                kind: TxKind::Coinbase { height },
+                inputs: vec![],
+                outputs: vec![TxOutput {
+                    amount: reward,
+                    lock: OutputLock::PqcHash(miner_addr),
+                }],
+            };
+            txs.push(cb);
+
+            if let Some((prev_out, job_txid)) = escrow_utxo.take() {
+                let amount = utxos.entries[&prev_out].amount;
+                let run = consensus::execute_compute_job_cpu(&job)?;
+                let out_hash = run.output_hash;
+                let mut claim_tx = Transaction {
+                    kind: TxKind::JobClaim {
+                        output_hash: out_hash,
+                        layer_roots: run.layer_roots,
+                        payload: job.clone(),
+                    },
+                    inputs: vec![TxInput {
+                        prev_out,
+                        sig_type: utxo::SigType::MlDsa44,
+                        pubkey: Vec::new(),
+                        signature: vec![],
+                    }],
+                    outputs: vec![TxOutput {
+                        amount: amount.saturating_sub(amount.saturating_mul(500) / 10_000),
+                        lock: OutputLock::ChallengeLocked {
+                            miner_pubkey_hash: miner_addr,
+                            unlock_height: height + CHALLENGE_WINDOW,
+                            job_txid,
+                            claimed_output_hash: out_hash,
+                        },
+                    }],
+                };
+                let spent = utxos
+                    .spent_outputs(&claim_tx)
+                    .map_err(|e| anyhow::anyhow!("devnet claim missing input: {e}"))?;
+                claim_tx.sign_all(&miner_key, &spent, &utxos.chain_id);
+                mode = PouwMode::PaidJob {
+                    job_txid,
+                    output_hash: out_hash,
+                };
+                txs.push(claim_tx);
+            }
+        }
+
+        let merkle_root = compute_merkle_root(&txs);
+        let target = retarget_difficulty_target(&headers, TARGET_BLOCK_TIME_SECS);
+        let header = mine_header(
+            backend,
+            MineParams {
+                height,
+                prev_hash,
+                merkle_root,
+                timestamp: now_secs(),
+                difficulty_target: target,
+                mode: mode.clone(),
+                matrix_dim: POUW_MATRIX_DIM,
+                accept_target: None,
+                nonce_start: 0,
+            },
+        );
+        let block = Block { header, txs };
+
+        // Full node verification
+        verify_pouw_certificate(&block.header)?;
+        let mut total_fees = 0u64;
+        for (idx, tx) in block.txs.iter().enumerate() {
+            let max_cb = if idx == 0 { reward + total_fees } else { 0 };
+            total_fees += utxos.apply_tx(tx, height, max_cb)?;
+        }
+
+        prev_hash = block.header.block_hash();
+        headers.push(block.header.clone());
+        println!(
+            "Block #{height} | hash={}.. | nonce={} | txs={} | mode={:?}",
+            hex::encode(&prev_hash[..6]),
+            block.header.nonce,
+            block.txs.len(),
+            mode
+        );
+        mined.push(block);
+    }
+
+    println!(
+        "Devnet complete! Miner balance: {} | Buyer balance: {}",
+        utxos.balance_of(&miner_addr),
+        utxos.balance_of(&buyer_addr)
+    );
+    Ok((mined, utxos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_devnet_pays_the_miner_for_the_escrowed_job() {
+        let (blocks, utxos) = run_devnet(&ComputeBackend::CpuFallback, 6).unwrap();
+        assert_eq!(blocks.len(), 6);
+
+        let escrow = &blocks[1].txs[1];
+        let escrowed = escrow.outputs[0].amount;
+        let claim = &blocks[2].txs[1];
+        assert_eq!(claim.inputs[0].prev_out.txid, escrow.txid());
+
+        // The claim commits to a real execution of the job it carries.
+        let TxKind::JobClaim {
+            output_hash,
+            layer_roots,
+            payload,
+        } = &claim.kind
+        else {
+            panic!("block 3 must claim the job");
+        };
+        let execution = consensus::execute_compute_job_cpu(payload).unwrap();
+        assert_eq!(*output_hash, execution.output_hash);
+        assert_eq!(*layer_roots, execution.layer_roots);
+        assert_eq!(
+            blocks[2].header.pouw_cert.mode,
+            PouwMode::PaidJob {
+                job_txid: escrow.txid(),
+                output_hash: *output_hash,
+            }
+        );
+
+        let owner = |vout: usize| match blocks[0].txs[0].outputs[vout].lock {
+            OutputLock::PqcHash(addr) => addr,
+            _ => panic!("block 1 must fund PQC addresses"),
+        };
+        // The buyer keeps the change; the miner earns the rewards and the job
+        // payment less the 5% burn.
+        let buyer_funds = block_reward(1) - block_reward(1) / 2;
+        assert_eq!(utxos.balance_of(&owner(1)), buyer_funds - escrowed - 1000);
+        let rewards: u64 = (1..=6).map(block_reward).sum();
+        assert_eq!(
+            utxos.balance_of(&owner(0)),
+            rewards - buyer_funds + escrowed - escrowed * 500 / 10_000
+        );
+    }
 }

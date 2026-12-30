@@ -58,8 +58,8 @@ The benchmark also checks that the GPU output matches the CPU bit for bit.
 # Re-execute every block in the stored chain (stop the node first)
 ./target/release/node verify
 
-# In-memory demo chain: mines two blocks and creates a JobEscrow
-./target/release/node devnet --blocks 2
+# In-memory demo chain: four blocks, with a compute job escrowed in block 2 and claimed in block 3
+./target/release/node devnet
 ```
 
 Nodes join the testnet by default (`--network testnet`) and store the chain in
