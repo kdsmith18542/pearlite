@@ -1,139 +1,159 @@
 # Pearlite (`PRLT`)
 
-A **Rust-native, cross-vendor Proof-of-Useful-Work (PoUW) Layer-1 blockchain** built from scratch for consumer GPUs and real AI compute demand.
+Pearlite is a Layer-1 Proof-of-Useful-Work (PoUW) blockchain written in Rust.
+Miners secure it by multiplying matrices of 8-bit integers on ordinary graphics
+cards, and buyers can pay them on chain to run deterministic INT8 compute jobs.
 
-## Why Pearlite
+> **Status: pre-launch and unaudited.** A testnet is running; there is no
+> mainnet. Do not use Pearlite to hold value.
 
-Pearl's network showed that GPU matrix multiplication can secure a blockchain
-([references](docs/REFERENCES.md)). Pearlite starts from the same research idea
-and makes different choices for consumer hardware:
+## Features
 
-1. **No hardware lock-in.** Consensus requires only `INT8 × INT8 → INT32`
-   integer arithmetic, so Pascal-era cards such as the GTX 1080 stay eligible
-   alongside newer NVIDIA, AMD, Intel and Apple GPUs. Pearl's draft FP8 proposal
-   (PIP-3) would favour recent data-center-class cards; Pearlite will not adopt
-   FP8-only rules.
-2. **Paid compute on chain.** Native `JobEscrow` and `JobClaim` covenants let
-   buyers pay miners for deterministic INT8 compute. Until buyer work also
-   drives block production, Pearlite describes itself as **GPU proof of work
-   plus a verifiable INT8 compute marketplace**.
-3. **Simple verification.** Every node re-executes each block's 64×64 GEMM and
-   every job claim. Bonded challenge games add a second line of defense.
+* **Works on any GPU vendor.** Consensus uses only `INT8 × INT8 → INT32` integer
+  arithmetic, so NVIDIA (from the GTX 10 series), AMD, Intel and Apple GPUs all
+  mine under the same rules through Vulkan, Metal or DX12.
+* **Paid compute on chain.** `JobEscrow` and `JobClaim` transactions let buyers
+  pay miners for INT8 compute jobs. 95% of the fee goes to the miner and 5% is
+  burned.
+* **Full verification.** Every node re-executes the 64×64 matrix multiplication
+  of every block and every claimed job.
+* **Post-quantum signatures.** Transactions are signed with ML-DSA-44 (FIPS 204).
+* **Fair launch.** No premine, no investor allocation and no treasury.
 
-The stack is a single Rust workspace: deterministic cross-vendor GPU compute
-(`wgpu` with Vulkan, Metal or DX12), ML-DSA-44 post-quantum signatures, native
-UTXO covenants, canonical binary hashing and integer-only consensus.
-
----
-
-## Documentation
-
-* [ARCHITECTURE.md](ARCHITECTURE.md): system design and crate overview
-* [docs/POUW_PROTOCOL.md](docs/POUW_PROTOCOL.md): work function, verification and the paid-job lifecycle
-* [docs/ROADMAP.md](docs/ROADMAP.md): development phases from devnet to mainnet
-* [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md): GPU support, measured results and the PRLT H/s unit
-* [docs/INFERENCE_SPEC.md](docs/INFERENCE_SPEC.md): integer-only arithmetic for paid jobs
-* [docs/FORGE_TICKET.md](docs/FORGE_TICKET.md): research design for an INT8 useful-work lottery (not in consensus)
-* [docs/GENESIS.md](docs/GENESIS.md): candidate genesis parameters
-* [docs/TESTNET.md](docs/TESTNET.md): testnet identity and how to join
-* [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): running a pool and explorer node, with the homepage in `web/`
-* [docs/DRILLS.md](docs/DRILLS.md): operational drills before launch
-* [docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md): audit scope and launch entry criteria
-* [docs/RELEASE.md](docs/RELEASE.md): reproducible release builds
-* [docs/REFERENCES.md](docs/REFERENCES.md): research and background sources
-
----
-
-## Workspace Crates
-
-| Crate | Purpose |
-| :--- | :--- |
-| `crates/utxo` | UTXO ledger, ML-DSA-44 (FIPS 204) signatures, and native `JobEscrow` / `JobClaim` / `JobRefund` / `Challenge` covenants |
-| `crates/consensus` | Block headers, deterministic `INT8` matrix generation, $O(N)$ spot-check verification, canonical hashing, integer emission/LWMA, job execution proofs |
-| `crates/pouw-miner` | Cross-vendor `wgpu` (Vulkan/Metal/DX12) `INT8` GEMM compute kernel, optional CUDA `dp4a` backend, CPU fallback, and benchmark runner |
-| `crates/storage` | Persistent `redb` chain & UTXO store, on-chain job payloads, and a content-addressed BLAKE3 blob store |
-| `crates/node` | Full node (`run`), P2P gossip, JSON-RPC, Stratum-PRLT pool (`pool` / `pool-mine`), challenge watcher, devnet runner, and GPU benchmark |
-| `crates/wallet` | CLI wallet (`keygen`, `balance`, `send`, `submit-job`, `jobs`, `refund-job`) over node JSON-RPC, and the signing library the desktop wallet uses |
-
-The native desktop wallet lives in `apps/wallet-desktop`. It is kept outside the
-Cargo workspace on purpose, so building the protocol crates does not compile a
-GUI: it owns its keys, signs locally, and reaches the chain through a read-only
-RPC endpoint and peer gossip. It has no browser engine.
-
-## Front end
-
-The node serves the front end too: the explorer at `GET /`, a homepage at
-`GET /home`, and the stylesheet and scripts the pages use. The same files in
-`web/` can be served by a reverse proxy instead, with the explorer proxied; see
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) section 5. Every response carries a
-strict `Content-Security-Policy` and `nosniff`/`DENY` framing headers, RPC
-replies are `no-store`, and static files are revalidated with an `ETag`.
-
----
-
-## Status
-
-Pearlite is pre-launch and unaudited. Consensus hardening is complete: chain
-weight is PoW-only, ML-DSA-44 signatures are live, job claims and challenges are
-proved by re-execution, consensus is integer-only, headers and transactions use
-canonical binary hashing, timestamps are bounded, and fee and DoS limits are
-enforced. The remaining gates (independent audit, multi-vendor testnet, mainnet
-genesis) are listed in [docs/ROADMAP.md](docs/ROADMAP.md).
+Block mining uses a synthetic matrix workload. Paid jobs run alongside it and are
+claimed in blocks, but do not yet replace the mining work, so today Pearlite is
+GPU proof of work plus a verifiable INT8 compute marketplace.
 
 ## Quickstart
 
-Requires a Rust toolchain. A Vulkan, Metal or DX12 GPU is used when available;
-otherwise the miner falls back to the CPU.
+You need a stable Rust toolchain. The miner uses a Vulkan, Metal or DX12 GPU when
+one is available and falls back to the CPU otherwise.
+
+### Build and test
 
 ```bash
-# Run the test suite
+git clone https://github.com/kdsmith18542/pearlite
+cd pearlite
+cargo build -j 8 --release -p node -p wallet
 cargo test -j 8 --locked --workspace
-
-# Benchmark cross-vendor INT8 GEMM on your GPU (and verify bit-exact CPU match)
-cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
-
-# Fully re-execute every block's PoUW GEMM and check its output commitment
-cargo run -j 8 --release -p node -- verify --data-dir ./data/chain.redb
-
-# Serve the block explorer and JSON-RPC at http://127.0.0.1:9332/
-cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb
-# The homepage preview is at http://127.0.0.1:9332/home
-# Add a read-only listener for a public explorer behind a reverse proxy
-cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --public-rpc 127.0.0.1:9334
-
-# Native desktop wallet (offline keys, no browser engine)
-cd apps/wallet-desktop && cargo build -j 8 --release
-./target/release/pearlite-wallet
-
-# Run a local PoUW devnet (mines blocks, creates a JobEscrow, and claims it)
-cargo run -j 8 --release -p node -- devnet --blocks 4
-
-# Run a persistent full node with P2P, JSON-RPC, LWMA retargeting, and GPU mining
-cargo run -j 8 --release -p node -- run --data-dir ./data/chain.redb --mine
-
-# Optional CUDA backend (requires the CUDA toolkit; about 2x faster than the WGSL kernel)
-cargo run -j 8 --release -p node --features cuda -- bench --dim 256 --iters 100
-
-# Until mainnet launches, add --network testnet to node commands (the explorer shows a TESTNET badge)
-# Stratum-PRLT pool: run a pool node, then a worker miner against it
-cargo run -j 8 --release -p node -- pool --listen 127.0.0.1:9340
-cargo run -j 8 --release -p node -- pool-mine --pool 127.0.0.1:9340
-cargo run -j 8 --release -p node -- pool-payout --min-payout 1000 --fee-address <OPERATOR_HEX_ADDR>
-
-# Wallet CLI: keygen, balance, send, and submit a deterministic AI compute job
-cargo run -j 8 -p wallet -- keygen --out buyer.key   # 32-byte ML-DSA-44 seed file
-cargo run -j 8 -p wallet -- balance --address <HEX_ADDR>
-cargo run -j 8 -p wallet -- send --key ./data/chain.key --to <HEX_ADDR> --amount 1000000
-cargo run -j 8 -p wallet -- submit-job --key buyer.key --amount 500000 --dim 32 --layers 2 --min-vram-mb 6000
-cargo run -j 8 -p wallet -- jobs
 ```
 
----
+### Benchmark your GPU
+
+```bash
+./target/release/node bench --dim 256 --iters 10
+```
+
+The benchmark also checks that the GPU output matches the CPU bit for bit.
+
+### Run a node
+
+```bash
+# Full node with P2P, JSON-RPC and the block explorer at http://127.0.0.1:9332/
+./target/release/node run
+
+# The same node, mining
+./target/release/node run --mine
+
+# Re-execute every block in the stored chain (stop the node first)
+./target/release/node verify
+
+# In-memory demo chain: mines two blocks and creates a JobEscrow
+./target/release/node devnet --blocks 2
+```
+
+Nodes join the testnet by default (`--network testnet`) and store the chain in
+`./data/chain.redb`. To connect to other nodes, pass `--peers <HOST>:<PORT>`; see
+[docs/TESTNET.md](docs/TESTNET.md).
+
+### Mine with a pool
+
+```bash
+# Miner: connect to a pool
+./target/release/node pool-mine --pool <POOL_HOST>:9340 --worker-key-file worker.key
+
+# Operator: run a pool, then pay its workers
+./target/release/node pool --listen 0.0.0.0:9340
+./target/release/node pool-payout --min-payout 1000 --fee-address <OPERATOR_ADDRESS_HEX>
+```
+
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers running a public pool and
+explorer.
+
+### Use the wallet
+
+Amounts are in nacre (1 PRLT = 1,000,000 nacre). The CLI wallet talks to a local
+node at `127.0.0.1:9332`.
+
+```bash
+./target/release/wallet keygen --out my.key
+./target/release/wallet balance --address <ADDRESS_HEX>
+./target/release/wallet send --key my.key --to <ADDRESS_HEX> --amount 1000000
+
+# Compute jobs: submit, list, and reclaim an expired escrow
+./target/release/wallet submit-job --key my.key --amount 500000 --dim 32 --layers 2
+./target/release/wallet jobs
+./target/release/wallet refund-job --key my.key --txid <ESCROW_TXID>
+```
+
+There is also a native [desktop wallet](apps/wallet-desktop/README.md):
+
+```bash
+cd apps/wallet-desktop
+cargo build -j 8 --release
+./target/release/pearlite-wallet
+```
+
+### Optional CUDA backend
+
+With the CUDA toolkit installed, build with `--features cuda`:
+
+```bash
+cargo run -j 8 --release -p node --features cuda -- bench --dim 512 --iters 100
+```
+
+On a GTX 1080, CUDA is about twice as fast as the default backend in this
+benchmark, but mines at a similar rate. See
+[docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md).
+
+## Repository layout
+
+| Path | Contents |
+| :--- | :--- |
+| `crates/utxo` | UTXO ledger, ML-DSA-44 signatures and compute-job transaction types |
+| `crates/consensus` | Block headers, matrix generation, verification, difficulty, emission and job execution |
+| `crates/pouw-miner` | GPU kernels (WGSL through `wgpu`, optional CUDA), CPU fallback and benchmark |
+| `crates/storage` | Chain and UTXO database (`redb`) and content-addressed blob store |
+| `crates/node` | Full node, P2P, JSON-RPC, mining pool, challenge watcher and command-line tools |
+| `crates/wallet` | Command-line wallet and the signing library shared with the desktop wallet |
+| `apps/wallet-desktop` | Native desktop wallet, built as a separate Cargo workspace |
+| `web` | Homepage and block explorer, served by the node or a reverse proxy |
+
+## Documentation
+
+**Use**
+
+* [Testnet](docs/TESTNET.md): network identity, running a node and mining
+* [Hardware compatibility](docs/HARDWARE_COMPATIBILITY.md): GPU support, measured results and tuning
+* [Desktop wallet](apps/wallet-desktop/README.md): build, features and networking
+* [Running a pool and explorer](docs/DEPLOYMENT.md): server setup, payouts, upgrades and backups
+
+**Protocol**
+
+* [Architecture](ARCHITECTURE.md): system design, naming and tokenomics
+* [Work protocol](docs/POUW_PROTOCOL.md): work function, verification and the paid-job lifecycle
+* [Inference specification](docs/INFERENCE_SPEC.md): integer arithmetic for paid jobs
+* [Genesis parameters](docs/GENESIS.md): consensus constants, emission and genesis blocks
+* [Forge ticket](docs/FORGE_TICKET.md): research design, not part of consensus
+* [References](docs/REFERENCES.md): research and background sources
+
+**Project**
+
+* [Roadmap](docs/ROADMAP.md) and [launch checklist](docs/LAUNCH_CHECKLIST.md)
+* [Releases](docs/RELEASE.md) and [operational drills](docs/DRILLS.md)
+* [Contributing](CONTRIBUTING.md) and [security policy](SECURITY.md)
 
 ## License
 
-Dual-licensed under either of:
-* [MIT License](LICENSE-MIT)
-* [Apache License, Version 2.0](LICENSE-APACHE)
-
-at your option.
+Dual-licensed under the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

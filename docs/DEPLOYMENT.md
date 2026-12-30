@@ -1,27 +1,26 @@
 # Running a Pearlite Pool and Explorer
 
-This guide covers running one `node pool` process that serves the block
-explorer, read-only JSON-RPC, P2P and the Stratum-PRLT pool on a single server.
-GPU miners connect from their own machines with `node pool-mine`.
+This guide sets up one server that runs a pool, a block explorer and a peer-to-peer
+node in a single `node pool` process. GPU miners connect from their own machines
+with `node pool-mine`.
 
-Pearlite has not launched a public network yet. Treat any deployment as a test
-deployment until the audit and genesis freeze in [AUDIT_SCOPE.md](AUDIT_SCOPE.md)
-are complete.
+Pearlite is pre-launch and unaudited. Run it on the testnet only.
 
 ## 1. Requirements
 
 | Resource | Minimum | Notes |
 | :--- | :--- | :--- |
-| CPU | 2 vCPU | Block verification at `POUW_MATRIX_DIM = 64` is about 262k MACs per block |
+| CPU | 2 vCPU | Verifying a block takes about 262,000 multiply-adds |
 | RAM | 2 GiB | The node uses about 150 MiB under pool load |
 | Disk | 40 GB SSD | Chain plus explorer indexes |
-| GPU | none | The server only verifies; mining runs on separate GPU machines |
+| GPU | None | The server only verifies; miners use their own GPUs |
+
+The commands below are for Debian or Ubuntu.
 
 ## 2. Architecture
 
-`node pool` starts P2P, JSON-RPC, the pool protocol and the explorer in one
-process. The chain database (`redb`) takes an exclusive lock, so a second process
-cannot open it; one process keeps the explorer and the pool on the same tip.
+One process serves P2P, JSON-RPC, the pool and the explorer. It locks the chain
+database, so no other process can open the same data directory while it runs.
 
 ```text
 browsers  --80/443-->  reverse proxy  -->  127.0.0.1:9334 (read-only RPC + explorer)
@@ -44,13 +43,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
 sudo apt-get update && sudo apt-get install -y build-essential pkg-config
 
-git clone <REPOSITORY_URL> pearlite
-cd pearlite
+sudo install -d -o "$USER" /opt/pearlite
+git clone https://github.com/kdsmith18542/pearlite /opt/pearlite
+cd /opt/pearlite
 cargo build -j 4 --locked --release -p node -p wallet
 ```
 
-Do not pass `--mine` on the server. Release binaries and checksums can also be
-built with `scripts/release.sh` (see [RELEASE.md](RELEASE.md)).
+To build release binaries with checksums instead, see [RELEASE.md](RELEASE.md).
 
 ## 4. Run as a service
 
@@ -91,8 +90,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now pearlite-pool
 ```
 
-Until the mainnet launch, run `--network testnet`. The explorer then shows a
-testnet badge on every page. A node refuses to start on a data directory created for a different network.
+To join an existing network, add `--peers <SEED_HOST>:<SEED_PORT>` to `ExecStart`.
+
+The explorer shows a testnet badge on every page. A node refuses to start on a data
+directory that belongs to another network, or whose parent directory is missing.
 
 Files the node writes next to `--data-dir`:
 
@@ -104,13 +105,13 @@ Files the node writes next to `--data-dir`:
 | `chain.pool.shares.rounds.jsonl` | One line per block the pool found, with the shares that earned it |
 | `chain.pool.shares.paid.json` | Payout ledger (see section 7) |
 | `chain.blobs/` | Content-addressed job payload blobs |
+| `chain.mempool.json` | Pending transactions, reloaded at startup |
 
 ## 5. Reverse proxy and explorer
 
-The node serves the whole front end from the same origin as the RPC, and the same
-files in `web/` can be served by the reverse proxy instead. Both layouts work:
-the pages use relative asset paths, so the browser asks for `/site.css` at the
-site root and `/explorer/site.css` under the proxy, and the node answers either.
+The node serves the homepage and the explorer itself. A reverse proxy can either
+serve the homepage from a copy of `web/` (section 5.1) or forward everything to the
+node (section 5.2).
 
 Routes the node serves:
 
@@ -120,13 +121,13 @@ Routes the node serves:
 | GET | `/home` | Homepage, for running the node without a proxy |
 | GET | `/site.css`, `/home.js`, `/explorer.js` | The pages' assets |
 | GET | `/health` | `{"ok":true}` |
+| GET | `/robots.txt` | Allows all crawlers |
 | POST | `/`, `/rpc`, `/home`, `/explorer` | JSON-RPC |
 
-Every response carries `Content-Security-Policy` (the pages contain no inline
-script or style), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
-`Referrer-Policy: no-referrer` and a `Cache-Control` policy (`no-store` for RPC).
-Static files are sent with an `ETag`, so a browser revalidates them instead of
-downloading them again.
+Every response carries a strict `Content-Security-Policy` and the
+`X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` headers. RPC
+replies are never cached. Scripts and stylesheets are cached for 10 minutes, and
+all static files carry an `ETag`.
 
 ### 5.1 Static homepage plus proxied explorer
 
@@ -136,7 +137,6 @@ server {
   server_name example.org;
   root /var/www/pearlite;     # a copy of the repository's web/ directory
 
-  # These hold for the static homepage and for the proxied pages alike.
   add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" always;
   add_header X-Content-Type-Options "nosniff" always;
   add_header X-Frame-Options "DENY" always;
@@ -159,9 +159,8 @@ server {
 }
 ```
 
-Copy the homepage after each update with `sudo cp -r web/. /var/www/pearlite/`.
-The explorer's own assets are fetched through the `/explorer/` prefix and answered
-by the node, so only the homepage needs copying.
+Copy the homepage after each update: `sudo cp -r web/. /var/www/pearlite/`. The node
+serves the explorer's own files.
 
 ### 5.2 The node serves everything
 
@@ -175,40 +174,38 @@ location / {
 }
 ```
 
-The site is then at `/`, the explorer at `/explorer/` and the homepage at `/home`.
-Add the same security headers when the proxy terminates TLS.
+The explorer is then at `/` and `/explorer`, and the homepage at `/home`. The node
+sends the security headers itself.
 
-Add TLS with your usual tool (for example `certbot --nginx`). Once renewal works,
-add `add_header Strict-Transport-Security "max-age=31536000" always;`.
+### 5.3 TLS
 
-The node sends its own `Connection: close` and keeps no session state, so a proxy
-does not need a keepalive upstream.
+Add TLS with your usual tool, for example `certbot --nginx`. Once renewal works, add
+`add_header Strict-Transport-Security "max-age=31536000" always;`.
 
-### 5.3 Explorer views
+### 5.4 Explorer pages
 
-Views are hash routes, so they can be linked, bookmarked and reloaded without
-server rules: `/explorer/#/block/<height>`, `#/tx/<txid>`, `#/address/<address>`,
-`#/blocks/<top>`, `#/pool` and `#/worker/<address>`. Old `#pool` links redirect
-to `#/pool`.
+Pages can be linked directly, for example under `/explorer/`:
 
-On a `node pool` server the Pool view shows pool statistics from `getpoolstats`,
-the connect command with the pool port, the payout rules, recent pool blocks with
-their unlock heights, and a lookup by payout address (`getpoolworker`). Both RPCs
-are read-only and expose share counts by payout address only, never connection
-details.
+| Link | Page |
+| :--- | :--- |
+| `#/blocks/<height>` | Block list, from the given height down |
+| `#/block/<height>` | Block |
+| `#/tx/<txid>` | Transaction |
+| `#/address/<address>` | Address balance and history |
+| `#/pool` | Pool statistics, connect command and payout rules |
+| `#/worker/<address>` | Pool shares and payouts for one address |
 
-The explorer uses two extra read-only methods: `getblockheader`, a compact header
-for the block list so a page of blocks does not transfer every transaction, and
-`getblockbyhash` for the search box.
+The pool pages show share counts by payout address. They never expose workers'
+connection details.
 
-RPC access rules:
+### 5.5 RPC access
 
-* The read-only listener (`--public-rpc`) refuses every write method, so a proxy
-  cannot relay writes.
-* The write listener (`--rpc`) accepts writes only from loopback clients that send
-  no browser `Origin` header, and the node refuses to start a write listener that
-  is bound to anything but a loopback address.
-* JSON-RPC has no authentication. Expose read methods only.
+JSON-RPC has no authentication:
+
+* `--public-rpc` refuses every write method. This is the only listener to expose
+  through a proxy.
+* `--rpc` accepts writes, but only from local clients and never from a browser. The
+  node refuses to start if this address is not a loopback address.
 
 ## 6. Firewall
 
@@ -221,28 +218,25 @@ sudo ufw allow 9340/tcp
 sudo ufw enable
 ```
 
-Use key-only SSH (`PasswordAuthentication no`) and do not forward your SSH agent
-to the server.
+Allow SSH logins with keys only (`PasswordAuthentication no`).
 
 ### UPnP (optional)
 
-`node run` and `node pool` accept `--upnp`, which is off by default. When it is
-set, the node asks the router's UPnP Internet Gateway Device to forward the P2P
-TCP port, renews the lease while it runs and removes the mapping when it exits.
-Only that port is mapped: the JSON-RPC, read-only RPC, explorer and Stratum
-listeners are never exposed. The P2P listener must also accept connections from
-the LAN, so it cannot stay on its loopback default; a loopback listener is
-skipped.
+On a home network, `node run` and `node pool` can ask the router to forward the P2P
+port. Pass `--upnp` and bind P2P to the LAN, for example `--p2p 0.0.0.0:9333`. The
+node renews the mapping while it runs and removes it on exit. No other port is
+mapped.
 
-This helps only on a host behind a router that offers UPnP, and it is not a
-substitute for a firewall, because the forwarded port is open to the internet.
-Do not enable it when the host has a public interface or when the port is already
-forwarded, and leave it off when the router has no gateway device.
+The forwarded port is open to the internet, so keep a firewall on the host. UPnP is
+not needed on a server with a public address or when the port is already forwarded.
 
 ## 7. Pool payouts
 
+Generate the fee key with `wallet keygen` on a separate machine; the server needs
+only its address. Then run payouts on the server:
+
 ```bash
-./target/release/node pool-payout \
+sudo ./target/release/node pool-payout \
   --rpc 127.0.0.1:9332 \
   --data-dir /var/lib/pearlite/chain.redb \
   --min-payout 1000 \
@@ -250,57 +244,47 @@ forwarded, and leave it off when the router has no gateway device.
   --fee-address <OPERATOR_ADDRESS_HEX>
 ```
 
-* Block rewards are locked as `BlockReward` outputs for `CHALLENGE_WINDOW`
-  (720 blocks, about 12 hours). A new pool pays nothing until its first rewards
-  unlock, and should keep about 12 hours of rewards as float.
-* `--pool-fee-bps` is the opt-in pool fee (100 = 1%, 0 disables it). The fee is
-  paid to `--fee-address`, which is required when the fee is above 0 and must
-  differ from the pool address. Generate it with `wallet keygen` on a separate
-  machine; the server only needs the address.
-* Give `node pool` the same `--pool-fee-bps` so the explorer's Pool page shows
-  the fee miners actually pay. It is display only; without it the page says
-  the operator may take a fee.
-* Payouts are per block. When the pool finds a block, the server appends the
-  shares submitted since the previous block to `chain.pool.shares.rounds.jsonl`.
-  Once that block's reward unlocks, the payout splits it among those shares. A
-  worker who joins just before old rewards unlock earns nothing from them, and a
-  worker who leaves is still paid for the blocks they helped find. If a block
-  leaves the chain, its shares are added to the next block that stays.
-* Credits below `--min-payout` are held in a pool change output and paid once
-  they reach it. The transaction fee is taken from the rewards being paid.
-* The ledger in `chain.pool.shares.paid.json` records which rounds are settled,
-  what is still owed, and the signed payout until it is mined. Do not delete or
-  edit it, or rounds are paid again. While a payout is unmined, a run re-sends
-  the same transactions and stops.
-* Every input costs about 3.8 KB (ML-DSA-44 public key and signature), so one
-  transaction spends at most 20 outputs. A run settles up to 190 blocks in
-  chained transactions; the rest wait for the next run. `--fee` is a minimum:
-  each transaction's fee is raised to cover 1 nacre per byte of its signed size.
-* A pool upgraded from a version without rounds records one combined round for
-  every block found before the upgrade, split by the shares counted so far.
+**Timing.** Block rewards unlock after 720 blocks, about 12 hours, so a new pool pays
+nothing until then. A run with nothing to pay prints
+`no block rewards have unlocked since the last payout`.
 
-Run it hourly from cron, with a lock so runs cannot overlap:
+**Who is paid.** When the pool finds a block, it records the shares submitted since
+its previous block. Once that block's reward unlocks, it is split among those
+shares. If a block is orphaned, its shares count toward the pool's next block.
 
-```cron
-17 * * * * cd /opt/pearlite && flock -n /tmp/pearlite-payout.lock ./target/release/node pool-payout --data-dir /var/lib/pearlite/chain.redb --min-payout 1000 --pool-fee-bps 100 --fee-address <OPERATOR_ADDRESS_HEX> >> /var/log/pearlite-payout.log 2>&1
-```
+**Fees and minimums**
 
-Until rewards unlock, each run logs `no block rewards have unlocked since the
-last payout`. That is expected.
+| Option | Meaning |
+| :--- | :--- |
+| `--pool-fee-bps` | Pool fee in basis points (default 100, or 1%; 0 disables it) |
+| `--fee-address` | Address that receives the pool fee. Required when the fee is above 0; must not be the pool's own address |
+| `--min-payout` | Smallest payment, in nacre. Smaller credits are carried over until they reach it |
+| `--fee` | Minimum transaction fee, in nacre. It is raised to 1 nacre per byte when needed and taken from the rewards |
+
+Pass the same `--pool-fee-bps` to `node pool`. There it only sets the fee shown on
+the Pool page.
+
+**Limits.** A run settles up to 190 block rewards; the rest wait for the next run.
+
+**Payout ledger.** `chain.pool.shares.paid.json` records what has been settled, what is
+still owed and any payout not yet mined. **Do not edit or delete it**, or blocks will
+be paid again. If the previous payout is not mined yet, a run re-sends it and stops.
+
+**Schedule.** Run the command every hour as root, for example with cron or a systemd
+timer. Wrap it in `flock -n <LOCK_FILE>` so that runs cannot overlap.
 
 ## 8. Upgrades
 
 For a release that keeps the chain:
 
-1. Back up the data directory and keep the previous binaries.
-2. Run the new binary's `node verify` against a copy of the chain. It must report
-   every block matched.
+1. Back up the data directory (section 9) and keep the previous binaries.
+2. Run the new binary's `node verify` on the backup. Every block must match.
 3. Replace the binaries and restart the service.
 4. Check `/health`, `getchainstats` and the service restart count.
 
-For a release that changes consensus, the release notes will say the chain must
-be reset. Stop the service, back up the data directory, remove `chain.redb`, and
-start the new version. Keys are not affected by a reset.
+For a release that resets the chain, stop the service, back up the data directory and
+start the new version with an empty data directory. To keep the pool's address, copy
+`chain.redb.pool.key` into it first.
 
 ## 9. Backups
 
@@ -310,8 +294,8 @@ sudo cp -a /var/lib/pearlite /var/lib/pearlite.bak-$(date +%F)
 sudo systemctl start pearlite-pool
 ```
 
-The chain can be re-synced from peers. The pool key, the fee key and the payout
-ledger cannot be recovered; back them up offline.
+The chain can be synced again from peers. The pool key, the fee key, the rounds file
+and the payout ledger cannot be recovered, so keep offline backups of them.
 
 ## 10. Monitoring
 
@@ -325,22 +309,13 @@ journalctl -u pearlite-pool -n 20 --no-pager
 
 Watch `height`, `peer_count` and `mempool_size` in `getchainstats`.
 
-## 11. Resource notes
+## 11. Limits and resource use
 
-* An empty block is about 1.4 KiB; chain growth follows block contents.
-* Explorer indexes add roughly one to two times the chain size.
-* Block gossip uses about 2 MiB per day per peer at 60 s blocks. Gossip sends full
-  blocks; there is no compact-block relay yet.
-* A verify-only node (`run` without `--mine`) needs no GPU. Without one it
-  verifies on the CPU; cap it with `CPUQuota` and `IOSchedulingClass=idle` on a
-  shared host (see [TESTNET.md](TESTNET.md)).
-
-## 12. Known limits
-
-* JSON-RPC is unauthenticated. Write methods are loopback-only.
-* The P2P handshake carries the network name and genesis hash, so a peer on
-  another network is dropped at connect time rather than at the first block.
-* Gossip bandwidth scales with peer count.
-* Building a block template copies the UTXO set once per candidate block.
-* Nodes older than the block-locator sync change cannot sync from newer nodes;
-  upgrade all nodes of a network together.
+* An empty block is about 1.4 KiB. Explorer indexes add roughly one to two times the
+  chain size.
+* Block gossip uses about 2 MiB per day per peer with empty blocks. Peers send full
+  blocks.
+* The pool serves up to 128 connections at once, at most 32 from one address.
+* Each RPC listener serves up to 128 connections at once.
+* Building a block template copies the UTXO set in memory.
+* Upgrade all nodes of a network together, so that they stay compatible.

@@ -1,85 +1,77 @@
-# Forge Transcript Ticket (research design)
+# Forge Ticket (research design)
 
-Status: **prototype implemented, not consensus**. `consensus::forge` now has a
-tested deterministic seed/noise/transcript/ticket implementation
-(`test_noise_and_transcript_are_deterministic`, `test_ticket_verifies_and_is_bound_to_job_and_tile`,
-`test_forged_transcript_is_rejected`). It is deliberately **not** wired into
-`commit_block` until the INT8 noise analysis passes.
+A forge ticket would make buyers' matrix multiplications act as the mining lottery,
+replacing today's synthetic workload. This is a research design. **It is not part of
+consensus**, and it will not be activated until the security questions in section 3
+are answered.
 
 ## 1. Goal
 
-Make buyer GEMM tiles *be* the mining lottery, instead of a synthetic matrix
-that is merely AI-shaped. The chain must still verify work without trusting the
-buyer, the miner, or a TEE.
+Mining work that is directly useful to a buyer, verifiable without trusting the
+buyer, the miner or special hardware.
 
-## 2. Construction (INT8, cross-vendor)
+## 2. Construction
 
-1. **Job commitment.** `JobEscrow` commits `model_hash`, `input_hash`,
-   `work_units`, `min_vram_mb`, and the tile shape. The payload is stored
-   on-chain (redb) and in the content-addressed blob store.
-2. **Seed.** `forge_seed = BLAKE3("PRLT-FORGE-V1" || prev_hash || merkle_root ||
-   job_txid || tile_index || miner_nonce)`.
-3. **Noise.** Derive a low-rank integer noise pair `E = EL · ER` from
-   `forge_seed` with a keyed BLAKE3 XOF. `EL` is uniform 6-bit; `ER` is a
-   choice matrix with one `+1` and one `-1` per column. Entries and noise stay
-   in `i8` after addition.
-4. **Compute.** The miner computes the noised tile product with the existing
-   `INT8 × INT8 → INT32` kernel, block-wise, and hashes the **transcript** (or
-   each intermediate) with BLAKE3. The ticket opens when
-   `BLAKE3(transcript, key=forge_seed) <= target`.
-5. **Denoise.** The verifier removes the low-rank noise in `O(n²r)` and checks
-   the transcript commitment and the final tile. A winning ticket reveals only
-   the tile position, shape, input/output commitments, and a Merkle path, not
-   the whole model.
-6. **Useful output.** The denoised tile is the buyer's result. Payment is the
-   escrowed fee (95% to the miner, 5% burned); chain weight stays PoW-only.
+1. **Job commitment.** The escrow commits to the job's weights, input and tile
+   shape.
+2. **Seed.** Each attempt derives a seed from the chain state, the job, the tile
+   position and a nonce.
+3. **Noise.** The seed expands into a low-rank integer matrix `E = EL · ER`. `EL`
+   holds uniform 6-bit values, and each column of `ER` holds one `+1` and one `-1`.
+   The noised entries stay within `i8`.
+4. **Compute.** The miner multiplies the noised tile with the standard
+   `INT8 × INT8 → INT32` kernel and commits to the transcript.
+5. **Ticket.** The attempt wins if the ticket hash, which binds the seed, job, tile,
+   nonce, transcript and output, is at or below the target.
+6. **Denoise.** The verifier removes the low-rank noise in `O(n² r)` and checks the
+   transcript and the output.
+7. **Result.** The denoised tile is the buyer's result. The buyer's fee pays the
+   miner, and chain weight remains proof of work only.
 
-## 3. What must be proved before code
+## 3. Open questions
 
-- **INT8 noise security.** The published analysis
-  ([Komargodski and Weinstein](https://arxiv.org/abs/2504.09971)) is for
-  floating-point accumulation. Pearlite must show that an `i8` tile cannot be approximated
-  without doing the work, including for low-rank inputs and adversarial buyers.
-- **Sensitivity rule.** Removing any single noise entry must change the product
-  (the INT8 analogue of the sensitivity condition in
-  [Ding](https://arxiv.org/abs/2610.25347)). The verifier must be
-  cheaper than re-running the full tile.
-- **Transcript binding.** No relabelling, partial-transcript replay, or
-  tile-position grinding.
-- **Data availability.** The claim is invalid if the payload or output blob is
-  missing; `JobClaim` already requires the on-chain payload.
-- **No hardware lock-in.** The kernel remains `INT8 × INT8 → INT32`; FP8,
-  Hopper/Blackwell-only instructions, and vendor tensor cores are out of scope.
+* **INT8 noise security.** The published analysis
+  ([Komargodski and Weinstein](https://arxiv.org/abs/2504.09971)) does not cover
+  `i8` inputs with `i32` accumulation. It must be shown that a tile cannot be
+  approximated without doing the work, including for low-rank inputs and dishonest
+  buyers.
+* **Sensitivity.** Removing any single noise entry must change the product, the
+  INT8 analogue of the condition in [Ding](https://arxiv.org/abs/2610.25347).
+* **Verification cost.** Verifying a ticket must be cheaper than repeating the tile.
+* **Binding.** Relabelling, replaying a partial transcript or searching over tile
+  positions must give no advantage.
+* **Data availability.** A claim must be invalid if its payload or output is missing.
 
-## 4. Explicit non-goals
+## 4. Constraints
 
-- No reuse of Pearl's protocol names (see the naming table in
-  [ARCHITECTURE.md](../ARCHITECTURE.md)).
-- No FP8 consensus path.
-- No claim that provenance is verified until buyer tiles actually open the
-  lottery. Until then the product is described as **GPU PoW + verifiable INT8
-  compute marketplace**.
-- No TEE attestation as a consensus substitute.
+* The kernel stays `INT8 × INT8 → INT32`. FP8 and vendor-specific tensor
+  instructions are out of scope.
+* Hardware attestation does not replace verification.
 
-## 5. Prototype API
+## 5. Prototype
 
-`crates/consensus/src/forge.rs` provides:
+`crates/consensus/src/forge.rs` implements the deterministic parts so that they can
+be tested. Block acceptance does not call it.
 
-* `forge_seed(chain_seed, params)`: job/tile/nonce binding.
-* `forge_noise(seed, dim, rank)`: `EL` 6-bit uniform + `ER` choice matrix.
-* `forge_transcript(chain_seed, params, dim, rank)`: noised transcript and
-denoised output commitments.
-* `try_forge` / `verify_forge_ticket`: ticket creation and verification.
+| Function | Purpose |
+| :--- | :--- |
+| `forge_seed` | `BLAKE3("PRLT-FORGE-V1" \|\| chain_seed \|\| job_txid \|\| tile_row \|\| tile_col \|\| nonce)` |
+| `forge_noise` | Derives `EL` and `ER` for a dimension up to 256 and a rank up to 32 |
+| `forge_transcript` | Returns the noised transcript and denoised output commitments |
+| `try_forge`, `verify_forge_ticket` | Create and verify a ticket |
 
-The module is public for review but has no call site in block acceptance. The
-remaining work is the INT8 security analysis and a consensus activation plan.
+The prototype differs from the design in three ways:
 
-## 6. Gating tests
+* It generates its matrices from `chain_seed` instead of reading a buyer's payload.
+* It adds the noise to the product, not to the inputs.
+* It verifies a ticket by repeating the whole computation.
 
-These tests must pass before activation:
+## 6. Activation tests
 
-1. A forged ticket with a valid-looking transcript fails full verification.
-2. A ticket for a different tile/job cannot be replayed.
-3. A low-rank adversarial input still requires the tile work.
-4. GPU and CPU transcripts are bit-identical.
-5. A buyer can verify the denoised tile without receiving the full model.
+Before activation, tests must show that:
+
+1. a forged ticket with a plausible transcript fails verification,
+2. a ticket cannot be replayed for another job or tile,
+3. a low-rank adversarial input still requires the full work,
+4. GPU and CPU transcripts are bit-identical,
+5. a buyer can verify a denoised tile without receiving the full model.

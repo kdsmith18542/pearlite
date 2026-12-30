@@ -1,15 +1,13 @@
 # References
 
-Pearlite is an independent project. The Pearl material below is cited for
-research context and design comparison only; Pearlite does not use Pearl's
-protocol names or code.
+Research and background sources. Pearlite is an independent project and does not
+use Pearl's code; the Pearl material is cited for context and comparison.
 
 ## Research
 
 * Komargodski, Weinstein (and Schen in earlier versions), *Proofs of Useful Work
-  from Arbitrary Matrix Multiplication*. The matrix-multiplication PoUW
-  construction that Pearl builds on and that Pearlite's forge-ticket prototype
-  adapts to INT8: [arXiv:2504.09971](https://arxiv.org/abs/2504.09971),
+  from Arbitrary Matrix Multiplication*. The construction that Pearl builds on and
+  that Pearlite's [forge ticket](FORGE_TICKET.md) design adapts to INT8: [arXiv:2504.09971](https://arxiv.org/abs/2504.09971),
   [ESA 2026 (LIPIcs)](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ESA.2026.2)
 * Ding, *On Pearl Blockchain's Proof of Useful Work: Systematization and
   Flexibility*: [arXiv:2610.25347](https://arxiv.org/abs/2610.25347)

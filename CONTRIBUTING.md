@@ -1,19 +1,32 @@
 # Contributing
 
-Contributions are welcome. This project is built around a few core principles:
+Contributions are welcome.
 
-1. **No Hardware Lock-In:** Consensus-critical compute must remain deterministic and executable on consumer GPUs (NVIDIA RTX, AMD RDNA, Intel Arc) via open standards (`wgpu`/Vulkan) alongside optional vendor backends.
-2. **Simplicity & Safety:** Keep the Rust workspace clean, modular, and free of unnecessary FFI complexity.
-3. **Verifiable Determinism:** Any new PoUW kernel or optimization must produce bit-exact results matching the CPU reference implementation.
+## Principles
 
-## Development Workflow
+1. **No hardware lock-in.** Consensus-critical compute must run on consumer GPUs
+   from any vendor through open standards (`wgpu`). Vendor backends are optional.
+2. **Bit-exact results.** Every kernel must produce the same output as the CPU
+   reference implementation.
+3. **Simplicity.** Keep the Rust workspace clean and modular, and avoid
+   unnecessary FFI.
 
-1. Fork the repository and create a feature branch (`git checkout -b feat/my-change`).
-2. Format code: `cargo fmt --all -- --check`.
-3. Lint: `cargo clippy -j 8 --locked --workspace --all-targets -- -D warnings`.
-4. Test: `cargo test -j 8 --locked --workspace`.
-5. Open a pull request that explains the change and why it improves the protocol.
+## Workflow
 
-See [AGENTS.md](AGENTS.md) for the invariants every change must keep, including
-bit-exact GPU determinism and Pearlite naming. Report security issues as described
-in [SECURITY.md](SECURITY.md), not in a public issue.
+1. Fork the repository and create a branch: `git checkout -b feat/my-change`.
+2. Make your change and add tests for it.
+3. Run the checks:
+
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy -j 8 --locked --workspace --all-targets -- -D warnings
+   cargo test -j 8 --locked --workspace -- --test-threads=4
+   ```
+
+4. Open a pull request that describes the change and why it is needed.
+
+[AGENTS.md](AGENTS.md) lists the invariants that every change must keep, and
+[ARCHITECTURE.md](ARCHITECTURE.md) section 2.5 lists the project's naming.
+
+Report security issues as described in [SECURITY.md](SECURITY.md), not in a
+public issue.

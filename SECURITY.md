@@ -1,20 +1,31 @@
 # Security Policy
 
 Pearlite is pre-launch and has not been audited. Do not use it to hold value.
+Its post-quantum signatures use the `ml-dsa` crate, whose maintainers state that
+it has not been independently audited either.
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately through GitHub's private vulnerability
-reporting (the **Security** tab of this repository, then **Report a
-vulnerability**). Do not open a public issue for a security problem.
+Report vulnerabilities privately through GitHub: open the **Security** tab of
+this repository and choose **Report a vulnerability**. Do not open a public issue
+for a security problem.
 
-Include the affected crate, the commit, steps to reproduce, and the impact you
-expect. You will get an acknowledgement, and a fix will be coordinated before
-details are published.
+Include:
+
+* the affected crate and commit,
+* steps to reproduce,
+* the impact you expect.
+
+You will get an acknowledgement, and a fix will be coordinated before details are
+published.
 
 ## Scope
 
-In scope: consensus rules, UTXO covenants, signature handling, P2P and mempool
-resource limits, JSON-RPC access control, pool share and payout accounting, and
-GPU kernel determinism. The planned audit scope is in
-[docs/AUDIT_SCOPE.md](docs/AUDIT_SCOPE.md).
+* Consensus rules, fork choice and reorg handling
+* UTXO covenants (`JobEscrow`, `JobClaim`, `JobRefund`, `Challenge`, `BlockReward`, `BlockChallenge`)
+* Signature handling, canonical encoding and domain separation
+* P2P and mempool resource limits
+* JSON-RPC access control
+* Pool share verification and payout accounting
+* GPU kernel determinism
+* Wallet key handling

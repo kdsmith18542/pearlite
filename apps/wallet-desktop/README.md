@@ -1,18 +1,14 @@
-# Pearlite Wallet (desktop)
+# Pearlite Desktop Wallet
 
-A native, offline-first desktop wallet for Pearlite (`PRLT`), written in Rust
-with `egui`/`eframe`. It opens a normal OS window and draws with the CPU/GPU
-backend directly: there is no webview, no WebKit and no browser runtime.
+A native desktop wallet for Pearlite (`PRLT`), written in Rust with `egui`. Keys stay
+on your machine, transactions are signed locally, and there is no browser engine. It
+uses the same `wallet` library as the command-line wallet.
 
-The wallet is a thin shell over the `wallet` crate. Key handling, coin
-selection, fee sizing, signing and the job/refund builders are the exact code
-the `wallet` CLI runs, so the two cannot drift apart.
+Pearlite is pre-launch and unaudited. Do not use it to hold value.
 
 ## Build and run
 
-This app is deliberately its own Cargo workspace (its `Cargo.toml` declares an
-empty `[workspace]`), because a window stack is not part of the protocol
-workspace. Run Cargo from this directory:
+The app is a separate Cargo workspace, so run Cargo from this directory:
 
 ```bash
 cd apps/wallet-desktop
@@ -20,120 +16,75 @@ cargo build -j 8 --release
 ./target/release/pearlite-wallet
 ```
 
-It depends by path on `crates/utxo`, `crates/wallet` and `crates/consensus`.
-On Debian/Ubuntu the GTK 3 development headers (`libgtk-3-dev`) are needed for
-the native file dialogs, plus the usual X11/Wayland and OpenGL runtime
-libraries for the window.
+On Debian or Ubuntu, install the GTK 3 development headers (`libgtk-3-dev`) for the
+file dialogs. The window also needs the usual X11 or Wayland and OpenGL libraries.
 
-```bash
-cd apps/wallet-desktop
-cargo test -j 8            # unit tests: no network, no node, no chain
-```
+Run the tests, which need no network or node, with `cargo test -j 8`.
 
-## What it does
+## Features
 
-Left rail sections, content pane on the right, persistent status strip at the
-bottom.
+| Page | What it does |
+| :--- | :--- |
+| **Keys** | Create an ML-DSA-44 key or open an existing key file. Shows the address, never the secret seed |
+| **Overview** | Address, spendable and locked balance, recent history and chain status |
+| **Send** | Send PRLT. A review step lists every input, output and fee before you sign |
+| **Receive** | Your address and an optional payment request to copy |
+| **Jobs** | List open compute jobs, create one, or refund an expired one |
+| **Log** | Activity in this session. Contains no keys or signatures |
 
-- **Keys**: create an ML-DSA-44 (FIPS 204) key or open an existing key file.
-  Saving uses the shared writer: `create_new` (never overwrites), mode `0600`,
-  `fsync` on the file and a best-effort `fsync` of the directory. Loading
-  refuses a file that is readable by group or others. The address is shown and
-  copyable; the seed is never displayed, exported or logged in this version.
-- **Overview**: address, spendable and locked balance, recent history (newest
-  first), chain network, height and chain id, connection state. Read-only.
-- **Send**: recipient (64 hex characters) plus an amount in PRLT typed as an
-  exact decimal string (at most 6 decimal places, integer nacre, no floats) and
-  a fee in nacre. A review step then lists every spent outpoint with its
-  amount, every output, the fee, the total spent and the chain id before an
-  explicit "Sign and broadcast". The relay fee floor for the signed size is
-  enforced by the shared builder (up to 4 re-select/re-sign rounds, 100 000
-  byte limit).
-- **Receive**: the address and an optional amount, with a copyable payment
-  request.
-- **Jobs**: list open job escrows with amount, work units, expiry and whether
-  the payload is available; create an escrow (dim, layers, minimum VRAM,
-  amount, fee) with the same builder as `wallet submit-job`; refund an expired
-  escrow by txid and vout with an optional amount check, using the same builder
-  as `wallet refund-job`.
-- **Settings** (a window behind the Settings button, not a rail section): read
-  endpoint, local write endpoint, P2P port and DNS seeds, a connection test that
-  shows height, network, chain id and resolved seed addresses, and a plain
-  warning when a configured endpoint is plaintext `http://` to a non-loopback
-  host. `https://` read endpoints are supported.
-- **Log**: append-only activity for the session, copy and clear. Addresses,
-  txids and outcomes only: no key material, seeds or signatures.
+Amounts are entered in PRLT with up to 6 decimal places, and fees in nacre
+(1 PRLT = 1,000,000 nacre). A badge shows the network whenever it is not mainnet.
 
-A badge in the header shows the node's network whenever it is not mainnet.
+## Network settings
 
-## Networking model
+The wallet works without configuration. Open **Settings** to change the endpoints or
+seeds, or to test the connection.
 
-- A new install needs no configuration: it opens on the DNS seeds and reads the
-  chain through the seed node's published read-only endpoint. Reads
-  (`getchainstats`, `getbalance`, `getaddresshistory`, `getutxos`, `getjobs`)
-  go through a JSON-RPC client with 10 second timeouts. They prefer a local node
-  at `http://127.0.0.1:9332` when one answers, because a local node keeps the
-  queries private, and otherwise fall back to the seed endpoint. An endpoint the
-  user typed is never silently replaced.
-- Broadcasting tries the configured local write endpoint first.
-- If that fails, the signed transaction is offered directly to peers over the
-  node's line-delimited JSON P2P protocol: connect, read the node's `Hello`,
-  send our own `Hello` (height 0 and an all-zero tip, plus the genesis hash and
-  network only when the read node reported them), write one `NewTx` line, read
-  at most one reply for two seconds, close. Up to four seeds are tried and each
-  result is reported. Nothing else is written to a peer.
-- Peer discovery is traditional DNS seed lookup. The compiled-in seed defaults
-  live in one constant in `src/config.rs` and are overridable in the Network
-  screen; entries may be a host or `host:port`. Settings persist to
-  `$XDG_CONFIG_HOME/pearlite-wallet/config.json`, falling back to
-  `$HOME/.config/pearlite-wallet/config.json`. The settings file contains no
-  secrets.
-- All network work happens on one background thread; the UI only polls a
-  channel, so no frame ever waits on a socket and a dead node cannot freeze the
-  window.
+| Setting | Default | Used for |
+| :--- | :--- | :--- |
+| Read endpoint | The public endpoint of a seed node | Balances, history, jobs and chain status |
+| Write endpoint | A local node at `http://127.0.0.1:9332` | Broadcasting transactions |
+| P2P port | `9333` | Seeds listed without a port |
+| DNS seeds | The project's seed nodes | Broadcasting when no local node answers |
 
-## Offline guarantees
+* **Privacy.** With the default read endpoint, the seed node sees the addresses you
+  look up. To keep queries private, run your own node and set the read endpoint to
+  `http://127.0.0.1:9332`. If no local node answers at that address, the wallet uses
+  the public endpoint. Any other endpoint you enter is never replaced.
+* **Broadcasting.** The wallet tries the write endpoint first, then sends the signed
+  transaction to up to four seeds directly.
+* **Compute jobs.** A job's data can only be submitted through a node's write
+  endpoint. If a new job is broadcast through a seed, miners cannot claim it until
+  its data reaches a node, and the wallet tells you so.
+* **Encryption.** `https://` is supported for the read endpoint. The wallet warns you
+  if an endpoint uses plain `http://` to another machine.
 
-- Creating or loading a key, viewing an address, and building a payment request
-  all work with no network and no node.
-- Balances, history, jobs and broadcasting need a node. When none is reachable
-  the app says so plainly and shows no placeholder numbers: it never invents
-  balances, history or peers.
-- Nothing is signed unless the node reported a chain id, and an all-zero chain
-  id is refused, so a node without a committed genesis cannot get a signature.
-- Money is `u64` nacre end to end, never floating point. Amount text is parsed
-  by the shared integer parser and rejected if it has more than 6 decimal
-  places or is zero.
+Settings are saved in `$XDG_CONFIG_HOME/pearlite-wallet/config.json`, or
+`~/.config/pearlite-wallet/config.json` if that variable is not set. The file contains
+no secrets.
 
-## Security notes
+## Security
 
-- Secrets come from key files only. No command line, environment variable or
-  clipboard path carries a seed, and the seed is never displayed or exported.
-- Key files are created `0600` with `create_new` and fsynced. A key file with
-  group or other permission bits is refused when loading.
-- In-memory seed copies are zeroized; signing is delegated to the `utxo` crate's
-  ML-DSA-44 implementation, which signs over the exact spent outputs in input
-  order and the node's chain id (`PRLT-SIGN-V3`).
-- The log never records secrets. Clipboard use is explicit: only the address,
-  a payment request, an escrow/tx id or the log can be copied.
-- Plaintext http to a non-loopback host is unencrypted and the Network page
-  warns about it; prefer `https://` or a loopback endpoint.
-- The app does no UPnP, no port forwarding and no mining. It is a wallet, not a
-  node.
+* **Back up your key file.** The wallet cannot show or recover the seed.
+* Key files are created with owner-only permissions (`0600`) and are never
+  overwritten. A file that other users can read is refused.
+* Every signature covers the exact amounts being spent and the chain id. The wallet
+  does not sign until a node has reported a chain id.
+* Creating or opening a key and viewing your address work offline. Balances, history,
+  jobs and sending need a node.
 
-## Layout
+## Source layout
 
-```
-apps/wallet-desktop/
-  src/main.rs        window setup (title, size) and eframe entry
-  src/app.rs         state, background-event handling, chrome, shared widgets
-  src/config.rs      persisted settings and compiled-in seed defaults
-  src/model.rs       view models, formatting and integer-only helpers
-  src/net.rs         HTTP JSON-RPC client, worker thread, P2P broadcast
-  src/theme.rs       paper/ink palette, fonts, widget styling
-  src/screens/       keys, overview, send, receive, jobs, network, log
-```
+| File | Contents |
+| :--- | :--- |
+| `src/main.rs` | Window setup and entry point |
+| `src/app.rs` | Application state and shared widgets |
+| `src/config.rs` | Saved settings and default endpoints |
+| `src/model.rs` | View models and formatting |
+| `src/net.rs` | JSON-RPC client, background worker and P2P broadcast |
+| `src/theme.rs` | Colors, fonts and styles |
+| `src/screens/` | One file per page, plus settings |
 
 ## License
 
-Dual `MIT OR Apache-2.0`, matching the rest of the repository.
+Dual-licensed under MIT or Apache-2.0, like the rest of the repository.

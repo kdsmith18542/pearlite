@@ -1,56 +1,51 @@
-# Release & Launch Checklist
+# Building a Release
 
-## 1. Build a release
+## 1. Build
+
+Run the release script from the repository root:
 
 ```bash
-chmod +x scripts/release.sh
 JOBS=8 scripts/release.sh
 ```
 
-The script runs fmt, clippy, the full locked test suite, builds `node` and
-`wallet` with `--locked`, and writes:
+It runs the format, lint and test checks, builds `node` and `wallet` with the
+locked dependencies, and writes:
 
-```text
-dist/node
-dist/wallet
-dist/SHA256SUMS
-dist/RELEASE.txt
+| File | Contents |
+| :--- | :--- |
+| `dist/node`, `dist/wallet` | Release binaries |
+| `dist/SHA256SUMS` | Checksums |
+| `dist/RELEASE.txt` | Version, commit, date, Rust version and target |
+
+The script replaces the `dist/` directory on every run. It needs Python 3 in
+addition to the Rust toolchain.
+
+## 2. Verify and publish
+
+```bash
+cd dist && sha256sum -c SHA256SUMS
 ```
 
-Verify the checksums with `cd dist && sha256sum -c SHA256SUMS`. `dist/` is
-git-ignored; upload the binaries and checksums to the release page.
+Upload the binaries, `SHA256SUMS` and `RELEASE.txt` to the release page. To
+reproduce a build, use the commit, Rust version and target listed in
+`RELEASE.txt`.
 
-## 2. Reproducibility
+## 3. CUDA builds
 
-- `Cargo.lock` is tracked and every Cargo command uses `--locked`.
-- The CUDA feature is optional; the default build uses the portable WGSL kernel.
-- Record the exact Rust version and target triple from `RELEASE.txt`.
-- For a CUDA release, set `PEARLITE_CUDA_ARCH=sm_61` (Pascal floor) or the
-  intended architecture, and publish separate checksums per build. Set
-  `PEARLITE_NVCC` to the exact compiler path if more than one toolkit is
-  installed: the build records the compiler version it used (and prints it as a
-  cargo warning), so a release can be tied to a toolkit.
+The script builds the default backend, which needs no CUDA toolkit. To build with
+CUDA:
 
-## 3. Public testnet gate
+```bash
+PEARLITE_CUDA_ARCH=sm_61 cargo build -j 8 --locked --release -p node --features cuda
+```
 
-- [ ] Independent audit complete; findings fixed or accepted in writing.
-- [ ] Genesis timestamp set to the announced launch time.
-- [ ] `node verify` passes on a fresh chain built from the frozen genesis.
-- [ ] Reorg, restart and pool-restart drills repeated (`docs/DRILLS.md`).
-- [ ] Multi-vendor GPU matrix run (Pascal/RTX/RDNA/Arc/Metal).
-- [ ] Seed nodes, DNS, TLS certificate, explorer link.
-- [ ] Release binaries + SHA-256 checksums published before launch.
+| Variable | Purpose |
+| :--- | :--- |
+| `PEARLITE_CUDA_ARCH` | Target GPU architecture (default `sm_61`, Pascal) |
+| `PEARLITE_NVCC` | Path to a specific `nvcc`, if more than one toolkit is installed |
 
-## 4. Mainnet gate
+The build prints the compiler version it used. Publish CUDA binaries with their own
+checksums, and state the architecture and toolkit version.
 
-- [ ] Testnet ran for the agreed soak period with no consensus split.
-- [ ] Pool payout lag (720 blocks) confirmed with real payouts.
-- [ ] Genesis parameters frozen in `docs/GENESIS.md`.
-- [ ] 0% premine / 0% VC allocation verified from the genesis coinbase.
-- [ ] Incident/rollback runbook agreed with operators.
-
-## 5. What this repository cannot complete
-
-The audit, multi-vendor testnet, and mainnet launch require independent
-reviewers, external hardware and operators. The code and documents above are the
-repository side of those gates.
+See [LAUNCH_CHECKLIST.md](LAUNCH_CHECKLIST.md) for the steps before the testnet
+announcement and mainnet launch.
