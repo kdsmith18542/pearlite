@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/gemm_cuda.cu");
     println!("cargo:rerun-if-env-changed=PEARLITE_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=PEARLITE_NVCC");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
@@ -63,5 +64,33 @@ fn main() {
     );
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=gemm_cuda");
+    if let Some(dir) = cudart_dir(&nvcc) {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
     println!("cargo:rustc-link-lib=dylib=cudart");
+}
+
+/// The directory holding `libcudart.so` in the toolkit that `nvcc` belongs to,
+/// or in `CUDA_PATH` if set. Toolkits installed under their own prefix (such as
+/// `/usr/local/cuda`) are not on the linker's default path. `None` leaves the
+/// linker to its defaults, which is right for distribution packages.
+fn cudart_dir(nvcc: &str) -> Option<PathBuf> {
+    let root = match env::var_os("CUDA_PATH") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let nvcc = Path::new(nvcc);
+            let found = if nvcc.components().count() > 1 {
+                nvcc.to_path_buf()
+            } else {
+                env::split_paths(&env::var_os("PATH")?)
+                    .map(|dir| dir.join(nvcc))
+                    .find(|path| path.is_file())?
+            };
+            found.canonicalize().ok()?.parent()?.parent()?.to_path_buf()
+        }
+    };
+    ["lib64", "lib"]
+        .iter()
+        .map(|lib| root.join(lib))
+        .find(|dir| dir.join("libcudart.so").exists())
 }

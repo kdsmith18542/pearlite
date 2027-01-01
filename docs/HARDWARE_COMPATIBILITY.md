@@ -1,7 +1,7 @@
 # Hardware Compatibility
 
 Pearlite mines on any GPU that `wgpu` supports through Vulkan, Metal or DX12, and
-falls back to the CPU. Only the GTX 1080 has been measured so far. To test your
+falls back to the CPU. Only NVIDIA cards have been measured so far. To test your
 card, run:
 
 ```bash
@@ -59,12 +59,31 @@ CUDA 12.4), bit-exact with the CPU:
 The card's measured peak for INT8 dot products is about 18,000 GOPS, so there is
 room for faster kernels.
 
+Newer NVIDIA generations, CUDA backend only (CUDA 12.8, Linux, commit `00dd52e`).
+On each card the `pouw-miner` CUDA tests passed (9 passed, 1 ignored), and the
+GEMM and full mining pipeline matched the CPU bit for bit:
+
+| Card | Arch | Driver | Power limit | 256×256 | 512×512 |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| RTX 2060 | `sm_75` | 620.73.04 | 130 W | 134.8 GOPS | 316.2 GOPS |
+| RTX 3060 | `sm_86` | 620.73.04 | 130 W | 103.8 GOPS | 243.4 GOPS |
+| RTX 4060 | `sm_89` | 595.91.07 | 115 W | 120.0 GOPS | 270.0 GOPS |
+| RTX 5060 | `sm_120` | 580.126.09 | 145 W | 125.1 GOPS | 277 to 305 GOPS |
+
+These are short runs on different host machines, so use them as evidence of
+correctness, not to rank cards. The RTX 5060 512×512 range comes from three runs
+of 50 iterations; one earlier 10-iteration run gave 100.7 GOPS. The Vulkan
+backend was not run on these cards.
+
+The build looks for `libcudart` in the toolkit that `nvcc` belongs to. Set
+`CUDA_PATH` to the toolkit root if it is somewhere else.
+
 ## 2. Support by vendor
 
 | Backend | Status |
 | :--- | :--- |
 | NVIDIA, Vulkan | Measured on a GTX 1080 |
-| NVIDIA, CUDA (optional) | Measured on a GTX 1080 |
+| NVIDIA, CUDA (optional) | Measured on a GTX 1080 and RTX 2060, 3060, 4060 and 5060 |
 | AMD, Vulkan | Expected to work with the same kernel; not benchmarked |
 | Intel Arc, Vulkan | Expected to work with the same kernel; not benchmarked |
 | Apple, Metal | Expected to work with the same kernel; not benchmarked |
