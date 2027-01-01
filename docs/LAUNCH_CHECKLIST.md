@@ -35,6 +35,10 @@ Hardware to cover:
 | Apple | M1, M2, M3 | Metal |
 | CPU | x86_64, aarch64 | CPU fallback |
 
+Use the per-card commands and report fields in
+[HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) section 1. Run the
+bit-exact checks on each card before recording a result.
+
 - [ ] The hardware matrix is complete.
 - [ ] The [operational drills](DRILLS.md) pass with the release binaries.
 - [ ] The testnet completes its soak period without a consensus split.

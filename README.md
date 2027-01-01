@@ -131,7 +131,7 @@ With the CUDA toolkit installed, build with `--features cuda`:
 cargo run -j 8 --release -p node --features cuda -- bench --dim 512 --iters 100
 ```
 
-On a GTX 1080, CUDA is about twice as fast as the default backend in this
+On a GTX 1080, CUDA is over three times as fast as the default backend in this
 benchmark, but mines at a similar rate. See
 [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md).
 
