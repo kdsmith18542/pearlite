@@ -5,11 +5,40 @@ falls back to the CPU. Only the GTX 1080 has been measured so far. To test your
 card, run:
 
 ```bash
-cargo run -j 8 --release -p node -- bench --dim 256 --iters 10
+cargo run -j 8 --locked --release -p node -- bench --dim 256 --iters 10
 ```
 
-The output shows the backend, the speed and whether the result matches the CPU
-reference bit for bit.
+The output shows the backend, adapter and driver details, the speed, whether the
+GEMM matches the CPU bit for bit, and whether a full mining batch (BLAKE3 XOF,
+GEMM, output commitment and work hash) matches the CPU reference. An explicit
+`--backend` fails instead of falling back to CPU, and the command exits non-zero
+on a mismatch. To collect a benchmark, use:
+
+```bash
+./target/release/node --backend vulkan bench --dim 256 --iters 10
+./target/release/node --backend vulkan bench --dim 512 --iters 10
+```
+
+For CUDA, build with the card's architecture and select `--backend cuda`:
+
+```bash
+PEARLITE_CUDA_ARCH=sm_86 cargo build -j 8 --locked --release -p node --features cuda
+./target/release/node --backend cuda bench --dim 512 --iters 10
+```
+
+Run the GPU bit-exact tests with an explicit backend and `PEARLITE_REQUIRE_GPU=1`
+so a missing or broken GPU fails the run instead of silently testing the CPU
+fallback:
+
+```bash
+PEARLITE_REQUIRE_GPU=1 PEARLITE_BACKEND=vulkan \
+  cargo test -j 8 --locked --release -p pouw-miner -- --test-threads=4
+PEARLITE_REQUIRE_GPU=1 PEARLITE_BACKEND=cuda \
+  cargo test -j 8 --locked --release -p pouw-miner --features cuda -- --test-threads=4
+```
+
+The same tests run on Mesa Lavapipe in CI using `PEARLITE_BACKEND=vulkan` with
+the Lavapipe Vulkan ICD selected.
 
 ## 1. Measured results and units
 
@@ -17,14 +46,15 @@ Pearlite reports speed in **PRLT H/s**, where 1 H is one INT8 multiply-accumulat
 (MAC). `1 GOPS = 10^9 MAC/s = 10^9 PRLT H/s`, and one mining attempt is
 `64^3 = 262,144` H.
 
-Plain matrix multiplication on a GTX 1080 (Pascal, `sm_61`), bit-exact with the
-CPU:
+Plain matrix multiplication on a GTX 1080 (Pascal, `sm_61`, driver 580.196.11,
+CUDA 12.4), bit-exact with the CPU:
 
 | Backend | Matrix size | Speed |
 | :--- | :--- | ---: |
-| Vulkan (WGSL) | 256×256 | 105.7 GOPS |
-| Vulkan (WGSL) | 512×512 | 286.3 GOPS |
-| CUDA (`__dp4a`) | 512×512 | 644.7 GOPS |
+| Vulkan (WGSL) | 256×256 | 52.6 GOPS |
+| Vulkan (WGSL) | 512×512 | 136.8 GOPS |
+| CUDA (`__dp4a`) | 256×256 | 171.6 GOPS |
+| CUDA (`__dp4a`) | 512×512 | 445.5 GOPS |
 
 The card's measured peak for INT8 dot products is about 18,000 GOPS, so there is
 room for faster kernels.
@@ -41,8 +71,10 @@ room for faster kernels.
 | AMD, ROCm/HIP | Not available |
 | CPU fallback | Works; the reference implementation |
 
-To report a result for a new card, include the card, driver version, backend,
-matrix size and the bit-exact check.
+To report a result for a new card, include the card, driver version, operating
+system, backend, matrix sizes tested, the `node bench` output and the
+`pouw-miner` test result. For NVIDIA cards also include `nvidia-smi`; for AMD
+cards, `vulkaninfo --summary` and `rocm-smi` help identify the driver.
 
 ## 3. Mining speed
 
@@ -78,8 +110,11 @@ build is the better choice for mining.
 To repeat the mining measurements:
 
 ```bash
-cargo test -j 8 --release -p pouw-miner bench_mining -- --ignored --nocapture
+cargo test -j 8 --locked --release -p pouw-miner bench_mining -- --ignored --nocapture
 ```
+
+The output reports attempts per second, PRLT GH/s and, on Linux, CPU cores used.
+On other platforms the CPU-cores column is `n/a`.
 
 ## 5. Memory
 

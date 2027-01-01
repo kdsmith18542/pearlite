@@ -59,12 +59,63 @@ pub struct WgpuBackend {
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub adapter_name: String,
     pub backend_name: String,
+    pub adapter_vendor: u32,
+    pub adapter_device: u32,
+    pub adapter_driver: String,
+    pub adapter_driver_info: String,
     buffers: Mutex<Option<GemmBuffers>>,
     mine_layout: wgpu::BindGroupLayout,
     xof_pipeline: wgpu::ComputePipeline,
     commit_pipeline: wgpu::ComputePipeline,
     work_pipeline: wgpu::ComputePipeline,
     mine_buffers: Mutex<Option<WgpuMineBuffers>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendChoice {
+    Auto,
+    Vulkan,
+    Metal,
+    Dx12,
+    Cuda,
+    Cpu,
+}
+
+impl BackendChoice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vulkan => "vulkan",
+            Self::Metal => "metal",
+            Self::Dx12 => "dx12",
+            Self::Cuda => "cuda",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+impl std::fmt::Display for BackendChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BackendChoice {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vulkan" => Ok(Self::Vulkan),
+            "metal" => Ok(Self::Metal),
+            "dx12" => Ok(Self::Dx12),
+            "cuda" => Ok(Self::Cuda),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(format!(
+                "unknown backend {other:?}; expected auto, vulkan, metal, dx12, cuda, or cpu"
+            )),
+        }
+    }
 }
 
 pub enum ComputeBackend {
@@ -78,18 +129,57 @@ impl ComputeBackend {
     /// Initialize cross-vendor GPU compute via wgpu (Vulkan/Metal/DX12), falling back to CPU if unavailable.
     /// When built with the `cuda` feature, an available NVIDIA CUDA device takes priority.
     pub fn new_auto() -> Self {
-        #[cfg(feature = "cuda")]
-        if cuda::available() {
-            return Self::Cuda;
-        }
-        match pollster::block_on(Self::try_init_wgpu()) {
-            Ok(gpu) => gpu,
-            Err(_) => Self::CpuFallback,
+        Self::new_selected(BackendChoice::Auto).unwrap_or(Self::CpuFallback)
+    }
+
+    /// Initialize a specific backend. `Auto` keeps the safe fallback behavior;
+    /// an explicitly requested backend fails instead of falling back to CPU,
+    /// so hardware tests cannot silently pass on the CPU reference.
+    pub fn new_selected(choice: BackendChoice) -> Result<Self> {
+        match choice {
+            BackendChoice::Auto => {
+                #[cfg(feature = "cuda")]
+                if cuda::available() {
+                    return Ok(Self::Cuda);
+                }
+                Ok(
+                    pollster::block_on(Self::try_init_wgpu(wgpu::Backends::PRIMARY))
+                        .unwrap_or(Self::CpuFallback),
+                )
+            }
+            BackendChoice::Cpu => Ok(Self::CpuFallback),
+            BackendChoice::Cuda => {
+                #[cfg(feature = "cuda")]
+                {
+                    anyhow::ensure!(
+                        cuda::available(),
+                        "CUDA backend requested but no CUDA device is available"
+                    );
+                    Ok(Self::Cuda)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    anyhow::bail!(
+                        "CUDA backend requested but this build has no cuda feature; rebuild with --features cuda"
+                    )
+                }
+            }
+            BackendChoice::Vulkan => {
+                pollster::block_on(Self::try_init_wgpu(wgpu::Backends::VULKAN))
+                    .map_err(|e| anyhow::anyhow!("Vulkan backend unavailable: {e}"))
+            }
+            BackendChoice::Metal => pollster::block_on(Self::try_init_wgpu(wgpu::Backends::METAL))
+                .map_err(|e| anyhow::anyhow!("Metal backend unavailable: {e}")),
+            BackendChoice::Dx12 => pollster::block_on(Self::try_init_wgpu(wgpu::Backends::DX12))
+                .map_err(|e| anyhow::anyhow!("DX12 backend unavailable: {e}")),
         }
     }
 
-    async fn try_init_wgpu() -> Result<Self> {
-        let instance = wgpu::Instance::default();
+    async fn try_init_wgpu(backends: wgpu::Backends) -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -286,8 +376,12 @@ impl ComputeBackend {
             queue,
             pipeline,
             bind_group_layout,
-            adapter_name: info.name,
+            adapter_name: info.name.clone(),
             backend_name: format!("{:?}", info.backend),
+            adapter_vendor: info.vendor,
+            adapter_device: info.device,
+            adapter_driver: info.driver.clone(),
+            adapter_driver_info: info.driver_info.clone(),
             buffers: Mutex::new(None),
             mine_layout,
             xof_pipeline,
@@ -304,6 +398,28 @@ impl ComputeBackend {
             Self::Cuda => "GPU: CUDA (NVIDIA, dp4a INT8)".to_string(),
             Self::CpuFallback => "CPU Fallback (no Vulkan/GPU adapter)".to_string(),
         }
+    }
+
+    /// Detailed adapter information for benchmark reports.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::Wgpu(gpu) => format!(
+                "{} | {} | vendor 0x{:04x} device 0x{:04x} | driver {} {}",
+                gpu.adapter_name,
+                gpu.backend_name,
+                gpu.adapter_vendor,
+                gpu.adapter_device,
+                gpu.adapter_driver,
+                gpu.adapter_driver_info
+            ),
+            #[cfg(feature = "cuda")]
+            Self::Cuda => "CUDA (NVIDIA, dp4a INT8; see nvidia-smi for driver version)".to_string(),
+            Self::CpuFallback => "CPU Fallback".to_string(),
+        }
+    }
+
+    pub fn is_cpu_fallback(&self) -> bool {
+        matches!(self, Self::CpuFallback)
     }
 
     /// Full mining batch on the GPU: matrix XOF, GEMM, output commitment and
@@ -1124,8 +1240,10 @@ pub fn run_benchmark(backend: &ComputeBackend, dim: u32, iters: u32) -> Benchmar
         let _ = backend.gemm_int8(&a, &b, dim);
     }
     let total_secs = start.elapsed().as_secs_f64();
-    let ops_per_iter = 2.0 * (dim as f64).powi(3);
-    let gops = (ops_per_iter * (iters as f64)) / total_secs / 1e9;
+    // One H is one INT8 multiply-accumulate, so a dim x dim x dim GEMM is
+    // dim^3 MACs, not 2 * dim^3 operations. GOPS and PRLT H/s use the same unit.
+    let macs_per_iter = (dim as f64).powi(3);
+    let gops = (macs_per_iter * (iters as f64)) / total_secs / 1e9;
 
     BenchmarkReport {
         backend_desc: backend.description(),
@@ -1135,6 +1253,35 @@ pub fn run_benchmark(backend: &ComputeBackend, dim: u32, iters: u32) -> Benchmar
         gops,
         bit_exact_cpu_match,
     }
+}
+
+/// Run a few consensus-size mining attempts through the full GPU pipeline and
+/// compare every commitment and work hash with the CPU reference. Returns
+/// `None` when the backend has no GPU batch path (CPU fallback).
+pub fn verify_mining_pipeline(backend: &ComputeBackend, count: usize) -> Option<bool> {
+    let dim = consensus::POUW_MATRIX_DIM;
+    let seeds: Vec<Hash> = (0..count)
+        .map(|i| {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            seed[8..16].copy_from_slice(&0x9e37_79b9_7f4a_7c15_u64.to_le_bytes());
+            seed
+        })
+        .collect();
+    let (commitments, work_hashes) = backend.mine_batch_hashes(&seeds, dim)?;
+    if commitments.len() != count || work_hashes.len() != count {
+        return Some(false);
+    }
+    for (i, seed) in seeds.iter().enumerate() {
+        let (a, b) = generate_matrices(seed, dim);
+        let c = gemm_cpu(&a, &b, dim);
+        let commitment = hash_i32_output(&c);
+        let work_hash = compute_work_hash(seed, &commitment);
+        if commitments[i] != commitment || work_hashes[i] != work_hash {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Full verification of a block's PoUW certificate: re-executes the entire GEMM
@@ -1180,6 +1327,25 @@ pub fn execute_compute_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn require_gpu() -> bool {
+        std::env::var_os("PEARLITE_REQUIRE_GPU").is_some()
+    }
+
+    /// Use `PEARLITE_BACKEND` (default auto) and fail when hardware tests asked
+    /// for a GPU but only the CPU fallback initialized.
+    fn test_backend() -> ComputeBackend {
+        let choice = std::env::var("PEARLITE_BACKEND")
+            .ok()
+            .map(|s| s.parse::<BackendChoice>().unwrap_or_else(|e| panic!("{e}")))
+            .unwrap_or(BackendChoice::Auto);
+        let backend = ComputeBackend::new_selected(choice)
+            .unwrap_or_else(|e| panic!("backend {choice}: {e}"));
+        if require_gpu() && backend.is_cpu_fallback() {
+            panic!("PEARLITE_REQUIRE_GPU is set but the backend fell back to CPU");
+        }
+        backend
+    }
 
     #[test]
     fn test_forged_commitment_passes_light_check_but_fails_full_check() {
@@ -1238,7 +1404,7 @@ mod tests {
 
     #[test]
     fn test_gpu_mining_batch_requires_consensus_dimension() {
-        let backend = ComputeBackend::new_auto();
+        let backend = test_backend();
         let seed = [7u8; 32];
         for dim in [
             1u32,
@@ -1257,7 +1423,7 @@ mod tests {
 
     #[test]
     fn test_backend_matches_cpu_exact() {
-        let backend = ComputeBackend::new_auto();
+        let backend = test_backend();
         assert!(run_benchmark(&backend, 32, 1).bit_exact_cpu_match);
         // Non-multiple of 16 tile size
         assert!(run_benchmark(&backend, 37, 1).bit_exact_cpu_match);
@@ -1268,7 +1434,7 @@ mod tests {
 
     #[test]
     fn test_batched_gemm_matches_individual_calls() {
-        let backend = ComputeBackend::new_auto();
+        let backend = test_backend();
         let dim = consensus::POUW_MATRIX_DIM;
         let mat = (dim as usize) * (dim as usize);
         let count = 8usize;
@@ -1420,7 +1586,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_mining_batch_sizes() {
-        let backend = ComputeBackend::new_auto();
+        let backend = test_backend();
         println!("backend: {}", backend.description());
         let sizes = std::env::var("BENCH_BATCHES").unwrap_or("16,64,256,1024".into());
         let secs: u64 = std::env::var("BENCH_SECS")
@@ -1458,36 +1624,49 @@ mod tests {
             });
             let elapsed = start.elapsed().as_secs_f64();
             let attempts = mining_attempts() - before;
+            let cpu = match (cpu_seconds(), cpu_before) {
+                (Some(after), Some(before)) => format!("{:.2}", (after - before) / elapsed),
+                _ => "n/a".to_string(),
+            };
+            let ghps =
+                attempts as f64 / elapsed * (consensus::POUW_MATRIX_DIM as f64).powi(3) / 1e9;
             println!(
-                "batch {size:>5}: {:>9.0} attempts/s, {:.2} CPU cores, gpu path {}",
+                "batch {size:>5}: {:>9.0} attempts/s, {:>6.1} PRLT GH/s, CPU cores {cpu}, gpu path {}",
                 attempts as f64 / elapsed,
-                (cpu_seconds() - cpu_before) / elapsed,
+                ghps,
                 if gpu_mining_disabled() { "OFF" } else { "on" },
             );
         }
     }
 
-    /// User plus system CPU time of this process, in seconds (Linux).
-    fn cpu_seconds() -> f64 {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-        let fields: Vec<&str> = stat
-            .rsplit(')')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect();
-        let ticks = |i: usize| {
-            fields
-                .get(i)
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.0)
-        };
-        (ticks(11) + ticks(12)) / 100.0
+    /// User plus system CPU time of this process, in seconds (Linux only).
+    fn cpu_seconds() -> Option<f64> {
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+            let fields: Vec<&str> = stat
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            let ticks = |i: usize| {
+                fields
+                    .get(i)
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            Some((ticks(11) + ticks(12)) / 100.0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     #[test]
     fn test_gpu_mine_stages_match_cpu() {
-        let ComputeBackend::Wgpu(gpu) = ComputeBackend::new_auto() else {
+        let ComputeBackend::Wgpu(gpu) = test_backend() else {
             return;
         };
         let dim = consensus::POUW_MATRIX_DIM;
@@ -1510,7 +1689,7 @@ mod tests {
 
     #[test]
     fn test_gpu_mine_batch_matches_cpu() {
-        let backend = ComputeBackend::new_auto();
+        let backend = test_backend();
         let dim = consensus::POUW_MATRIX_DIM;
         // A large batch, then a smaller one that reuses the cached buffers.
         for n in [37u64, 5] {
@@ -1518,7 +1697,11 @@ mod tests {
                 .map(|i| *blake3::hash(&(i * 7919 + n).to_le_bytes()).as_bytes())
                 .collect();
             let Some((commitments, work_hashes)) = backend.mine_batch_hashes(&seeds, dim) else {
-                return; // CPU fallback: no GPU batch path
+                assert!(
+                    backend.is_cpu_fallback(),
+                    "a selected GPU backend returned no mining batch"
+                );
+                return;
             };
             for i in 0..seeds.len() {
                 let (a, b) = generate_matrices(&seeds[i], dim);
@@ -1535,8 +1718,17 @@ mod tests {
     }
 
     #[test]
+    fn test_mining_pipeline_matches_cpu() {
+        let backend = test_backend();
+        if backend.is_cpu_fallback() {
+            return;
+        }
+        assert_eq!(verify_mining_pipeline(&backend, 3), Some(true));
+    }
+
+    #[test]
     fn test_compute_job_determinism() {
-        let backend = ComputeBackend::new_auto();
+        let backend = test_backend();
         let dim = 16u32;
         let (a, b) = generate_matrices(&[7u8; 32], dim);
         let payload = ComputeJobPayload {

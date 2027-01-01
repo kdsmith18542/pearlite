@@ -51,8 +51,8 @@ one is available and falls back to the CPU otherwise.
 ```bash
 git clone https://github.com/kdsmith18542/pearlite
 cd pearlite
-cargo build -j 8 --release -p node -p wallet
-cargo test -j 8 --locked --workspace
+cargo build -j 8 --locked --release -p node -p wallet
+cargo test -j 8 --locked --workspace -- --test-threads=4
 ```
 
 ### Benchmark your GPU
@@ -61,7 +61,9 @@ cargo test -j 8 --locked --workspace
 ./target/release/node bench --dim 256 --iters 10
 ```
 
-The benchmark also checks that the GPU output matches the CPU bit for bit.
+The benchmark also checks that the GEMM and a full mining batch match the CPU
+bit for bit. Add `--backend vulkan` or `--backend cuda` to force a backend; an
+explicit backend fails instead of falling back to CPU.
 
 ### Run a node
 
@@ -117,7 +119,7 @@ There is also a native [desktop wallet](apps/wallet-desktop/README.md):
 
 ```bash
 cd apps/wallet-desktop
-cargo build -j 8 --release
+cargo build -j 8 --locked --release
 ./target/release/pearlite-wallet
 ```
 

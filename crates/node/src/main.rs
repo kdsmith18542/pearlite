@@ -6,13 +6,15 @@ mod upnp;
 mod watcher;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use consensus::{
     block_reward, compute_merkle_root, median_time_past, retarget_difficulty_target,
     verify_pouw_certificate, Block, PouwMode, MEDIAN_TIME_PAST_WINDOW, POUW_MATRIX_DIM,
     TARGET_BLOCK_TIME_SECS,
 };
-use pouw_miner::{mine_header, run_benchmark, ComputeBackend, MineParams};
+use pouw_miner::{
+    mine_header, run_benchmark, verify_mining_pipeline, BackendChoice, ComputeBackend, MineParams,
+};
 use state::{Network, NodeState, P2pMessage};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,9 +26,35 @@ use utxo::{
     CHALLENGE_WINDOW, DEFAULT_MIN_VRAM_MB,
 };
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Vulkan,
+    Metal,
+    Dx12,
+    Cuda,
+    Cpu,
+}
+
+impl From<BackendArg> for BackendChoice {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Vulkan => Self::Vulkan,
+            BackendArg::Metal => Self::Metal,
+            BackendArg::Dx12 => Self::Dx12,
+            BackendArg::Cuda => Self::Cuda,
+            BackendArg::Cpu => Self::Cpu,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "node", about = "PoUW L1 Node & Devnet Runner")]
 struct Cli {
+    /// Compute backend. auto falls back to CPU; an explicit backend fails if unavailable.
+    #[arg(long, global = true, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
     #[command(subcommand)]
     command: Commands,
 }
@@ -276,11 +304,13 @@ fn announce_network(network: Network) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let backend = ComputeBackend::new_auto();
+    let backend_choice: BackendChoice = cli.backend.into();
+    let backend = ComputeBackend::new_selected(backend_choice)?;
 
     match cli.command {
         Commands::Bench { dim, iters } => {
             println!("Backend: {}", backend.description());
+            println!("Backend detail: {}", backend.detail());
             let r = run_benchmark(&backend, dim, iters);
             println!(
                 "INT8 GEMM ({}x{}, {} iters): {:.4}s | {:.3} GOPS | {:.0} PRLT H/s (1 H = 1 INT8 MAC) | Bit-exact CPU match: {}",
@@ -292,6 +322,24 @@ fn main() -> Result<()> {
                 r.gops * 1e9,
                 r.bit_exact_cpu_match
             );
+            anyhow::ensure!(
+                r.bit_exact_cpu_match,
+                "GEMM output differs from the CPU reference"
+            );
+            match verify_mining_pipeline(&backend, 3) {
+                Some(true) => println!(
+                    "Mining pipeline (BLAKE3 XOF + GEMM + commitment + work hash): Bit-exact CPU match: true"
+                ),
+                Some(false) => {
+                    anyhow::bail!("mining pipeline output differs from the CPU reference")
+                }
+                None if backend.is_cpu_fallback() => {
+                    println!("Mining pipeline: skipped on CPU fallback")
+                }
+                None => anyhow::bail!(
+                    "the selected GPU backend returned no mining pipeline result"
+                ),
+            }
         }
         Commands::Verify { data_dir, limit } => {
             let store = ChainStore::open_existing(&data_dir)?;
@@ -556,6 +604,7 @@ fn main() -> Result<()> {
                         hex::encode(worker_addr),
                         Arc::clone(&backend),
                         threads,
+                        backend_choice,
                     )
                     .await
                     {

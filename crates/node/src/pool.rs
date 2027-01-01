@@ -5,7 +5,7 @@ use consensus::{
     block_reward, compute_merkle_root, median_time_past, verify_pouw_full_work, Block, BlockHeader,
     PouwMode, MEDIAN_TIME_PAST_WINDOW, POUW_MATRIX_DIM,
 };
-use pouw_miner::{mine_header_until, ComputeBackend, MineParams};
+use pouw_miner::{mine_header_until, BackendChoice, ComputeBackend, MineParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1226,6 +1226,7 @@ pub async fn run_pool_miner(
     worker_addr_hex: String,
     backend: Arc<ComputeBackend>,
     threads: usize,
+    backend_choice: BackendChoice,
 ) -> Result<()> {
     let stream = AsyncTcpStream::connect(&pool_addr).await?;
     let (reader, mut writer) = stream.into_split();
@@ -1239,7 +1240,7 @@ pub async fn run_pool_miner(
         backends.push(if i == 0 {
             Arc::clone(&backend)
         } else {
-            Arc::new(ComputeBackend::new_auto())
+            Arc::new(ComputeBackend::new_selected(backend_choice)?)
         });
     }
     for (i, b) in backends.iter().enumerate() {
@@ -2683,6 +2684,7 @@ mod tests {
             worker.clone(),
             Arc::new(ComputeBackend::CpuFallback),
             1,
+            BackendChoice::Cpu,
         ));
         let (stream, _) = listener.accept().await.unwrap();
         let (reader, mut writer) = stream.into_split();
