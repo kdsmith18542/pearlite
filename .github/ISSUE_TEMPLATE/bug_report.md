@@ -5,6 +5,8 @@ title: "[BUG] "
 labels: bug
 ---
 
+> Do not report security vulnerabilities in a public issue. See [SECURITY.md](https://github.com/kdsmith18542/pearlite/blob/main/SECURITY.md).
+
 ## Description
 A clear description of the bug.
 

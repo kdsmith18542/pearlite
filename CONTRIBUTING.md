@@ -28,5 +28,8 @@ Contributions are welcome.
 [AGENTS.md](AGENTS.md) lists the invariants that every change must keep, and
 [ARCHITECTURE.md](ARCHITECTURE.md) section 2.5 lists the project's naming.
 
+Use [GitHub Discussions](https://github.com/kdsmith18542/pearlite/discussions)
+for questions and ideas, and issues for confirmed bugs or scoped proposals.
+
 Report security issues as described in [SECURITY.md](SECURITY.md), not in a
-public issue.
+public issue or discussion.

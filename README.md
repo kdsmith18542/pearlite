@@ -1,5 +1,10 @@
 # Pearlite (`PRLT`)
 
+[![CI](https://img.shields.io/github/actions/workflow/status/kdsmith18542/pearlite/ci.yml?branch=main&label=CI)](https://github.com/kdsmith18542/pearlite/actions/workflows/ci.yml?query=branch%3Amain)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/kdsmith18542/pearlite/codeql.yml?branch=main&label=CodeQL)](https://github.com/kdsmith18542/pearlite/actions/workflows/codeql.yml?query=branch%3Amain)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![Rust](https://img.shields.io/badge/Rust-1.100.1-000000?logo=rust&logoColor=white)](rust-toolchain.toml)
+
 Pearlite is a Layer-1 Proof-of-Useful-Work (PoUW) blockchain written in Rust.
 Miners secure it by multiplying matrices of 8-bit integers on ordinary graphics
 cards, and buyers can pay them on chain to run deterministic INT8 compute jobs.
@@ -164,6 +169,10 @@ benchmark, but mines at a similar rate. See
 * [Roadmap](docs/ROADMAP.md) and [launch checklist](docs/LAUNCH_CHECKLIST.md)
 * [Releases](docs/RELEASE.md) and [operational drills](docs/DRILLS.md)
 * [Contributing](CONTRIBUTING.md) and [security policy](SECURITY.md)
+
+## Security
+
+Please report vulnerabilities privately. The [security policy](SECURITY.md) explains how.
 
 ## License
 

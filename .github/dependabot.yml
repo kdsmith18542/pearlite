@@ -1,0 +1,15 @@
+# Keeps the GitHub Actions in .github/workflows current. The workflows pin each Action to a full
+# commit SHA with its version in a comment; Dependabot updates both together in one weekly PR.
+# Cargo dependencies are updated by hand because signatures and consensus crates are pinned exactly.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: ci
