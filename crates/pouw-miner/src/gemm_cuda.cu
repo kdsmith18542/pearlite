@@ -7,15 +7,63 @@
 
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdlib>
+#include <pthread.h>
 
 #define BLOCK 64
 #define KTILE 16
 #define KG 4 // KTILE / 4 packed i8 groups
 
-// Persistent per-thread device scratch plus a non-blocking stream, so mining
-// threads issue independent CUDA work concurrently (a single global lock made
-// every batch wait behind the others and left most SMs idle). Each thread owns
-// its buffers, so no cross-thread synchronisation is needed.
+// Device scratch is leased for one call and then reused by whichever thread
+// calls next. Concurrent callers each get their own buffers and non-blocking
+// stream (a single global lock made every batch wait behind the others and left
+// most SMs idle). The number of states is the peak number of concurrent calls,
+// not the number of threads that ever called: miner threads come and go, and
+// per-thread buffers leaked device memory until allocation failed.
+//
+// Plain pthreads and calloc, because the Rust link does not include the C++
+// runtime. States are never freed, so no CUDA call runs during process exit.
+template <typename T>
+struct Pool {
+    static pthread_mutex_t lock;
+    static T* idle;
+    static int created;
+};
+template <typename T>
+pthread_mutex_t Pool<T>::lock = PTHREAD_MUTEX_INITIALIZER;
+template <typename T>
+T* Pool<T>::idle = nullptr;
+template <typename T>
+int Pool<T>::created = 0;
+
+// `state` is null if the host is out of memory.
+template <typename T>
+struct Lease {
+    T* state;
+
+    Lease() {
+        pthread_mutex_lock(&Pool<T>::lock);
+        state = Pool<T>::idle;
+        if (state != nullptr) {
+            Pool<T>::idle = state->next;
+        } else {
+            // All-zero is the empty state of every pooled struct.
+            state = static_cast<T*>(calloc(1, sizeof(T)));
+            if (state != nullptr) ++Pool<T>::created;
+        }
+        pthread_mutex_unlock(&Pool<T>::lock);
+    }
+    ~Lease() {
+        if (state == nullptr) return;
+        pthread_mutex_lock(&Pool<T>::lock);
+        state->next = Pool<T>::idle;
+        Pool<T>::idle = state;
+        pthread_mutex_unlock(&Pool<T>::lock);
+    }
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+};
+
 struct CudaState {
     int8_t* a = nullptr;
     int8_t* b = nullptr;
@@ -27,12 +75,8 @@ struct CudaState {
     int32_t* pc = nullptr;
     size_t cap = 0;
     cudaStream_t stream = nullptr;
+    CudaState* next = nullptr;
 };
-
-static CudaState& cuda_state() {
-    static thread_local CudaState s;
-    return s;
-}
 
 static int ensure_stream(CudaState& s) {
     if (s.stream == nullptr) {
@@ -176,7 +220,9 @@ extern "C" int pearlite_cuda_gemm_batch(const int8_t* a,
                                         int32_t* c,
                                         int n,
                                         int count) {
-    CudaState& s = cuda_state();
+    Lease<CudaState> lease;
+    if (lease.state == nullptr) return -9;
+    CudaState& s = *lease.state;
     int rc = ensure_stream(s);
     if (rc != 0) return rc;
     const size_t mat_bytes = (size_t)n * (size_t)n;
@@ -452,7 +498,7 @@ __global__ void b3_work_hash_kernel(const uint8_t* seeds, const uint8_t* commitm
     b3_write32(work + (size_t)attempt * 32, o);
 }
 
-// Per-thread scratch for the full mining pipeline.
+// Scratch for the full mining pipeline.
 struct MineState {
     int8_t* ab = nullptr;      // count * 2 * n * n  (A matrices, then B matrices)
     int32_t* c = nullptr;      // count * n * n
@@ -461,12 +507,8 @@ struct MineState {
     uint8_t* work = nullptr;   // count * 32
     int n = 0;
     int count = 0;
+    MineState* next = nullptr;
 };
-
-static MineState& mine_state() {
-    static thread_local MineState s;
-    return s;
-}
 
 static int ensure_mine_capacity(MineState& s, int n, int count) {
     if (s.n == n && s.count >= count) return 0;
@@ -496,10 +538,14 @@ static int ensure_mine_capacity(MineState& s, int n, int count) {
 extern "C" int pearlite_cuda_mine_batch(const uint8_t* seeds_host, int n, int count,
                                         uint8_t* commitments_out, uint8_t* work_out) {
     if (n != 64) return -30;  // fast path is defined for the consensus dimension
-    MineState& s = mine_state();
+    Lease<MineState> mine_lease;
+    if (mine_lease.state == nullptr) return -37;
+    MineState& s = *mine_lease.state;
     int rc = ensure_mine_capacity(s, n, count);
     if (rc != 0) return rc;
-    CudaState& cs = cuda_state();
+    Lease<CudaState> lease;
+    if (lease.state == nullptr) return -38;
+    CudaState& cs = *lease.state;
     rc = ensure_stream(cs);
     if (rc != 0) return rc;
 
@@ -531,6 +577,14 @@ extern "C" int pearlite_cuda_mine_batch(const uint8_t* seeds_host, int n, int co
         return -34;
     if (cudaStreamSynchronize(cs.stream) != cudaSuccess) return -35;
     return 0;
+}
+
+// Test hook: how many mining scratch states have ever been allocated.
+extern "C" int pearlite_cuda_debug_mine_states(void) {
+    pthread_mutex_lock(&Pool<MineState>::lock);
+    const int n = Pool<MineState>::created;
+    pthread_mutex_unlock(&Pool<MineState>::lock);
+    return n;
 }
 
 // Test hooks: expose the two hash kernels so the Rust tests can compare them

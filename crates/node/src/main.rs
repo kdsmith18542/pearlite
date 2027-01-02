@@ -608,12 +608,20 @@ fn main() -> Result<()> {
                     )
                     .await
                     {
+                        // Reconnecting would keep the CPU path for the rest of
+                        // the process; exit so a supervisor restarts on the GPU.
+                        _ if pouw_miner::gpu_failed() => {
+                            anyhow::bail!("the GPU mining path failed; restart the miner")
+                        }
                         Ok(()) => eprintln!("pool connection closed; reconnecting in 5s"),
                         Err(e) => eprintln!("pool miner error: {e}; reconnecting in 5s"),
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
-            });
+                // Only the bail above leaves the loop; this gives the block its type.
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            })?;
         }
         Commands::PoolPayout {
             rpc,

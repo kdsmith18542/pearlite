@@ -865,6 +865,10 @@ mod cuda {
         ) -> i32;
     }
 
+    pub fn failed() -> bool {
+        CUDA_DISABLED.load(Ordering::Relaxed)
+    }
+
     pub fn available() -> bool {
         !CUDA_DISABLED.load(Ordering::Relaxed) && unsafe { pearlite_cuda_available() == 1 }
     }
@@ -944,6 +948,15 @@ static GPU_MINING_DISABLED: std::sync::atomic::AtomicBool =
 /// Whether the GPU mining path was turned off after a mismatch.
 pub fn gpu_mining_disabled() -> bool {
     GPU_MINING_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a GPU path failed or was turned off, so mining has dropped to the CPU.
+pub fn gpu_failed() -> bool {
+    #[cfg(feature = "cuda")]
+    if cuda::failed() {
+        return true;
+    }
+    gpu_mining_disabled()
 }
 
 /// Turn the GPU mining path off once, explaining why, and leave the CPU path to
@@ -1745,5 +1758,32 @@ mod tests {
         assert_eq!(gpu_out, cpu_out);
         assert_eq!(gpu_roots, cpu_roots);
         assert_eq!(gpu_hash, *gpu_roots.last().unwrap());
+    }
+
+    /// Mining runs on threads that exit and are replaced. Device scratch must be
+    /// reused across them, or device memory fills up and CUDA mining stops.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn test_cuda_mine_scratch_is_reused_across_threads() {
+        extern "C" {
+            fn pearlite_cuda_debug_mine_states() -> i32;
+        }
+        if !cuda::available() {
+            assert!(std::env::var_os("PEARLITE_REQUIRE_GPU").is_none());
+            return;
+        }
+        for i in 0..64u8 {
+            std::thread::spawn(move || {
+                cuda::mine_batch(&[[i; 32]; 4], consensus::POUW_MATRIX_DIM).expect("cuda batch");
+            })
+            .join()
+            .unwrap();
+        }
+        // Other CUDA tests may hold a state at the same moment.
+        let states = unsafe { pearlite_cuda_debug_mine_states() };
+        assert!(
+            states <= 8,
+            "{states} scratch states for 64 short-lived threads"
+        );
     }
 }

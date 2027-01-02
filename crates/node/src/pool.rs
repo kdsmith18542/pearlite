@@ -1266,8 +1266,15 @@ pub async fn run_pool_miner(
     // The template being searched and the search running on it.
     let mut work: Option<MineParams> = None;
     let mut job: Option<MiningJob> = None;
+    // A failed GPU leaves the search on the CPU, which may never find a share,
+    // so it has to be noticed on a timer rather than on the next hit.
+    let mut gpu_check = tokio::time::interval(GPU_CHECK_INTERVAL);
     let result = loop {
+        if pouw_miner::gpu_failed() {
+            break Err(anyhow!("the GPU mining path failed"));
+        }
         let event = tokio::select! {
+            _ = gpu_check.tick() => continue,
             line = line_rx.recv() => match line {
                 Some(line) => MinerEvent::Line(line),
                 None => break Ok(()),
@@ -1354,6 +1361,9 @@ pub async fn run_pool_miner(
     reader_task.abort();
     result
 }
+
+/// How often the pool miner checks that its GPU path still works.
+const GPU_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 enum MinerEvent {
     Line(String),

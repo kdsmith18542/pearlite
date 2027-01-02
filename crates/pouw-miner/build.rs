@@ -51,6 +51,8 @@ fn main() {
 
     let status = Command::new(&nvcc)
         .args(["-O3", "-std=c++17", "--lib", "-Xcompiler", "-fPIC"])
+        // The Rust link has no C++ runtime, so emit no unwind personality.
+        .args(["-Xcompiler", "-fno-exceptions"])
         .arg(format!("-arch={arch}"))
         .arg("src/gemm_cuda.cu")
         .arg("-o")
