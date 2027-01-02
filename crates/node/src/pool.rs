@@ -140,6 +140,35 @@ const SHARE_RATE_BUCKETS: usize = 10;
 /// Multiply-adds in one attempt (`dim^3`): one PRLT H is one INT8 MAC.
 const MACS_PER_ATTEMPT: u128 = (consensus::POUW_MATRIX_DIM as u128).pow(3);
 
+/// How long an authorized worker may go without an accepted share before the
+/// pool logs a warning. A worker that has stopped hashing still answers pings,
+/// so shares are the only sign that it is working.
+const POOL_SILENT_WORKER_AFTER: Duration = Duration::from_secs(600);
+
+/// Time since one connection's last accepted share (or its authorization).
+struct ShareWatch {
+    since: Instant,
+    warned: bool,
+}
+
+impl ShareWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            warned: false,
+        }
+    }
+
+    /// True once per silent spell.
+    fn newly_silent(&mut self, now: Instant) -> bool {
+        if self.warned || now.duration_since(self.since) < POOL_SILENT_WORKER_AFTER {
+            return false;
+        }
+        self.warned = true;
+        true
+    }
+}
+
 /// One block found by the pool, without its per-worker shares.
 #[derive(Debug, Clone, PartialEq)]
 struct PoolBlockSummary {
@@ -163,6 +192,8 @@ pub struct PoolView {
     recent: Mutex<VecDeque<RoundRecord>>,
     /// Accepted shares per minute: (bucket start, shares, expected attempts).
     rate: Mutex<VecDeque<(u64, u64, u128)>>,
+    /// Time of each address's last accepted share since the pool started.
+    last_share: Mutex<HashMap<String, u64>>,
     /// Payout ledger written by `pool-payout`, read for owed and paid amounts.
     ledger_path: Option<PathBuf>,
     /// Parsed ledger, keyed on the file's (modified time, length). `pool-payout`
@@ -185,6 +216,7 @@ impl PoolView {
             blocks: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
             rate: Mutex::new(VecDeque::new()),
+            last_share: Mutex::new(HashMap::new()),
             ledger_path: None,
             ledger_cache: Mutex::new(None),
         };
@@ -201,9 +233,13 @@ impl PoolView {
         self
     }
 
-    /// Count one accepted share at time `now`; `attempts` is the expected
-    /// number of attempts to find it (the work of the share target).
-    pub fn note_share(&self, now: u64, attempts: u128) {
+    /// Count one accepted share from `worker` at time `now`; `attempts` is the
+    /// expected number of attempts to find it (the work of the share target).
+    pub fn note_share(&self, worker: &str, now: u64, attempts: u128) {
+        self.last_share
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(worker.to_ascii_lowercase(), now);
         let bucket = now - now % SHARE_RATE_BUCKET_SECS;
         let mut rate = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         match rate.back_mut() {
@@ -305,6 +341,13 @@ impl PoolView {
                 })
             })
             .collect();
+        let last_share_secs_ago = self
+            .last_share
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .max()
+            .map(|&at| now.saturating_sub(at));
         json!({
             "pool_running": true,
             "stratum_port": self.stratum_port,
@@ -315,6 +358,7 @@ impl PoolView {
             "tip_height": tip,
             "challenge_window": CHALLENGE_WINDOW,
             "total_shares": total_shares,
+            "last_share_secs_ago": last_share_secs_ago,
             "blocks_found": blocks_found,
             "workers_all_time": workers_all_time,
             "round_workers": round_workers,
@@ -439,8 +483,15 @@ impl PoolView {
                 Err(_) => Value::Null,
             }
         });
+        let last_share_secs_ago = self
+            .last_share
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .map(|&at| now_secs().saturating_sub(at));
         Ok(json!({
             "address": addr,
+            "last_share_secs_ago": last_share_secs_ago,
             "total_shares": total,
             "round_shares": round,
             "recent_rounds": rounds,
@@ -894,6 +945,7 @@ async fn handle_worker(
     let mut current_net_target = [0x1fu8; 32];
     let mut current_template: Option<(u64, Hash, Hash, u64, Hash)> = None;
     let mut authorized_worker: Option<String> = None;
+    let mut share_watch = ShareWatch::new(Instant::now());
     // Per-connection message budget: a share costs a full 64^3 GEMM verification,
     // and the idle timeout alone let one socket submit them at line rate.
     // Nonces this worker already submitted on the current template, so a replay
@@ -939,6 +991,15 @@ async fn handle_worker(
                 if last_rx.elapsed() >= idle_limit {
                     break;
                 }
+                if let Some(worker) = &authorized_worker {
+                    if share_watch.newly_silent(Instant::now()) {
+                        eprintln!(
+                            "Pool: worker {worker} is connected but has sent no accepted share \
+                             for {} minutes; check that it is still hashing",
+                            POOL_SILENT_WORKER_AFTER.as_secs() / 60
+                        );
+                    }
+                }
                 let Some((_, tmpl_prev, ..)) = current_template else {
                     continue;
                 };
@@ -982,6 +1043,7 @@ async fn handle_worker(
                 // an unthrottled line per message can flood journald.
                 if authorized_worker.as_deref() != Some(normalized.as_str()) {
                     println!("Pool: worker authorized {normalized}");
+                    share_watch = ShareWatch::new(Instant::now());
                 }
                 authorized_worker = Some(normalized);
                 if let Some((tmpl, txs, net_t, h, prev, merkle, ts)) = templates.current().await {
@@ -1090,6 +1152,10 @@ async fn handle_worker(
                                 total_shares: acc.total_shares,
                             }
                         } else {
+                            if share_watch.warned {
+                                println!("Pool: worker {worker_addr_hex} is sending shares again");
+                            }
+                            share_watch = ShareWatch::new(Instant::now());
                             let (ws, ts) = {
                                 let mut acc = accounting.lock().unwrap_or_else(|e| e.into_inner());
                                 let entry = acc.shares.entry(worker_addr_hex.clone()).or_insert(0);
@@ -1098,6 +1164,7 @@ async fn handle_worker(
                                 acc.total_shares += 1;
                                 if let Some(view) = state.pool.get() {
                                     view.note_share(
+                                        &worker_addr_hex,
                                         now_secs(),
                                         consensus::target_to_work(&share_target),
                                     );
@@ -2595,6 +2662,34 @@ mod tests {
     }
 
     #[test]
+    fn test_silent_worker_is_reported_once_per_spell() {
+        let start = Instant::now();
+        let mut watch = ShareWatch::new(start);
+        let almost = start + POOL_SILENT_WORKER_AFTER - Duration::from_secs(1);
+        assert!(!watch.newly_silent(almost));
+        assert!(watch.newly_silent(start + POOL_SILENT_WORKER_AFTER));
+        assert!(!watch.newly_silent(start + POOL_SILENT_WORKER_AFTER * 2));
+    }
+
+    #[test]
+    fn test_pool_view_last_share_age() {
+        let view = PoolView::new(
+            9340,
+            None,
+            Arc::new(Mutex::new(PoolAccounting::default())),
+            &[],
+        );
+        assert!(view.stats_json_at(1, 100)["last_share_secs_ago"].is_null());
+        view.note_share(&addr('a'), 100, 1);
+        view.note_share(&addr('b'), 160, 1);
+        assert_eq!(view.stats_json_at(1, 200)["last_share_secs_ago"], 40);
+        let w = view.worker_json(&addr('c'), 1).unwrap();
+        assert!(w["last_share_secs_ago"].is_null());
+        let w = view.worker_json(&addr('A'), 1).unwrap();
+        assert!(w["last_share_secs_ago"].as_u64().is_some());
+    }
+
+    #[test]
     fn test_pool_view_share_rate() {
         let view = PoolView::new(
             9340,
@@ -2606,7 +2701,7 @@ mod tests {
         assert_eq!(s["hashps"], "0");
         // 30 shares of 1,000 attempts each, all in one minute.
         for _ in 0..30 {
-            view.note_share(6_000, 1_000);
+            view.note_share("w", 6_000, 1_000);
         }
         let s = view.stats_json_at(1, 6_030);
         assert_eq!(s["shares_per_min"], 30.0);
@@ -2621,7 +2716,7 @@ mod tests {
         let s = view.stats_json_at(1, 6_000 + 11 * 60);
         assert_eq!(s["shares_per_min"], 0.0);
         for m in 0..20u64 {
-            view.note_share(7_000 + m * 60, 1);
+            view.note_share("w", 7_000 + m * 60, 1);
         }
         assert_eq!(
             view.rate.lock().unwrap_or_else(|e| e.into_inner()).len(),
